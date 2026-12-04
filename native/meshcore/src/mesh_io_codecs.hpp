@@ -3,6 +3,8 @@
 // mesh, voxel, and GIS codecs.
 #pragma once
 
+#include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -117,16 +119,32 @@ inline void append_double_g17(std::string& out, double value) {
   static _locale_t c_loc = _create_locale(LC_NUMERIC, "C");
   const int n = (c_loc != nullptr) ? _snprintf_l(buf, sizeof(buf), "%.17g", c_loc, value)
                                    : std::snprintf(buf, sizeof(buf), "%.17g", value);
+  if (n > 0) {
+    out.append(buf, std::min<std::size_t>(static_cast<std::size_t>(n), sizeof(buf) - 1U));
+  }
 #elif defined(__APPLE__)
   static locale_t c_loc = newlocale(LC_NUMERIC_MASK, "C", static_cast<locale_t>(nullptr));
   const int n = (c_loc != nullptr) ? snprintf_l(buf, sizeof(buf), c_loc, "%.17g", value)
                                    : std::snprintf(buf, sizeof(buf), "%.17g", value);
-#else
-  const int n = std::snprintf(buf, sizeof(buf), "%.17g", value);
-#endif
   if (n > 0) {
-    out.append(buf, static_cast<std::size_t>(n));
+    out.append(buf, std::min<std::size_t>(static_cast<std::size_t>(n), sizeof(buf) - 1U));
   }
+#elif defined(__cpp_lib_to_chars) && __cpp_lib_to_chars >= 201611L
+  const auto res = std::to_chars(buf, buf + sizeof(buf), value, std::chars_format::general, 17);
+  if (res.ec == std::errc()) {
+    out.append(buf, static_cast<std::size_t>(res.ptr - buf));
+  }
+#else
+  static locale_t c_loc = newlocale(LC_NUMERIC_MASK, "C", static_cast<locale_t>(nullptr));
+  locale_t prev_loc = (c_loc != nullptr) ? uselocale(c_loc) : static_cast<locale_t>(nullptr);
+  const int n = std::snprintf(buf, sizeof(buf), "%.17g", value);
+  if (prev_loc != static_cast<locale_t>(nullptr)) {
+    uselocale(prev_loc);
+  }
+  if (n > 0) {
+    out.append(buf, std::min<std::size_t>(static_cast<std::size_t>(n), sizeof(buf) - 1U));
+  }
+#endif
 }
 
 inline void append_int64(std::string& out, int64_t value) {
@@ -356,7 +374,7 @@ int32_t urban_prune_polygon_corners(int64_t point_count, const double* poly_xy,
                                     int64_t out_capacity, double* out_xy, int64_t* out_count);
 int32_t urban_ear_clip_2d(int64_t point_count, const double* poly_xy, int64_t tri_capacity,
                           int32_t* out_tris, int64_t* out_tri_count);
-bool urban_triangulate_lod2(int64_t ring_count, const int64_t* ring_offsets, const double* ring_xyz,
-                            double weld_tol, UrbanLod2Result& out);
+int32_t urban_triangulate_lod2(int64_t ring_count, const int64_t* ring_offsets,
+                               const double* ring_xyz, double weld_tol, UrbanLod2Result& out);
 
 }  // namespace phx::mc::mesh_io

@@ -189,228 +189,37 @@ class NativeIgesAst:
     arena: bytes
 
 
+class NativeEntityInputError(ValueError):
+    """Native CAD bulk extractor refused malformed entity data (INVALID_INPUT)."""
+
+
+def _check_bulk_extract_status(status: int, operation: str, /) -> None:
+    """Distinguish malformed CAD entity data from invalid caller arguments."""
+    if status == MeshcoreStatus.INVALID_INPUT:
+        raise NativeEntityInputError(
+            f"{operation}: malformed entity data (INVALID_INPUT)."
+        )
+    _raise_for_call(status, operation)
+
+
 def step_parse_native(
-    data: bytes | bytearray | memoryview, /, *, validate_graph: bool = True
+    data: bytes | bytearray | memoryview,
+    /,
+    *,
+    validate_graph: bool = True,
+    include_packed_counts: bool = True,
 ) -> NativeStepAst:
     """Parse and graph-validate a STEP Part-21 buffer via native meshcore."""
-    buf = np.frombuffer(data, dtype=np.uint8)
-    library = _load_library()
-    handle = _P()
-    summary = _StepSummary()
-    status = library["phx_mc_step_parse"](
-        buf.ctypes.data if buf.size > 0 else 0,
-        buf.size,
-        1 if validate_graph else 0,
-        ctypes.byref(handle),
-        ctypes.byref(summary),
-    )
-    try:
-        if status not in (MeshcoreStatus.OK, MeshcoreStatus.INVALID_INPUT):
-            _raise_for_call(status, "step_parse")
-        if status != MeshcoreStatus.OK:
-            chain_arr = np.empty((summary.error_chain_length,), dtype=np.int64)
-            msg_buf = ctypes.create_string_buffer(max(1, summary.error_message_length))
-            if handle.value:
-                _raise_for_call(
-                    library["phx_mc_step_error_detail"](
-                        handle,
-                        summary.error_chain_length,
-                        chain_arr.ctypes.data if chain_arr.size else 0,
-                        summary.error_message_length,
-                        ctypes.addressof(msg_buf)
-                        if summary.error_message_length > 0
-                        else 0,
-                    ),
-                    "step_error_detail",
-                )
-            msg = msg_buf.raw[: summary.error_message_length].decode(
-                "utf-8", errors="replace"
-            )
-            return NativeStepAst(
-                ok=False,
-                schema=int(summary.schema),
-                error_kind=int(summary.error_kind),
-                error_entity_id=int(summary.error_entity_id),
-                error_byte_offset=int(summary.error_byte_offset),
-                error_chain=tuple(int(v) for v in chain_arr),
-                error_message=msg,
-                max_ref_depth=0,
-                type_names=(),
-                entities=np.empty((0,), dtype=_STEP_ENTITY_DTYPE),
-                parts=np.empty((0,), dtype=_STEP_PART_DTYPE),
-                header_records=np.empty((0,), dtype=_STEP_PART_DTYPE),
-                values=np.empty((0,), dtype=_STEP_VALUE_DTYPE),
-                packed_counts=None,
-            )
-        total_bytes = ctypes.c_int64()
-        _raise_for_call(
-            library["phx_mc_step_export_type_names"](
-                handle, 0, 0, 0, 0, ctypes.byref(total_bytes)
-            ),
-            "step_export_type_names",
-        )
-        name_offsets = np.empty((summary.type_name_count + 1,), dtype=np.int64)
-        name_bytes = ctypes.create_string_buffer(max(1, total_bytes.value))
-        _raise_for_call(
-            library["phx_mc_step_export_type_names"](
-                handle,
-                name_offsets.size,
-                name_offsets.ctypes.data,
-                total_bytes.value,
-                ctypes.addressof(name_bytes) if total_bytes.value > 0 else 0,
-                ctypes.byref(total_bytes),
-            ),
-            "step_export_type_names",
-        )
-        raw_names = name_bytes.raw[: total_bytes.value]
-        type_names = tuple(
-            raw_names[int(name_offsets[i]) : int(name_offsets[i + 1])].decode("ascii")
-            for i in range(summary.type_name_count)
-        )
-        entities = np.empty((summary.entity_count,), dtype=_STEP_ENTITY_DTYPE)
-        parts = np.empty((summary.part_count,), dtype=_STEP_PART_DTYPE)
-        header_records = np.empty((summary.header_record_count,), dtype=_STEP_PART_DTYPE)
-        values = np.empty((summary.value_count,), dtype=_STEP_VALUE_DTYPE)
-        _raise_for_call(
-            library["phx_mc_step_export_ast"](
-                handle,
-                entities.size,
-                entities.ctypes.data if entities.size else 0,
-                parts.size,
-                parts.ctypes.data if parts.size else 0,
-                header_records.size,
-                header_records.ctypes.data if header_records.size else 0,
-                values.size,
-                values.ctypes.data if values.size else 0,
-            ),
-            "step_export_ast",
-        )
-        packed_counts_arr = np.zeros((10,), dtype=np.int64)
-        packed_status = MeshcoreStatus(
-            library["phx_mc_step_packed_counts"](handle, packed_counts_arr.ctypes.data)
-        )
-        packed_counts: np.ndarray | None
-        if packed_status == MeshcoreStatus.OK:
-            packed_counts = packed_counts_arr
-        elif packed_status == MeshcoreStatus.INVALID_INPUT:
-            packed_counts = None
-        else:
-            _raise_for_call(packed_status, "step_packed_counts")
-            packed_counts = None
-        return NativeStepAst(
-            ok=True,
-            schema=int(summary.schema),
-            error_kind=0,
-            error_entity_id=0,
-            error_byte_offset=0,
-            error_chain=(),
-            error_message="",
-            max_ref_depth=int(summary.max_ref_depth),
-            type_names=type_names,
-            entities=entities,
-            parts=parts,
-            header_records=header_records,
-            values=values,
-            packed_counts=packed_counts,
-        )
-    finally:
-        if handle.value:
-            library["phx_mc_step_free"](handle)
+    with NativeStepDocument(data, validate_graph=validate_graph) as doc:
+        return doc.export_ast(include_packed_counts=include_packed_counts)
 
 
 def iges_parse_native(
     data: bytes | bytearray | memoryview, /, *, validate_graph: bool = True
 ) -> NativeIgesAst:
     """Parse and graph-validate an IGES 5.3 buffer via native meshcore."""
-    buf = np.frombuffer(data, dtype=np.uint8)
-    library = _load_library()
-    handle = _P()
-    summary = _IgesSummary()
-    status = library["phx_mc_iges_parse"](
-        buf.ctypes.data if buf.size > 0 else 0,
-        buf.size,
-        1 if validate_graph else 0,
-        ctypes.byref(handle),
-        ctypes.byref(summary),
-    )
-    try:
-        if status not in (MeshcoreStatus.OK, MeshcoreStatus.INVALID_INPUT):
-            _raise_for_call(status, "iges_parse")
-        if status != MeshcoreStatus.OK:
-            chain_arr = np.empty((summary.error_chain_length,), dtype=np.int32)
-            msg_buf = ctypes.create_string_buffer(max(1, summary.error_message_length))
-            if handle.value:
-                _raise_for_call(
-                    library["phx_mc_iges_error_detail"](
-                        handle,
-                        summary.error_chain_length,
-                        chain_arr.ctypes.data if chain_arr.size else 0,
-                        summary.error_message_length,
-                        ctypes.addressof(msg_buf)
-                        if summary.error_message_length > 0
-                        else 0,
-                    ),
-                    "iges_error_detail",
-                )
-            msg = msg_buf.raw[: summary.error_message_length].decode(
-                "utf-8", errors="replace"
-            )
-            return NativeIgesAst(
-                ok=False,
-                error_kind=int(summary.error_kind),
-                error_de_pointer=int(summary.error_de_pointer),
-                error_line_number=int(summary.error_line_number),
-                error_chain=tuple(int(v) for v in chain_arr),
-                error_message=msg,
-                unit_flag=int(summary.unit_flag),
-                model_scale=float(summary.model_scale),
-                min_resolution=float(summary.min_resolution),
-                has_min_resolution=bool(summary.has_min_resolution),
-                param_delimiter=",",
-                record_delimiter=";",
-                global_param_offset=0,
-                global_param_count=0,
-                entries=np.empty((0,), dtype=_IGES_ENTRY_DTYPE),
-                params=np.empty((0,), dtype=_IGES_PARAM_DTYPE),
-                arena=b"",
-            )
-        entries = np.empty((summary.entry_count,), dtype=_IGES_ENTRY_DTYPE)
-        params = np.empty((summary.param_count,), dtype=_IGES_PARAM_DTYPE)
-        arena_buf = ctypes.create_string_buffer(max(1, summary.arena_bytes))
-        _raise_for_call(
-            library["phx_mc_iges_export_ast"](
-                handle,
-                entries.size,
-                entries.ctypes.data if entries.size else 0,
-                params.size,
-                params.ctypes.data if params.size else 0,
-                summary.arena_bytes,
-                ctypes.addressof(arena_buf) if summary.arena_bytes > 0 else 0,
-            ),
-            "iges_export_ast",
-        )
-        return NativeIgesAst(
-            ok=True,
-            error_kind=0,
-            error_de_pointer=0,
-            error_line_number=0,
-            error_chain=(),
-            error_message="",
-            unit_flag=int(summary.unit_flag),
-            model_scale=float(summary.model_scale),
-            min_resolution=float(summary.min_resolution),
-            has_min_resolution=bool(summary.has_min_resolution),
-            param_delimiter=chr(summary.param_delimiter),
-            record_delimiter=chr(summary.record_delimiter),
-            global_param_offset=int(summary.global_param_offset),
-            global_param_count=int(summary.global_param_count),
-            entries=entries,
-            params=params,
-            arena=arena_buf.raw[: summary.arena_bytes],
-        )
-    finally:
-        if handle.value:
-            library["phx_mc_iges_free"](handle)
+    with NativeIgesDocument(data, validate_graph=validate_graph) as doc:
+        return doc.export_ast()
 
 
 @dataclass(frozen=True, slots=True)
@@ -455,6 +264,8 @@ def _export_step_ast_from_handle(
     summary: _StepSummary,
     ok: bool,
     /,
+    *,
+    include_packed_counts: bool = False,
 ) -> NativeStepAst:
     if not ok:
         chain_arr = np.empty((summary.error_chain_length,), dtype=np.int64)
@@ -532,18 +343,16 @@ def _export_step_ast_from_handle(
         ),
         "step_export_ast",
     )
-    packed_counts_arr = np.zeros((10,), dtype=np.int64)
-    packed_status = MeshcoreStatus(
-        library["phx_mc_step_packed_counts"](handle, packed_counts_arr.ctypes.data)
-    )
-    packed_counts: np.ndarray | None
-    if packed_status == MeshcoreStatus.OK:
-        packed_counts = packed_counts_arr
-    elif packed_status == MeshcoreStatus.INVALID_INPUT:
-        packed_counts = None
-    else:
-        _raise_for_call(packed_status, "step_packed_counts")
-        packed_counts = None
+    packed_counts: np.ndarray | None = None
+    if include_packed_counts:
+        packed_counts_arr = np.zeros((10,), dtype=np.int64)
+        packed_status = MeshcoreStatus(
+            library["phx_mc_step_packed_counts"](handle, packed_counts_arr.ctypes.data)
+        )
+        if packed_status == MeshcoreStatus.OK:
+            packed_counts = packed_counts_arr
+        elif packed_status != MeshcoreStatus.INVALID_INPUT:
+            _raise_for_call(packed_status, "step_packed_counts")
     return NativeStepAst(
         ok=True,
         schema=int(summary.schema),
@@ -652,8 +461,8 @@ class NativeStepDocument:
         *,
         validate_graph: bool = True,
     ) -> None:
+        self._closed = True
         self._lock = threading.Lock()
-        self._closed = False
         self._handle = _P()
         self._library = _load_library()
         # phx_mc_step_parse borrows the input buffer zero-copy until free.
@@ -667,6 +476,7 @@ class NativeStepDocument:
             ctypes.byref(self._handle),
             ctypes.byref(self._summary),
         )
+        self._closed = False
         if status not in (MeshcoreStatus.OK, MeshcoreStatus.INVALID_INPUT):
             self.close()
             _raise_for_call(status, "step_parse")
@@ -695,13 +505,10 @@ class NativeStepDocument:
         self.close()
 
     def __del__(self) -> None:
-        try:
-            if not getattr(self, "_closed", True):
-                self.close()
-        except BaseException:
-            pass
+        if not self._closed:
+            self.close()
 
-    def export_ast(self) -> NativeStepAst:
+    def export_ast(self, *, include_packed_counts: bool = False) -> NativeStepAst:
         """Export the parsed STEP AST or structured parse error from this handle."""
         with self._lock:
             if self._closed:
@@ -709,7 +516,11 @@ class NativeStepDocument:
                     MeshcoreStatus.STALE_GENERATION, "NativeStepDocument is closed."
                 )
             return _export_step_ast_from_handle(
-                self._library, self._handle, self._summary, self.ok
+                self._library,
+                self._handle,
+                self._summary,
+                self.ok,
+                include_packed_counts=include_packed_counts,
             )
 
     def extract_cartesian_points(
@@ -728,7 +539,7 @@ class NativeStepDocument:
                 )
             count = _I64(0)
             fn = self._library["phx_mc_step_extract_cartesian_points"]
-            _raise_for_call(
+            _check_bulk_extract_status(
                 fn(self._handle, encoded, 0, 0, 0, 0, ctypes.byref(count)),
                 "step_extract_cartesian_points",
             )
@@ -737,7 +548,7 @@ class NativeStepDocument:
             coords = np.empty((n, 3), dtype=np.float64)
             dims = np.empty((n,), dtype=np.uint8)
             if n > 0:
-                _raise_for_call(
+                _check_bulk_extract_status(
                     fn(
                         self._handle,
                         encoded,
@@ -776,7 +587,7 @@ class NativeStepDocument:
             l_cnt = _I64(0)
             v_cnt = _I64(0)
             fn = self._library["phx_mc_step_extract_entity_int_lists"]
-            _raise_for_call(
+            _check_bulk_extract_status(
                 fn(
                     self._handle,
                     encoded,
@@ -801,7 +612,7 @@ class NativeStepDocument:
             list_offsets = np.zeros((nl + 1,), dtype=np.int64)
             values = np.empty((nv,), dtype=np.int64)
             if ne > 0 or nl > 0 or nv > 0:
-                _raise_for_call(
+                _check_bulk_extract_status(
                     fn(
                         self._handle,
                         encoded,
@@ -839,8 +650,8 @@ class NativeIgesDocument:
         *,
         validate_graph: bool = True,
     ) -> None:
+        self._closed = True
         self._lock = threading.Lock()
-        self._closed = False
         self._handle = _P()
         self._library = _load_library()
         self._raw = _immutable_bytes(data)
@@ -853,6 +664,7 @@ class NativeIgesDocument:
             ctypes.byref(self._handle),
             ctypes.byref(self._summary),
         )
+        self._closed = False
         if status not in (MeshcoreStatus.OK, MeshcoreStatus.INVALID_INPUT):
             self.close()
             _raise_for_call(status, "iges_parse")
@@ -881,11 +693,8 @@ class NativeIgesDocument:
         self.close()
 
     def __del__(self) -> None:
-        try:
-            if not getattr(self, "_closed", True):
-                self.close()
-        except BaseException:
-            pass
+        if not self._closed:
+            self.close()
 
     def export_ast(self) -> NativeIgesAst:
         """Export the parsed IGES AST or structured parse error from this handle."""
@@ -919,7 +728,7 @@ class NativeIgesDocument:
             e_cnt = _I64(0)
             v_cnt = _I64(0)
             fn = self._library["phx_mc_iges_extract_param_reals"]
-            _raise_for_call(
+            _check_bulk_extract_status(
                 fn(
                     self._handle,
                     etype,
@@ -941,7 +750,7 @@ class NativeIgesDocument:
             offsets = np.zeros((ne + 1,), dtype=np.int64)
             values = np.empty((nv,), dtype=np.float64)
             if ne > 0 or nv > 0:
-                _raise_for_call(
+                _check_bulk_extract_status(
                     fn(
                         self._handle,
                         etype,
@@ -1178,11 +987,12 @@ class NativeBrepSession:
         *,
         cad_model: CadModel | None = None,
     ) -> None:
+        self._closed = True
         self._handle = handle
         self._library = library
         self._lock = threading.Lock()
-        self._closed = False
         self._cad_model = cad_model
+        self._closed = False
 
     def __copy__(self) -> NoReturn:
         raise TypeError("NativeBrepSession owns a native handle and cannot be copied.")
@@ -1255,11 +1065,8 @@ class NativeBrepSession:
         self.close()
 
     def __del__(self) -> None:
-        try:
-            if not getattr(self, "_closed", True):
-                self.close()
-        except BaseException:
-            pass
+        if not self._closed:
+            self.close()
 
     @property
     def generation(self) -> int:

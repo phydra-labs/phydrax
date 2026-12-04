@@ -269,9 +269,16 @@ def _clean_environment(runner: Path | None = None, /) -> dict[str, str]:
 
 
 def _json_command(
-    python: Path, code: str, /, *, cwd: Path, environment: dict[str, str], evidence: Path
+    python: Path,
+    code: str,
+    /,
+    *,
+    cwd: Path,
+    environment: dict[str, str],
+    evidence: Path,
+    expect_compute: bool = False,
 ) -> dict[str, object]:
-    wrapped = _guarded_code("    exec(" + repr(code) + ")")
+    wrapped = _guarded_code("    exec(" + repr(code) + ")", expect_compute=expect_compute)
     output = _command(
         [str(python), "-c", wrapped], cwd=cwd, env=environment, evidence=evidence
     )
@@ -330,15 +337,24 @@ else:
 
 
 def _native_probe(
-    python: Path, /, *, cwd: Path, environment: dict[str, str], evidence: Path
+    python: Path,
+    /,
+    *,
+    cwd: Path,
+    environment: dict[str, str],
+    evidence: Path,
+    expect_compute: bool = False,
 ) -> dict[str, object]:
-    code = r"""
-import importlib.metadata, json, pathlib, sys
+    code = (
+        f"expect_compute = {expect_compute!r}\n"
+        + r"""
+import importlib.metadata, importlib.util, json, pathlib, sys
 import phydrax as phx
 from phydrax._compute import compute_available, compute_identity, load_compute
 from phydrax._meshcore import load_meshcore, meshcore_available, meshcore_identity
+prefix = pathlib.Path(sys.prefix).resolve()
 phydrax_path = pathlib.Path(phx.__file__).resolve()
-if not phydrax_path.is_relative_to(pathlib.Path(sys.prefix).resolve()):
+if not phydrax_path.is_relative_to(prefix):
     raise RuntimeError(f"phydrax imported outside the isolated environment: {phydrax_path}")
 if not meshcore_available():
     raise RuntimeError("Installed native phase lacks a usable ABI-matched meshcore library.")
@@ -347,25 +363,47 @@ meshcore_version = importlib.metadata.version("phydrax-meshcore")
 if phydrax_version != meshcore_version:
     raise RuntimeError(f"Mismatched installed wheels: phydrax {phydrax_version}, meshcore {meshcore_version}.")
 record = {"status": "passed", "python": sys.version, "prefix": sys.prefix, "phydrax_path": str(phydrax_path), "phydrax_version": phydrax_version, "meshcore_version": meshcore_version, "meshcore_identity": meshcore_identity(), "meshcore_library_path": str(load_meshcore().path.resolve())}
+if expect_compute and not compute_available():
+    raise RuntimeError("Installed native phase expects phydrax-compute but lacks a usable ABI-matched compute library.")
 if compute_available():
+    import phydrax_compute as _compute_package
     compute_version = importlib.metadata.version("phydrax-compute")
     if phydrax_version != compute_version:
         raise RuntimeError(f"Mismatched installed wheels: phydrax {phydrax_version}, compute {compute_version}.")
     compute_lib = load_compute()
-    if not compute_lib.path.resolve().is_relative_to(pathlib.Path(sys.prefix).resolve()):
+    compute_package_path = pathlib.Path(_compute_package.__file__).resolve()
+    compute_lib_path = compute_lib.path.resolve()
+    compute_wheel_library_path = pathlib.Path(_compute_package.library_path()).resolve()
+    if not compute_package_path.is_relative_to(prefix) or not compute_lib_path.is_relative_to(prefix):
         raise RuntimeError(f"compute loaded outside the isolated environment: {compute_lib.path}")
+    if compute_lib_path != compute_wheel_library_path:
+        raise RuntimeError(f"compute did not load the installed phydrax-compute wheel library: {compute_lib_path} != {compute_wheel_library_path}")
+    if importlib.util.find_spec("scipy") is not None and not compute_lib.blas_registered:
+        raise RuntimeError("Installed phydrax-compute did not register SciPy LP64 BLAS/LAPACK capsules despite SciPy being installed.")
     record["compute_version"] = compute_version
     record["compute_identity"] = compute_identity()
-    record["compute_library_path"] = str(compute_lib.path.resolve())
+    record["compute_library_path"] = str(compute_lib_path)
     record["compute_blas_registered"] = bool(compute_lib.blas_registered)
 print(json.dumps(record))
 """
+    )
     return _json_command(
-        python, code, cwd=cwd, environment=environment, evidence=evidence
+        python,
+        code,
+        cwd=cwd,
+        environment=environment,
+        evidence=evidence,
+        expect_compute=expect_compute,
     )
 
 
-def _guarded_code(body: str, /, *, expected_runner: Path | None = None) -> str:
+def _guarded_code(
+    body: str,
+    /,
+    *,
+    expected_runner: Path | None = None,
+    expect_compute: bool = False,
+) -> str:
     roots = json.dumps(BLOCKED_ENGINES)
     qualification_root = (
         "None"
@@ -407,12 +445,12 @@ if expected_qualification_root is not None:
         if module_path is None or not pathlib.Path(module_path).resolve().is_relative_to(expected_qualification_root):
             raise RuntimeError("Qualification callable loaded outside the isolated runner: " + module_name)
 import phydrax as _phx
-if not pathlib.Path(_phx.__file__).resolve().is_relative_to(pathlib.Path(sys.prefix).resolve()):
+_prefix = pathlib.Path(sys.prefix).resolve()
+if not pathlib.Path(_phx.__file__).resolve().is_relative_to(_prefix):
     raise RuntimeError("Installed workflow imported Phydrax from outside its isolated environment.")
 from phydrax._meshcore import load_meshcore as _load_meshcore, meshcore_available as _meshcore_available
 if _meshcore_available():
     import phydrax_meshcore as _meshcore_package
-    _prefix = pathlib.Path(sys.prefix).resolve()
     _package_path = pathlib.Path(_meshcore_package.__file__).resolve()
     _library_path = _load_meshcore().path.resolve()
     _wheel_library_path = pathlib.Path(_meshcore_package.library_path()).resolve()
@@ -420,6 +458,19 @@ if _meshcore_available():
         raise RuntimeError("Native workflow loaded meshcore outside its isolated environment.")
     if _library_path != _wheel_library_path:
         raise RuntimeError("Native workflow did not load the installed meshcore wheel's library.")
+from phydrax._compute import compute_available as _compute_available, load_compute as _load_compute
+_expect_compute = {expect_compute!r}
+if _expect_compute and not _compute_available():
+    raise RuntimeError("Native workflow expected phydrax-compute but lacks a usable ABI-matched compute library.")
+if _compute_available():
+    import phydrax_compute as _compute_package
+    _compute_package_path = pathlib.Path(_compute_package.__file__).resolve()
+    _compute_library_path = _load_compute().path.resolve()
+    _compute_wheel_library_path = pathlib.Path(_compute_package.library_path()).resolve()
+    if not _compute_package_path.is_relative_to(_prefix) or not _compute_library_path.is_relative_to(_prefix):
+        raise RuntimeError("Native workflow loaded compute outside its isolated environment.")
+    if _compute_library_path != _compute_wheel_library_path:
+        raise RuntimeError("Native workflow did not load the installed compute wheel's library.")
 loaded = sorted(name for name in sys.modules if any(name == root or name.startswith(root + ".") for root in blocked))
 if attempted or loaded:
     raise RuntimeError("Engine-free workflow attempted/loaded optional engines: " + repr({{"attempted": attempted, "loaded": loaded}}))
@@ -429,7 +480,13 @@ if exit_code:
 
 
 def _run_guarded_cli(
-    python: Path, /, *, cwd: Path, environment: dict[str, str], evidence: Path
+    python: Path,
+    /,
+    *,
+    cwd: Path,
+    environment: dict[str, str],
+    evidence: Path,
+    expect_compute: bool = False,
 ) -> dict[str, object]:
     argv = [
         "tools.meshing_qualification",
@@ -441,7 +498,11 @@ def _run_guarded_cli(
     body = f"    sys.argv = {argv!r}\n    runpy.run_module('tools.meshing_qualification', run_name='__main__')"
     runner = Path(environment["PYTHONPATH"]).expanduser().resolve()
     output = _command(
-        [str(python), "-c", _guarded_code(body, expected_runner=runner)],
+        [
+            str(python),
+            "-c",
+            _guarded_code(body, expected_runner=runner, expect_compute=expect_compute),
+        ],
         cwd=cwd,
         env=environment,
         evidence=evidence,
@@ -547,6 +608,10 @@ def qualify(arguments: argparse.Namespace, *, evidence: Path) -> dict[str, objec
         raise RuntimeError(
             "Pass both --wheel and --meshcore-wheel, or omit both to build matching wheels."
         )
+    if wheel_arguments[0] is None and arguments.compute_wheel is not None:
+        raise RuntimeError(
+            "Pass --wheel and --meshcore-wheel alongside --compute-wheel, or omit all three to build matching wheels."
+        )
     with tempfile.TemporaryDirectory(
         prefix="phydrax-native-dependency-isolation-"
     ) as directory_name:
@@ -613,6 +678,7 @@ def qualify(arguments: argparse.Namespace, *, evidence: Path) -> dict[str, objec
                 "base_missing_meshcore_refusal": missing_meshcore,
                 "native": "not-requested",
             }
+        expect_compute = compute_wheel is not None
         native_wheels = [str(meshcore_wheel)]
         if compute_wheel is not None:
             native_wheels.append(str(compute_wheel))
@@ -631,8 +697,20 @@ def qualify(arguments: argparse.Namespace, *, evidence: Path) -> dict[str, objec
             evidence=evidence,
         )
         native_identity = _native_probe(
-            installed_python, cwd=directory, environment=isolated_env, evidence=evidence
+            installed_python,
+            cwd=directory,
+            environment=isolated_env,
+            evidence=evidence,
+            expect_compute=expect_compute,
         )
+        if expect_compute and (
+            native_identity.get("compute_version") != compute_version
+            or native_identity.get("compute_blas_registered") is not True
+        ):
+            raise RuntimeError(
+                "Installed native probe did not verify phydrax-compute version and SciPy BLAS registration: "
+                + repr(native_identity)
+            )
         runner = directory / "runner"
         tools_root = runner / "tools"
         tools_root.mkdir(parents=True)
@@ -648,6 +726,7 @@ def qualify(arguments: argparse.Namespace, *, evidence: Path) -> dict[str, objec
             cwd=directory,
             environment=engine_free_env,
             evidence=evidence,
+            expect_compute=expect_compute,
         )
         records = _validate_native_results(native)
         for name in NATIVE_SCENARIOS:

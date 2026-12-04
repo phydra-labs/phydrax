@@ -976,7 +976,7 @@ bool traverse_ray_pass(const phx_mc_bvh_tree_view& tree, const TriangleSoup& sou
                        const int32_t* entity_ids, const double* origin, const double* u_dir,
                        double max_distance, const RayQueryConfig& config, int32_t step_limit,
                        double tie_anchor, std::vector<int64_t>& stack, RayCandidate& best,
-                       int32_t& steps, int32_t& tests) noexcept {
+                       int32_t& steps, int32_t& tests) {
   const auto stack_cap = static_cast<std::size_t>(config.stack_capacity);
   stack.clear();
   stack.push_back(0);
@@ -1054,8 +1054,7 @@ bool traverse_ray_pass(const phx_mc_bvh_tree_view& tree, const TriangleSoup& sou
 void ray_intersect_one(const phx_mc_bvh_tree_view& tree, const TriangleSoup& soup,
                        const int32_t* entity_ids, const double* origin, const double* direction,
                        double max_distance, const RayQueryConfig& config,
-                       std::vector<int64_t>& stack, int64_t query,
-                       const RayOutput& output) noexcept {
+                       std::vector<int64_t>& stack, int64_t query, const RayOutput& output) {
   double* point_out = output.points + 3 * query;
   double* bary_out = output.barycentric + 3 * query;
   double* normal_out = output.normals + 3 * query;
@@ -1721,9 +1720,14 @@ bool certify_sqrt_bounds(const ExactSqDist& sq, double& out_lo, double& out_hi) 
   }
   int64_t s_num = 0;
   int64_t s_den = 0;
-  const double f_num = wide_top64(sq.num, s_num);
-  const double f_den = wide_top64(sq.den, s_den);
-  const int64_t total_exp = sq.exp2 + s_num - s_den;
+  const double raw_num = wide_top64(sq.num, s_num);
+  const double raw_den = wide_top64(sq.den, s_den);
+  int e_num = 0;
+  int e_den = 0;
+  const double f_num = std::frexp(raw_num, &e_num);
+  const double f_den = std::frexp(raw_den, &e_den);
+  const int64_t total_exp =
+      sq.exp2 + s_num - s_den + static_cast<int64_t>(e_num) - static_cast<int64_t>(e_den);
   const int64_t half = total_exp >= 0 ? (total_exp / 2) : ((total_exp - 1) / 2);
   const int rem = static_cast<int>(total_exp - 2 * half);
   const double root_mant = std::sqrt(std::ldexp(f_num / f_den, rem));
@@ -1992,8 +1996,7 @@ enum class VisStatus : int32_t {
 VisStatus check_chain_visibility(const phx_mc_bvh_tree_view& tree, const TriangleSoup& soup,
                                  const int32_t* entity_ids, const RayQueryConfig& any_config,
                                  const double* chain, int32_t vertex_count, double vis_tol,
-                                 std::vector<int64_t>& stack,
-                                 int32_t& unresolved_ray_status) noexcept {
+                                 std::vector<int64_t>& stack, int32_t& unresolved_ray_status) {
   const int32_t seg_count = vertex_count - 1;
   for (int32_t s = 0; s < seg_count; ++s) {
     double delta[3];
@@ -2050,9 +2053,9 @@ VisStatus check_chain_visibility(const phx_mc_bvh_tree_view& tree, const Triangl
 }
 
 bool specular_image_chain(const double tx[3], const double rx[3], const TriangleSoup& soup,
-                          const double* face_normals, const std::vector<int32_t>& seq,
-                          double bary_tol, std::vector<double>& pts_out,
-                          std::vector<double>& norms_out, std::vector<double>& images_scratch) {
+                          const double* face_normals, std::span<const int32_t> seq, double bary_tol,
+                          std::vector<double>& pts_out, std::vector<double>& norms_out,
+                          std::vector<double>& images_scratch) {
   const std::size_t k = seq.size();
   images_scratch.resize((k + 1) * 3);
   std::copy(tx, tx + 3, images_scratch.data());
@@ -2213,7 +2216,8 @@ int32_t prepare_polyhedral_locator(int64_t vertex_count, const double* vertices,
                                    PolyhedralLocator& out) {
   out = PolyhedralLocator{};
   out.cell_count = cell_count;
-  out.leaf_width = leaf_size > 0 ? leaf_size : 8;
+  const int64_t requested_leaf_width = leaf_size > 0 ? leaf_size : 8;
+  out.leaf_width = std::min(requested_leaf_width, std::max<int64_t>(1, cell_count));
 
   bool in_domain = true;
   out.vertices.resize(static_cast<std::size_t>(vertex_count) * 3);
@@ -2367,6 +2371,9 @@ int32_t prepare_polyhedral_locator(int64_t vertex_count, const double* vertices,
     if (left[static_cast<std::size_t>(n)] < 0) {
       leaf[static_cast<std::size_t>(n)] = leaf_count++;
     }
+  }
+  if (!phx::mc::addressable(leaf_count, out.leaf_width, sizeof(int64_t))) {
+    return PHX_MC_INVALID_ARGUMENT;
   }
   out.leaf_items.assign(static_cast<std::size_t>(leaf_count * out.leaf_width), -1);
   for (int64_t n = node_count; n-- > 0;) {
@@ -2531,6 +2538,24 @@ int32_t exact_triangle_distance_bounds(const phx_mc_bvh_tree_view& tree, const T
 
 int32_t sbr_keller_discover(const phx_mc_sbr_keller_request& req,
                             phx_mc_sbr_keller_output& output) {
+  const auto mp = static_cast<std::size_t>(req.max_paths);
+  const auto mb_out = static_cast<std::size_t>(req.max_bounces);
+  std::fill_n(output.vertices, mp * (mb_out + 2) * 3, 0.0);
+  if (mb_out > 0) {
+    std::fill_n(output.normals, mp * mb_out * 3, 0.0);
+    std::fill_n(output.face_indices, mp * mb_out, -1);
+    std::fill_n(output.edge_indices, mp * mb_out, -1);
+    std::fill_n(output.interaction_kinds, mp * mb_out, -1);
+    std::fill_n(output.object_indices, mp * mb_out, -1);
+  }
+  std::fill_n(output.valid_mask, mp, uint8_t{0});
+  std::fill_n(output.bounce_counts, mp, 0);
+  std::fill_n(output.path_hashes, mp, UINT64_C(0));
+  output.valid_path_count = 0;
+  output.total_discovered_count = 0;
+  output.discovery_overflow = 0;
+  output.unresolved_ray_status = 0;
+
   const phx_mc_bvh_tree_view& tree = *req.tree;
   const TriangleSoup soup{req.vertices, req.faces};
   const int64_t tri_count = tree.item_count;
@@ -2638,7 +2663,10 @@ int32_t sbr_keller_discover(const phx_mc_sbr_keller_request& req,
     }
     std::vector<uint8_t> active(n_rays, uint8_t{1});
     std::vector<int32_t> visited(n_rays * mb, -1);
-    std::vector<std::vector<int32_t>> raw_sequences;
+    std::vector<int32_t> raw_seq_data;
+    std::vector<int32_t> raw_seq_len;
+    raw_seq_data.reserve(n_rays * mb);
+    raw_seq_len.reserve(n_rays);
 
     std::vector<std::size_t> active_indices;
     std::vector<double> batch_origins;
@@ -2690,7 +2718,10 @@ int32_t sbr_keller_discover(const phx_mc_sbr_keller_request& req,
         const std::size_t ri = active_indices[li];
         const int32_t f_idx = r_tri[li];
         visited[ri * mb + bounce] = f_idx;
-        raw_sequences.emplace_back(visited.data() + ri * mb, visited.data() + ri * mb + bounce + 1);
+        const std::size_t seq_off = raw_seq_data.size();
+        raw_seq_data.resize(seq_off + mb, -1);
+        std::copy_n(visited.data() + ri * mb, bounce + 1, raw_seq_data.data() + seq_off);
+        raw_seq_len.push_back(static_cast<int32_t>(bounce + 1));
         double n[3] = {r_norms[3 * li], r_norms[3 * li + 1], r_norms[3 * li + 2]};
         const double* d_in = dirs.data() + 3 * ri;
         if (dot3(d_in, n) > 0.0) {
@@ -2715,11 +2746,25 @@ int32_t sbr_keller_discover(const phx_mc_sbr_keller_request& req,
       }
     }
 
-    std::sort(raw_sequences.begin(), raw_sequences.end());
-    raw_sequences.erase(std::unique(raw_sequences.begin(), raw_sequences.end()),
-                        raw_sequences.end());
+    std::vector<std::size_t> seq_order(raw_seq_len.size());
+    std::iota(seq_order.begin(), seq_order.end(), std::size_t{0});
+    const auto seq_less = [&](std::size_t a, std::size_t b) noexcept {
+      const int32_t* pa = raw_seq_data.data() + a * mb;
+      const int32_t* pb = raw_seq_data.data() + b * mb;
+      for (std::size_t k = 0; k < mb; ++k) {
+        if (pa[k] != pb[k]) return pa[k] < pb[k];
+      }
+      return false;
+    };
+    const auto seq_equal = [&](std::size_t a, std::size_t b) noexcept {
+      const int32_t* pa = raw_seq_data.data() + a * mb;
+      const int32_t* pb = raw_seq_data.data() + b * mb;
+      return std::equal(pa, pa + mb, pb);
+    };
+    std::sort(seq_order.begin(), seq_order.end(), seq_less);
+    seq_order.erase(std::unique(seq_order.begin(), seq_order.end(), seq_equal), seq_order.end());
 
-    const std::size_t seq_count = raw_sequences.size();
+    const std::size_t seq_count = seq_order.size();
     if (seq_count > 0) {
       std::vector<uint8_t> seq_keep(seq_count, uint8_t{0});
       std::vector<int32_t> seq_unres(seq_count, 0);
@@ -2734,12 +2779,13 @@ int32_t sbr_keller_discover(const phx_mc_sbr_keller_request& req,
         stack.reserve(
             static_cast<std::size_t>(std::min<int64_t>(tree.node_count, req.stack_capacity)));
         for (std::size_t idx = begin; idx < end; ++idx) {
-          const auto& seq = raw_sequences[idx];
+          const std::size_t row = seq_order[idx];
+          const auto b = static_cast<std::size_t>(raw_seq_len[row]);
+          const std::span<const int32_t> seq(raw_seq_data.data() + row * mb, b);
           if (!specular_image_chain(req.tx, req.rx, soup, face_normals, seq, 1.0e-6, pts, norms,
                                     images_scratch)) {
             continue;
           }
-          const std::size_t b = seq.size();
           chain.resize((b + 2) * 3);
           std::copy(req.tx, req.tx + 3, chain.data());
           std::copy(pts.begin(), pts.end(), chain.data() + 3);
@@ -2756,7 +2802,7 @@ int32_t sbr_keller_discover(const phx_mc_sbr_keller_request& req,
             DiscoveredPath cand{};
             cand.bounce_count = static_cast<int32_t>(b);
             cand.kinds.assign(b, PHX_MC_PATH_INTERACTION_SPECULAR);
-            cand.faces = seq;
+            cand.faces.assign(seq.begin(), seq.end());
             cand.edges.assign(b, -1);
             cand.objs.resize(b);
             for (std::size_t j = 0; j < b; ++j)
@@ -2889,22 +2935,9 @@ int32_t sbr_keller_discover(const phx_mc_sbr_keller_request& req,
               return a.kinds < b.kinds;
             });
 
-  const auto mp = static_cast<std::size_t>(req.max_paths);
-  const auto mb = static_cast<std::size_t>(req.max_bounces);
+  const auto mb = mb_out;
   const std::size_t total = discovered.size();
   const std::size_t kept = std::min(total, mp);
-
-  std::fill_n(output.vertices, mp * (mb + 2) * 3, 0.0);
-  if (mb > 0) {
-    std::fill_n(output.normals, mp * mb * 3, 0.0);
-    std::fill_n(output.face_indices, mp * mb, -1);
-    std::fill_n(output.edge_indices, mp * mb, -1);
-    std::fill_n(output.interaction_kinds, mp * mb, -1);
-    std::fill_n(output.object_indices, mp * mb, -1);
-  }
-  std::fill_n(output.valid_mask, mp, uint8_t{0});
-  std::fill_n(output.bounce_counts, mp, 0);
-  std::fill_n(output.path_hashes, mp, UINT64_C(0));
 
   for (std::size_t slot = 0; slot < kept; ++slot) {
     const DiscoveredPath& p = discovered[slot];

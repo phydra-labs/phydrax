@@ -304,7 +304,7 @@ struct BigInt {
     return a;
   }
 
-  [[nodiscard]] double to_double() const noexcept {
+  [[nodiscard]] double to_double() const {
     if (is_zero()) return 0.0;
     double val = 0.0;
     for (size_t i = limbs.size(); i-- > 0;) {
@@ -339,7 +339,8 @@ struct BigInt {
   }
 
   // Returns false if value does not fit in signed two's-complement nbytes.
-  bool to_twos_complement_le(uint8_t* out, size_t nbytes) const noexcept {
+  bool to_twos_complement_le(uint8_t* out, size_t nbytes) const {
+    if (nbytes == 0 || out == nullptr) return false;
     std::memset(out, 0, nbytes);
     if (is_zero()) return true;
     // Signed nbytes holds [-(2^(8*nbytes-1)), 2^(8*nbytes-1) - 1].
@@ -449,7 +450,7 @@ struct BigRat {
   bool operator==(const BigRat& o) const { return cmp(*this, o) == 0; }
   bool operator<(const BigRat& o) const { return cmp(*this, o) < 0; }
 
-  [[nodiscard]] double to_double() const noexcept {
+  [[nodiscard]] double to_double() const {
     if (is_zero()) return 0.0;
     const size_t nb = num.bit_length();
     const size_t db = den.bit_length();
@@ -1569,6 +1570,17 @@ int32_t amr_cut_cell_2d(const int64_t* cell_coord, int64_t divisions, const doub
   out.fluid_measure = fluid_area;
 
   if (out.vertex_points == nullptr) return PHX_MC_OK;
+  if (out.component_capacity < 0 || out.vertex_capacity < 0 || out.face_capacity < 0 ||
+      out.face_vertex_capacity < 0 || out.simplex_capacity < 0 || out.vertex_is_cut == nullptr ||
+      out.vertex_grid_keys == nullptr || out.vertex_edge_frac == nullptr ||
+      out.vertex_references == nullptr || out.vertex_body_tags == nullptr ||
+      out.comp_measures == nullptr || out.comp_centroids == nullptr ||
+      out.comp_face_offsets == nullptr || out.comp_simplex_offsets == nullptr ||
+      out.face_vertex_offsets == nullptr || out.face_vertices == nullptr ||
+      out.face_kinds == nullptr || out.face_axes == nullptr || out.face_sides == nullptr ||
+      out.face_body_tags == nullptr || out.simplex_points == nullptr) {
+    return PHX_MC_INVALID_ARGUMENT;
+  }
   if (out.component_count > out.component_capacity || out.vertex_count > out.vertex_capacity ||
       out.face_count > out.face_capacity || out.face_vertex_count > out.face_vertex_capacity ||
       out.simplex_count > out.simplex_capacity) {
@@ -2027,6 +2039,17 @@ int32_t amr_cut_cell_3d(const int64_t* cell_coord, int64_t divisions, const doub
   out.fluid_measure = fluid_vol;
 
   if (out.vertex_points == nullptr) return PHX_MC_OK;
+  if (out.component_capacity < 0 || out.vertex_capacity < 0 || out.face_capacity < 0 ||
+      out.face_vertex_capacity < 0 || out.simplex_capacity < 0 || out.vertex_is_cut == nullptr ||
+      out.vertex_grid_keys == nullptr || out.vertex_edge_frac == nullptr ||
+      out.vertex_references == nullptr || out.vertex_body_tags == nullptr ||
+      out.comp_measures == nullptr || out.comp_centroids == nullptr ||
+      out.comp_face_offsets == nullptr || out.comp_simplex_offsets == nullptr ||
+      out.face_vertex_offsets == nullptr || out.face_vertices == nullptr ||
+      out.face_kinds == nullptr || out.face_axes == nullptr || out.face_sides == nullptr ||
+      out.face_body_tags == nullptr || out.simplex_points == nullptr) {
+    return PHX_MC_INVALID_ARGUMENT;
+  }
   if (out.component_count > out.component_capacity || out.vertex_count > out.vertex_capacity ||
       out.face_count > out.face_capacity || out.face_vertex_count > out.face_vertex_capacity ||
       out.simplex_count > out.simplex_capacity) {
@@ -2215,10 +2238,12 @@ int32_t clip_tet_halfspaces_exact(const uint8_t* tet_num, const uint8_t* tet_den
                                   const uint8_t* plane_rhs_num, const uint8_t* plane_rhs_den,
                                   phx_mc_exact_plane_clip_output& out) {
   const size_t in_bytes = static_cast<size_t>(input_word_limbs) * 8;
-  auto read_rat = [&](const uint8_t* n_buf, const uint8_t* d_buf, size_t idx) -> BigRat {
+  auto read_rat = [&](const uint8_t* n_buf, const uint8_t* d_buf, size_t idx, BigRat& dst) -> bool {
     BigInt n = BigInt::from_twos_complement_le(n_buf + idx * in_bytes, in_bytes);
     BigInt d = BigInt::from_twos_complement_le(d_buf + idx * in_bytes, in_bytes);
-    return BigRat(std::move(n), std::move(d));
+    if (d.is_zero()) return false;
+    dst = BigRat(std::move(n), std::move(d));
+    return true;
   };
 
   using RatPt3 = std::array<BigRat, 3>;
@@ -2236,7 +2261,7 @@ int32_t clip_tet_halfspaces_exact(const uint8_t* tet_num, const uint8_t* tet_den
   std::vector<RatPt3> verts(4);
   for (size_t v = 0; v < 4; ++v) {
     for (size_t a = 0; a < 3; ++a) {
-      verts[v][a] = read_rat(tet_num, tet_den, 3 * v + a);
+      if (!read_rat(tet_num, tet_den, 3 * v + a, verts[v][a])) return PHX_MC_INVALID_INPUT;
     }
   }
   // Check positive volume & orient tetrahedron faces outward.
@@ -2252,9 +2277,11 @@ int32_t clip_tet_halfspaces_exact(const uint8_t* tet_num, const uint8_t* tet_den
   std::vector<ExactPlane> planes(static_cast<size_t>(plane_count));
   for (size_t p = 0; p < static_cast<size_t>(plane_count); ++p) {
     for (size_t a = 0; a < 3; ++a) {
-      planes[p].normal[a] = read_rat(plane_normal_num, plane_normal_den, 3 * p + a);
+      if (!read_rat(plane_normal_num, plane_normal_den, 3 * p + a, planes[p].normal[a])) {
+        return PHX_MC_INVALID_INPUT;
+      }
     }
-    planes[p].rhs = read_rat(plane_rhs_num, plane_rhs_den, p);
+    if (!read_rat(plane_rhs_num, plane_rhs_den, p, planes[p].rhs)) return PHX_MC_INVALID_INPUT;
   }
 
   // Initial polytope faces of the tetrahedron (outward CCW).
@@ -2555,6 +2582,10 @@ int32_t fracture_clip_cell_plane(int64_t vertex_count, const double* vertices, i
   *out_face_count = static_cast<int64_t>(cell.faces.size());
   *out_fv_count = fv_total;
   if (out_vertices == nullptr) return PHX_MC_OK;
+  if (out_vertex_capacity < 0 || out_face_capacity < 0 || out_fv_capacity < 0 ||
+      out_face_offsets == nullptr || out_face_vertices == nullptr || out_face_normals == nullptr) {
+    return PHX_MC_INVALID_ARGUMENT;
+  }
   if (*out_vertex_count > out_vertex_capacity || *out_face_count > out_face_capacity ||
       *out_fv_count > out_fv_capacity) {
     return PHX_MC_CAPACITY_EXCEEDED;
@@ -2609,27 +2640,44 @@ int32_t fracture_clip_voronoi_cells(int64_t shell_vertex_count, const double* sh
 
   std::vector<ConvexCell> result_cells;
   result_cells.reserve(static_cast<size_t>(site_count));
-  std::vector<int64_t> order(static_cast<size_t>(site_count));
+  std::vector<std::pair<double, int64_t>> order(static_cast<size_t>(site_count));
+
+  auto compute_max_radius = [](const ConvexCell& c, const double* si) noexcept -> double {
+    double max_r_sq = 0.0;
+    for (const auto& v : c.verts) {
+      const double dx = v[0] - si[0];
+      const double dy = v[1] - si[1];
+      const double dz = v[2] - si[2];
+      const double r_sq = (dx * dx + dy * dy) + dz * dz;
+      if (r_sq > max_r_sq) max_r_sq = r_sq;
+    }
+    return std::sqrt(max_r_sq);
+  };
 
   for (int64_t i = 0; i < site_count; ++i) {
     ConvexCell cell = shell;
     const double* si = sites + 3 * i;
-    std::iota(order.begin(), order.end(), int64_t{0});
-    std::stable_sort(order.begin(), order.end(), [&](int64_t a, int64_t b) {
-      const double da0 = sites[3 * a + 0] - si[0], da1 = sites[3 * a + 1] - si[1],
-                   da2 = sites[3 * a + 2] - si[2];
-      const double db0 = sites[3 * b + 0] - si[0], db1 = sites[3 * b + 1] - si[1],
-                   db2 = sites[3 * b + 2] - si[2];
-      return ((da0 * da0 + da1 * da1) + da2 * da2) < ((db0 * db0 + db1 * db1) + db2 * db2);
-    });
+    for (int64_t k = 0; k < site_count; ++k) {
+      const double dx = sites[3 * k + 0] - si[0];
+      const double dy = sites[3 * k + 1] - si[1];
+      const double dz = sites[3 * k + 2] - si[2];
+      order[static_cast<size_t>(k)] = {(dx * dx + dy * dy) + dz * dz, k};
+    }
+    std::stable_sort(order.begin(), order.end(),
+                     [](const auto& a, const auto& b) { return a.first < b.first; });
+    double r_max = compute_max_radius(cell, si);
     bool alive = true;
-    for (int64_t j : order) {
+    for (const auto& [dist_sq, j] : order) {
       if (j == i) continue;
+      const double dist = std::sqrt(dist_sq);
+      if (dist <= 1.0e-12 * iso_scale) continue;
+      // For every vertex v in cell, (v - mid).n = (v - si).n - dist/2 <= r_max - dist/2.
+      // Because `order` is sorted by increasing distance, once dist > 2 * r_max no
+      // remaining bisector halfspace can intersect the current clipped cell.
+      if (dist > 2.0 * r_max * (1.0 + 1.0e-12)) break;
       const double dx = sites[3 * j + 0] - si[0];
       const double dy = sites[3 * j + 1] - si[1];
       const double dz = sites[3 * j + 2] - si[2];
-      const double dist = std::sqrt((dx * dx + dy * dy) + dz * dz);
-      if (dist <= 1.0e-12 * iso_scale) continue;
       const double n[3] = {dx / dist, dy / dist, dz / dist};
       const double mid[3] = {0.5 * (si[0] + sites[3 * j + 0]), 0.5 * (si[1] + sites[3 * j + 1]),
                              0.5 * (si[2] + sites[3 * j + 2])};
@@ -2644,6 +2692,7 @@ int32_t fracture_clip_voronoi_cells(int64_t shell_vertex_count, const double* sh
         alive = false;
         break;
       }
+      r_max = compute_max_radius(cell, si);
     }
     if (alive && cell_signed_volume(cell) > min_volume) {
       result_cells.push_back(std::move(cell));
@@ -2662,6 +2711,12 @@ int32_t fracture_clip_voronoi_cells(int64_t shell_vertex_count, const double* sh
   out.face_count = tot_f;
   out.fv_count = tot_fv;
   if (out.vertices == nullptr) return PHX_MC_OK;
+  if (out.cell_capacity < 0 || out.vertex_capacity < 0 || out.face_capacity < 0 ||
+      out.fv_capacity < 0 || out.cell_vertex_offsets == nullptr ||
+      out.cell_face_offsets == nullptr || out.face_vertex_offsets == nullptr ||
+      out.face_vertices == nullptr || out.face_normals == nullptr) {
+    return PHX_MC_INVALID_ARGUMENT;
+  }
   if (out.cell_count > out.cell_capacity || out.vertex_count > out.vertex_capacity ||
       out.face_count > out.face_capacity || out.fv_count > out.fv_capacity) {
     return PHX_MC_CAPACITY_EXCEEDED;
@@ -2755,21 +2810,61 @@ int32_t fracture_coplanar_interfaces(int64_t cell_count, const int64_t* cell_ver
     e2[2] = n[0] * e1[1] - n[1] * e1[0];
   };
 
-  for (int64_t i = 0; i < cell_count; ++i) {
-    const auto& bi = aabbs[static_cast<size_t>(i)];
-    const int64_t vi0 = cell_vertex_offsets[i];
-    for (int64_t j = i + 1; j < cell_count; ++j) {
-      const auto& bj = aabbs[static_cast<size_t>(j)];
-      if (bi[3] + pad < bj[0] || bj[3] + pad < bi[0] || bi[4] + pad < bj[1] ||
-          bj[4] + pad < bi[1] || bi[5] + pad < bj[2] || bj[5] + pad < bi[2]) {
-        continue;
+  const int64_t total_faces = cell_face_offsets[cell_count];
+  std::vector<std::array<double, 6>> face_aabbs(static_cast<size_t>(total_faces));
+  for (int64_t c = 0; c < cell_count; ++c) {
+    const int64_t vc0 = cell_vertex_offsets[c];
+    for (int64_t f = cell_face_offsets[c]; f < cell_face_offsets[c + 1]; ++f) {
+      double flo[3] = {std::numeric_limits<double>::infinity(),
+                       std::numeric_limits<double>::infinity(),
+                       std::numeric_limits<double>::infinity()};
+      double fhi[3] = {-std::numeric_limits<double>::infinity(),
+                       -std::numeric_limits<double>::infinity(),
+                       -std::numeric_limits<double>::infinity()};
+      for (int64_t k = face_vertex_offsets[f]; k < face_vertex_offsets[f + 1]; ++k) {
+        const double* pt = vertices + 3 * (vc0 + face_vertices[k]);
+        for (int d = 0; d < 3; ++d) {
+          flo[d] = std::min(flo[d], pt[d]);
+          fhi[d] = std::max(fhi[d], pt[d]);
+        }
       }
+      face_aabbs[static_cast<size_t>(f)] = {flo[0], flo[1], flo[2], fhi[0], fhi[1], fhi[2]};
+    }
+  }
+
+  auto boxes_overlap = [pad](const std::array<double, 6>& a,
+                             const std::array<double, 6>& b) noexcept -> bool {
+    return !(a[3] + pad < b[0] || b[3] + pad < a[0] || a[4] + pad < b[1] || b[4] + pad < a[1] ||
+             a[5] + pad < b[2] || b[5] + pad < a[2]);
+  };
+
+  // Sweep-and-prune cell order along x; bonds are sorted canonically by (left, right) below.
+  std::vector<int64_t> cell_order(static_cast<size_t>(cell_count));
+  std::iota(cell_order.begin(), cell_order.end(), int64_t{0});
+  std::stable_sort(cell_order.begin(), cell_order.end(), [&](int64_t a, int64_t b) {
+    return aabbs[static_cast<size_t>(a)][0] < aabbs[static_cast<size_t>(b)][0];
+  });
+
+  for (int64_t oi = 0; oi < cell_count; ++oi) {
+    const int64_t ci = cell_order[static_cast<size_t>(oi)];
+    const auto& b_ci = aabbs[static_cast<size_t>(ci)];
+    for (int64_t oj = oi + 1; oj < cell_count; ++oj) {
+      const int64_t cj = cell_order[static_cast<size_t>(oj)];
+      const auto& b_cj = aabbs[static_cast<size_t>(cj)];
+      if (b_cj[0] > b_ci[3] + pad) break;
+      if (!boxes_overlap(b_ci, b_cj)) continue;
+      const int64_t i = std::min(ci, cj);
+      const int64_t j = std::max(ci, cj);
+      const auto& bj = aabbs[static_cast<size_t>(j)];
+      const int64_t vi0 = cell_vertex_offsets[i];
       const int64_t vj0 = cell_vertex_offsets[j];
       double pair_area = 0.0;
       double pair_ctr[3] = {0.0, 0.0, 0.0};
       double pair_nrm[3] = {0.0, 0.0, 0.0};
 
       for (int64_t fi = cell_face_offsets[i]; fi < cell_face_offsets[i + 1]; ++fi) {
+        const auto& fbi = face_aabbs[static_cast<size_t>(fi)];
+        if (!boxes_overlap(fbi, bj)) continue;
         const double* ni = face_normals + 3 * fi;
         const int64_t fi0 = face_vertex_offsets[fi];
         const int64_t fi1 = face_vertex_offsets[fi + 1];
@@ -2777,6 +2872,8 @@ int32_t fracture_coplanar_interfaces(int64_t cell_count, const int64_t* cell_ver
         const double di = (ni[0] * p0i[0] + ni[1] * p0i[1]) + ni[2] * p0i[2];
 
         for (int64_t fj = cell_face_offsets[j]; fj < cell_face_offsets[j + 1]; ++fj) {
+          const auto& fbj = face_aabbs[static_cast<size_t>(fj)];
+          if (!boxes_overlap(fbi, fbj)) continue;
           const double* nj = face_normals + 3 * fj;
           const double ndot = (ni[0] * nj[0] + ni[1] * nj[1]) + ni[2] * nj[2];
           if (ndot > -1.0 + normal_tol) continue;
@@ -2850,8 +2947,16 @@ int32_t fracture_coplanar_interfaces(int64_t cell_count, const int64_t* cell_ver
     }
   }
 
+  std::sort(bonds.begin(), bonds.end(), [](const BondRec& a, const BondRec& b) {
+    return a.left != b.left ? a.left < b.left : a.right < b.right;
+  });
+
   *out_bond_count = static_cast<int64_t>(bonds.size());
   if (out_left == nullptr) return PHX_MC_OK;
+  if (out_bond_capacity < 0 || out_right == nullptr || out_areas == nullptr ||
+      out_normals == nullptr || out_centroids == nullptr) {
+    return PHX_MC_INVALID_ARGUMENT;
+  }
   if (*out_bond_count > out_bond_capacity) return PHX_MC_CAPACITY_EXCEEDED;
   for (size_t k = 0; k < bonds.size(); ++k) {
     out_left[k] = bonds[k].left;

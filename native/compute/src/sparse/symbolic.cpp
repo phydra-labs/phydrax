@@ -47,6 +47,20 @@ inline bool validate_csr_square(int64_t size, const int64_t* indptr, const int64
   return true;
 }
 
+inline bool validate_bijection(int64_t size, const int64_t* perm) {
+  if (size <= 0) return true;
+  if (perm == nullptr) return false;
+  std::vector<uint8_t> seen(static_cast<std::size_t>(size), 0);
+  for (int64_t i = 0; i < size; ++i) {
+    const int64_t v = perm[i];
+    if (v < 0 || v >= size) return false;
+    auto& slot = seen[static_cast<std::size_t>(v)];
+    if (slot != 0) return false;
+    slot = 1;
+  }
+  return true;
+}
+
 inline int64_t trapezoid_entries(int64_t columns, int64_t rows) noexcept {
   return columns * rows - (columns * (columns - 1)) / 2;
 }
@@ -272,10 +286,8 @@ int32_t sparse_column_etree_counts_impl(int64_t n_rows, int64_t n_cols, const in
   for (int64_t p = 0; p < nnz; ++p) {
     if (indices[p] < 0 || indices[p] >= n_cols) return PHX_COMPUTE_INVALID_ARGUMENT;
   }
-  for (int64_t c = 0; c < n_cols; ++c) {
-    if (inverse_col_perm[c] < 0 || inverse_col_perm[c] >= n_cols) {
-      return PHX_COMPUTE_INVALID_ARGUMENT;
-    }
+  if (!validate_bijection(n_cols, inverse_col_perm)) {
+    return PHX_COMPUTE_INVALID_ARGUMENT;
   }
 
   if (n_cols == 0) {
@@ -459,8 +471,8 @@ int32_t sparse_supernodal_counts_impl(int64_t size, const int64_t* indptr, const
     return PHX_COMPUTE_OK;
   }
 
-  for (int64_t i = 0; i < size; ++i) {
-    if (inverse_perm[i] < 0 || inverse_perm[i] >= size) return PHX_COMPUTE_INVALID_ARGUMENT;
+  if (!validate_bijection(size, inverse_perm)) {
+    return PHX_COMPUTE_INVALID_ARGUMENT;
   }
 
   // 1. symmetric_entries: one entry per (high >= low), preferring lower (conjugate == 0).
@@ -765,6 +777,9 @@ int32_t sparse_supernodal_analyze_impl(
       out_child_counts == nullptr || out_diagonal_targets == nullptr) {
     return PHX_COMPUTE_INVALID_ARGUMENT;
   }
+  if (!validate_bijection(size, permutation) || !validate_bijection(size, postorder)) {
+    return PHX_COMPUTE_INVALID_ARGUMENT;
+  }
   const int64_t updates_total = rows_total - size;
   if (updates_total > 0 && out_relative == nullptr) return PHX_COMPUTE_INVALID_ARGUMENT;
   if (num_pairs > 0 &&
@@ -972,14 +987,21 @@ int32_t sparse_ilu_symbolic_impl(int64_t size, const int64_t* indptr, const int6
   out->refusal_required = 0;
   out->refusal_limit = 0;
 
-  if (!tracker.reserve_fixed()) return publish_refusal();
+  if (size > 0 && size > std::numeric_limits<int64_t>::max() / size) {
+    return PHX_COMPUTE_INDEX_RANGE_ERROR;
+  }
 
   const auto sn = static_cast<std::size_t>(size);
-  std::vector<int64_t> inverse(sn);
+  std::vector<int64_t> inverse(sn, -1);
   for (int64_t i = 0; i < size; ++i) {
-    if (permutation[i] < 0 || permutation[i] >= size) return PHX_COMPUTE_INVALID_ARGUMENT;
-    inverse[static_cast<std::size_t>(permutation[i])] = i;
+    const int64_t p = permutation[i];
+    if (p < 0 || p >= size) return PHX_COMPUTE_INVALID_ARGUMENT;
+    auto& slot = inverse[static_cast<std::size_t>(p)];
+    if (slot != -1) return PHX_COMPUTE_INVALID_ARGUMENT;
+    slot = i;
   }
+
+  if (!tracker.reserve_fixed()) return publish_refusal();
 
   // Phase 1: diagonal entries.
   for (int64_t r = 0; r < size; ++r) {
@@ -1401,6 +1423,9 @@ int32_t sparse_ata_kkt_pattern_impl(int64_t n, int64_t m, int64_t num_zero_rows,
       max_symbolic_work < 1 || out == nullptr) {
     return PHX_COMPUTE_INVALID_ARGUMENT;
   }
+  if (out->entry_capacity < 0 || out->product_capacity < 0 || out->constraint_capacity < 0) {
+    return PHX_COMPUTE_INVALID_ARGUMENT;
+  }
   if (num_zero_rows > 0 && zero_rows == nullptr) return PHX_COMPUTE_INVALID_ARGUMENT;
   if (a_nnz > 0 && (a_rows == nullptr || a_cols == nullptr || a_edges == nullptr)) {
     return PHX_COMPUTE_INVALID_ARGUMENT;
@@ -1409,6 +1434,11 @@ int32_t sparse_ata_kkt_pattern_impl(int64_t n, int64_t m, int64_t num_zero_rows,
   if (num_blocks > 0 &&
       (block_starts == nullptr || block_stops == nullptr || block_kinds == nullptr)) {
     return PHX_COMPUTE_INVALID_ARGUMENT;
+  }
+
+  constexpr int64_t kMaxI32 = std::numeric_limits<int32_t>::max();
+  if (n > kMaxI32 || num_zero_rows > kMaxI32 || n > kMaxI32 - num_zero_rows) {
+    return PHX_COMPUTE_INDEX_RANGE_ERROR;
   }
 
   out->work_exceeded = 0;
@@ -1428,8 +1458,11 @@ int32_t sparse_ata_kkt_pattern_impl(int64_t n, int64_t m, int64_t num_zero_rows,
   // Stable row groups of A.
   std::vector<int64_t> row_counts(static_cast<std::size_t>(m), 0);
   for (int64_t p = 0; p < a_nnz; ++p) {
-    if (a_rows[p] < 0 || a_rows[p] >= m || a_cols[p] < 0 || a_cols[p] >= n) {
+    if (a_rows[p] < 0 || a_rows[p] >= m || a_cols[p] < 0 || a_cols[p] >= n || a_edges[p] < 0) {
       return PHX_COMPUTE_INVALID_ARGUMENT;
+    }
+    if (a_edges[p] > kMaxI32) {
+      return PHX_COMPUTE_INDEX_RANGE_ERROR;
     }
     ++row_counts[static_cast<std::size_t>(a_rows[p])];
   }
@@ -1450,7 +1483,21 @@ int32_t sparse_ata_kkt_pattern_impl(int64_t n, int64_t m, int64_t num_zero_rows,
 
   // First check exact work budget in canonical block/row/pair order.
   int64_t work = 0;
+  auto add_work = [&](int64_t left_cnt, int64_t right_cnt) noexcept -> bool {
+    if (left_cnt == 0 || right_cnt == 0) return true;
+    const int64_t remaining = max_symbolic_work - work;
+    if (left_cnt > remaining / right_cnt) {
+      const int64_t max_rem = std::numeric_limits<int64_t>::max() - work;
+      out->total_work = (left_cnt > max_rem / right_cnt) ? std::numeric_limits<int64_t>::max()
+                                                         : (work + left_cnt * right_cnt);
+      out->work_exceeded = 1;
+      return false;
+    }
+    work += left_cnt * right_cnt;
+    return true;
+  };
   for (int64_t b = 0; b < num_blocks; ++b) {
+    if (block_kinds[b] < 0 || block_kinds[b] > 2) return PHX_COMPUTE_INVALID_ARGUMENT;
     if (block_kinds[b] == 0) continue;  // ZeroCone
     const int64_t b_start = block_starts[b];
     const int64_t b_stop = block_stops[b];
@@ -1459,18 +1506,10 @@ int32_t sparse_ata_kkt_pattern_impl(int64_t n, int64_t m, int64_t num_zero_rows,
     for (int64_t rl = b_start; rl < b_stop; ++rl) {
       const int64_t l_sz = row_counts[static_cast<std::size_t>(rl)];
       if (orthant) {
-        work += l_sz * l_sz;
-        if (work > max_symbolic_work) {
-          out->total_work = work;
-          out->work_exceeded = 1;
-          return PHX_COMPUTE_CAPACITY_EXCEEDED;
-        }
+        if (!add_work(l_sz, l_sz)) return PHX_COMPUTE_CAPACITY_EXCEEDED;
       } else {
         for (int64_t rr = b_start; rr < b_stop; ++rr) {
-          work += l_sz * row_counts[static_cast<std::size_t>(rr)];
-          if (work > max_symbolic_work) {
-            out->total_work = work;
-            out->work_exceeded = 1;
+          if (!add_work(l_sz, row_counts[static_cast<std::size_t>(rr)])) {
             return PHX_COMPUTE_CAPACITY_EXCEEDED;
           }
         }
@@ -1496,6 +1535,11 @@ int32_t sparse_ata_kkt_pattern_impl(int64_t n, int64_t m, int64_t num_zero_rows,
     const int64_t b_stop = block_stops[b];
     const int64_t dim = b_stop - b_start;
     const bool orthant = (block_kinds[b] == 1);
+    if (orthant) {
+      if (dim > kMaxI32 - weight_cursor) return PHX_COMPUTE_INDEX_RANGE_ERROR;
+    } else if (dim > 0 && (dim > kMaxI32 || dim > (kMaxI32 - weight_cursor) / dim)) {
+      return PHX_COMPUTE_INDEX_RANGE_ERROR;
+    }
     for (int64_t local_l = 0; local_l < dim; ++local_l) {
       const int64_t rl = b_start + local_l;
       const int64_t ls = row_ptr[static_cast<std::size_t>(rl)];
@@ -1581,6 +1625,9 @@ int32_t sparse_ata_kkt_pattern_impl(int64_t n, int64_t m, int64_t num_zero_rows,
   const auto num_entries = static_cast<int64_t>(all_keys.size());
   const auto num_products = static_cast<int64_t>(prod_keys.size());
   const auto num_constraints = static_cast<int64_t>(constraint_keys.size());
+  if (num_entries > kMaxI32) {
+    return PHX_COMPUTE_INDEX_RANGE_ERROR;
+  }
   out->num_entries = num_entries;
   out->num_products = num_products;
   out->num_constraints = num_constraints;
@@ -1588,6 +1635,16 @@ int32_t sparse_ata_kkt_pattern_impl(int64_t n, int64_t m, int64_t num_zero_rows,
   if (out->entry_capacity < num_entries || out->product_capacity < num_products ||
       out->constraint_capacity < num_constraints) {
     return PHX_COMPUTE_CAPACITY_EXCEEDED;
+  }
+  if ((num_entries > 0 && (out->entry_rows == nullptr || out->entry_columns == nullptr)) ||
+      (q_nnz > 0 && out->quadratic_positions == nullptr) ||
+      (num_products > 0 && (out->product_positions == nullptr || out->product_left == nullptr ||
+                            out->product_right == nullptr || out->product_weights == nullptr)) ||
+      (num_constraints > 0 &&
+       (out->constraint_positions == nullptr || out->constraint_edges == nullptr)) ||
+      (n > 0 && out->primal_diagonal == nullptr) ||
+      (num_zero_rows > 0 && out->dual_diagonal == nullptr)) {
+    return PHX_COMPUTE_INVALID_ARGUMENT;
   }
 
   auto locate = [&](int64_t key) noexcept -> int32_t {
@@ -1633,10 +1690,24 @@ int32_t sparse_augmented_kkt_pattern_impl(int64_t n, int64_t nc, int64_t nd,
   if (n < 0 || nc < 0 || nd < 0 || h_nnz < 0 || j_nnz < 0 || out == nullptr) {
     return PHX_COMPUTE_INVALID_ARGUMENT;
   }
+  if (out->entry_capacity < 0 || out->equality_capacity < 0 || out->general_capacity < 0) {
+    return PHX_COMPUTE_INVALID_ARGUMENT;
+  }
+  if (nc > 0 && equality_indices == nullptr) return PHX_COMPUTE_INVALID_ARGUMENT;
+  if (nd > 0 && general_indices == nullptr) return PHX_COMPUTE_INVALID_ARGUMENT;
+  if (h_nnz > 0 && (h_rows == nullptr || h_cols == nullptr)) return PHX_COMPUTE_INVALID_ARGUMENT;
+  if (j_nnz > 0 && (j_rows == nullptr || j_cols == nullptr)) return PHX_COMPUTE_INVALID_ARGUMENT;
+
+  constexpr int64_t kMaxI32 = std::numeric_limits<int32_t>::max();
+  if (n > kMaxI32 || nc > kMaxI32 || nd > kMaxI32 || j_nnz > kMaxI32 || nd > kMaxI32 - n ||
+      nc > kMaxI32 - (n + nd) || nd > kMaxI32 - (n + nd + nc)) {
+    return PHX_COMPUTE_INDEX_RANGE_ERROR;
+  }
+
   const int64_t slack_offset = n;
   const int64_t eq_offset = n + nd;
   const int64_t gen_offset = eq_offset + nc;
-  const int64_t dim = n + nd + nc + nd;
+  const int64_t dim = gen_offset + nd;
   if (dim > 0 && dim > std::numeric_limits<int64_t>::max() / dim) {
     return PHX_COMPUTE_INDEX_RANGE_ERROR;
   }
@@ -1651,6 +1722,9 @@ int32_t sparse_augmented_kkt_pattern_impl(int64_t n, int64_t nc, int64_t nd,
   std::vector<int64_t> keys;
   keys.reserve(static_cast<std::size_t>(h_nnz + dim + 2 * j_nnz + 2 * nd));
   for (int64_t p = 0; p < h_nnz; ++p) {
+    if (h_rows[p] < 0 || h_rows[p] >= n || h_cols[p] < 0 || h_cols[p] >= n) {
+      return PHX_COMPUTE_INVALID_ARGUMENT;
+    }
     keys.push_back(static_cast<int64_t>(h_rows[p]) * dim + static_cast<int64_t>(h_cols[p]));
   }
   for (int64_t i = 0; i < dim; ++i) {
@@ -1667,6 +1741,9 @@ int32_t sparse_augmented_kkt_pattern_impl(int64_t n, int64_t nc, int64_t nd,
   for (int64_t p = 0; p < j_nnz; ++p) {
     const int32_t c_id = j_rows[p];
     const int64_t var = static_cast<int64_t>(j_cols[p]);
+    if (var < 0 || var >= n) {
+      return PHX_COMPUTE_INVALID_ARGUMENT;
+    }
     if (auto it = eq_lookup.find(c_id); it != eq_lookup.end()) {
       const int64_t r = eq_offset + it->second;
       keys.push_back(r * dim + var);
@@ -1692,6 +1769,9 @@ int32_t sparse_augmented_kkt_pattern_impl(int64_t n, int64_t nc, int64_t nd,
   const auto num_entries = static_cast<int64_t>(keys.size());
   const auto num_eq = static_cast<int64_t>(eq_routes.size() * 2);
   const auto num_gen = static_cast<int64_t>(gen_routes.size() * 2);
+  if (num_entries > kMaxI32) {
+    return PHX_COMPUTE_INDEX_RANGE_ERROR;
+  }
   out->num_entries = num_entries;
   out->num_equality_entries = num_eq;
   out->num_general_entries = num_gen;
@@ -1699,6 +1779,19 @@ int32_t sparse_augmented_kkt_pattern_impl(int64_t n, int64_t nc, int64_t nd,
   if (out->entry_capacity < num_entries || out->equality_capacity < num_eq ||
       out->general_capacity < num_gen) {
     return PHX_COMPUTE_CAPACITY_EXCEEDED;
+  }
+  if ((num_entries > 0 && (out->entry_rows == nullptr || out->entry_columns == nullptr)) ||
+      (h_nnz > 0 && out->hessian_positions == nullptr) ||
+      (num_eq > 0 && (out->equality_jacobian_positions == nullptr ||
+                      out->equality_jacobian_sources == nullptr)) ||
+      (num_gen > 0 &&
+       (out->general_jacobian_positions == nullptr || out->general_jacobian_sources == nullptr)) ||
+      (n > 0 && out->primal_diagonal_positions == nullptr) ||
+      (nd > 0 &&
+       (out->slack_diagonal_positions == nullptr || out->general_dual_diag_positions == nullptr ||
+        out->slack_constraint_positions == nullptr)) ||
+      (nc > 0 && out->equality_dual_diag_positions == nullptr)) {
+    return PHX_COMPUTE_INVALID_ARGUMENT;
   }
 
   auto locate = [&](int64_t r, int64_t c) noexcept -> int32_t {

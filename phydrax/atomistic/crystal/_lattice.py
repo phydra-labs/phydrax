@@ -650,7 +650,7 @@ def enumerate_sublattice_transforms(
         )
     if _native_crystal.crystal_compute_available():
         native_transforms, native_count = _native_crystal.enumerate_sublattices(
-            index, maximum_count=maximum_count
+            index, maximum_count=count
         )
         if native_transforms is None or native_count != count:
             raise RuntimeError("Sublattice enumeration disagrees with its exact count.")

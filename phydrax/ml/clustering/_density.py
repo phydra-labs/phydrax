@@ -312,6 +312,8 @@ def _fit_density(
         case_count > 0
         and n > 0
         and p > 0
+        and not jnp.iscomplexobj(x_cases)
+        and not jnp.iscomplexobj(w_cases)
         and _native_ml.ml_compute_available()
         and _native_ml.is_concrete_cpu(x_cases, w_cases)
     ):

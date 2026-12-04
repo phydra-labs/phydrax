@@ -6,8 +6,6 @@
 
 from __future__ import annotations
 
-import sys
-import threading
 from typing import Any
 
 import numpy as np
@@ -15,14 +13,23 @@ import numpy as np
 from ._runtime import (
     _data_pointer,
     _F64,
+    _flag_array,
     _I32,
     _I64,
     _load_library,
+    _native_integer_array,
     _P,
+    _raise_for_call,
+    _real_array,
+    _validate_csr_offsets,
     meshcore_available,
     MeshcoreStatus,
     MeshcoreUnavailableError,
+    register_signatures,
 )
+
+
+_ESCALATE_STATUSES = frozenset((MeshcoreStatus.RANGE_ERROR, MeshcoreStatus.UNRESOLVED))
 
 
 _SIGNATURES_MAP: dict[str, tuple[Any, tuple[Any, ...]]] = {
@@ -166,40 +173,26 @@ _SIGNATURES_MAP: dict[str, tuple[Any, tuple[Any, ...]]] = {
     ),
 }
 
-_SYMBOL_CACHE_LOCK = threading.Lock()
-_SYMBOL_CACHE: dict[tuple[str, str, str], Any] = {}
-
-
-def _is_available() -> bool:
-    package = sys.modules.get("phydrax._meshcore")
-    if package is not None:
-        override = getattr(package, "meshcore_available", None)
-        if callable(override) and override is not meshcore_available:
-            return bool(override())
-    return meshcore_available()
+register_signatures(_SIGNATURES_MAP)
 
 
 def _resolve_symbol(name: str, /) -> Any:
-    if not _is_available():
+    if not meshcore_available():
         return None
     try:
         library = _load_library()
     except MeshcoreUnavailableError:
         return None
-    cache_key = (str(library.path), library.build_hash, name)
-    with _SYMBOL_CACHE_LOCK:
-        if cache_key in _SYMBOL_CACHE:
-            return _SYMBOL_CACHE[cache_key]
-        restype, argtypes = _SIGNATURES_MAP[name]
-        try:
-            function = library._library[name]
-        except AttributeError:
-            function = None
-        if function is not None:
-            function.restype = restype
-            function.argtypes = argtypes
-        _SYMBOL_CACHE[cache_key] = function
-        return function
+    return library[name]
+
+
+def _check_status(status: int, operation: str, /) -> bool:
+    if status == MeshcoreStatus.OK:
+        return True
+    if status in _ESCALATE_STATUSES:
+        return False
+    _raise_for_call(status, operation)
+    return False
 
 
 def voxel_observed_pairs(
@@ -209,10 +202,12 @@ def voxel_observed_pairs(
     fn = _resolve_symbol("phx_mc_voxel_observed_pairs")
     if fn is None:
         return None
-    codes_c = np.ascontiguousarray(compartment_code, dtype=np.int32)
-    valid_c = np.ascontiguousarray(valid_mask, dtype=np.uint8)
+    codes_c = _native_integer_array(
+        compartment_code, "compartment_code", np.dtype(np.int32)
+    )
+    valid_c = _flag_array(valid_mask, "valid_mask", np.dtype(np.uint8))
     if codes_c.ndim != 3 or valid_c.shape != codes_c.shape:
-        return None
+        raise ValueError("compartment_code and valid_mask must be matching 3D arrays.")
     nx, ny, nz = codes_c.shape
     max_pairs = 64
     out_count = np.zeros((1,), dtype=np.int64)
@@ -244,7 +239,7 @@ def voxel_observed_pairs(
                 _data_pointer(out_pairs),
             )
         )
-    if status != MeshcoreStatus.OK:
+    if not _check_status(status, "voxel_observed_pairs"):
         return None
     return out_pairs[: int(out_count[0])]
 
@@ -261,12 +256,22 @@ def voxel_compartment_extract(
     fn = _resolve_symbol("phx_mc_voxel_compartment_extract")
     if fn is None:
         return None
-    codes_c = np.ascontiguousarray(compartment_code, dtype=np.int32)
-    valid_c = np.ascontiguousarray(valid_mask, dtype=np.uint8)
-    first_c = np.ascontiguousarray(interface_first_code, dtype=np.int32).reshape(-1)
-    second_c = np.ascontiguousarray(interface_second_code, dtype=np.int32).reshape(-1)
+    codes_c = _native_integer_array(
+        compartment_code, "compartment_code", np.dtype(np.int32)
+    )
+    valid_c = _flag_array(valid_mask, "valid_mask", np.dtype(np.uint8))
+    first_c = _native_integer_array(
+        interface_first_code, "interface_first_code", np.dtype(np.int32)
+    )
+    second_c = _native_integer_array(
+        interface_second_code, "interface_second_code", np.dtype(np.int32)
+    )
     if codes_c.ndim != 3 or valid_c.shape != codes_c.shape:
-        return None
+        raise ValueError("compartment_code and valid_mask must be matching 3D arrays.")
+    if first_c.ndim != 1 or second_c.shape != first_c.shape:
+        raise ValueError(
+            "interface_first_code and interface_second_code must be matching 1D arrays."
+        )
     nx, ny, nz = codes_c.shape
     iface_count = first_c.shape[0]
     out_total_v = np.zeros((1,), dtype=np.int64)
@@ -274,6 +279,17 @@ def voxel_compartment_extract(
     out_v_off = np.zeros((iface_count + 1,), dtype=np.int64)
     out_t_off = np.zeros((iface_count + 1,), dtype=np.int64)
     out_lower = np.zeros((max(1, iface_count),), dtype=np.int64)
+
+    if iface_count == 0 or nx == 0 or ny == 0 or nz == 0:
+        est_verts = 0
+        est_tris = 0
+    else:
+        n_voxels = nx * ny * nz
+        surface_est = int(round(12.0 * (n_voxels ** (2.0 / 3.0))))
+        est_tris = min(max(128, surface_est), 1 << 20)
+        est_verts = est_tris
+    coords = np.empty((est_verts, 3), dtype=np.float64)
+    tris = np.empty((est_tris, 3), dtype=np.int64)
     status = int(
         fn(
             nx,
@@ -285,22 +301,22 @@ def voxel_compartment_extract(
             _data_pointer(first_c),
             _data_pointer(second_c),
             1 if reflected_world_frame else 0,
-            0,
-            0,
+            est_verts,
+            est_tris,
             _data_pointer(out_total_v),
             _data_pointer(out_total_t),
             _data_pointer(out_v_off),
             _data_pointer(out_t_off),
             _data_pointer(out_lower),
-            0,
-            0,
+            _data_pointer(coords),
+            _data_pointer(tris),
         )
     )
     total_v = int(out_total_v[0])
     total_t = int(out_total_t[0])
-    coords = np.empty((total_v, 3), dtype=np.float64)
-    tris = np.empty((total_t, 3), dtype=np.int64)
     if status == MeshcoreStatus.CAPACITY_EXCEEDED:
+        coords = np.empty((total_v, 3), dtype=np.float64)
+        tris = np.empty((total_t, 3), dtype=np.int64)
         status = int(
             fn(
                 nx,
@@ -323,9 +339,11 @@ def voxel_compartment_extract(
                 _data_pointer(tris),
             )
         )
-    if status != MeshcoreStatus.OK:
+    if not _check_status(status, "voxel_compartment_extract"):
         return None
-    return out_v_off, out_t_off, out_lower[:iface_count], coords, tris
+    total_v = int(out_total_v[0])
+    total_t = int(out_total_t[0])
+    return out_v_off, out_t_off, out_lower[:iface_count], coords[:total_v], tris[:total_t]
 
 
 def multiregion_freudenthal_extract(
@@ -348,11 +366,15 @@ def multiregion_freudenthal_extract(
     fn = _resolve_symbol("phx_mc_multiregion_freudenthal_extract")
     if fn is None:
         return None
-    labels_c = np.ascontiguousarray(labels, dtype=np.int64)
-    affine_c = np.ascontiguousarray(affine_3x4, dtype=np.float64).reshape((3, 4))
-    offset_c = np.ascontiguousarray(lattice_offset, dtype=np.int64).reshape((3,))
+    labels_c = _native_integer_array(labels, "labels", np.dtype(np.int64))
+    affine_c = _real_array(affine_3x4, "affine_3x4")
+    offset_c = _native_integer_array(lattice_offset, "lattice_offset", np.dtype(np.int64))
     if labels_c.ndim != 3:
-        return None
+        raise ValueError("labels must be a 3D integer array.")
+    if affine_c.shape != (3, 4):
+        raise ValueError("affine_3x4 must have shape (3, 4).")
+    if offset_c.shape != (3,):
+        raise ValueError("lattice_offset must have shape (3,).")
     nx, ny, nz = labels_c.shape
     ambig = np.zeros((1,), dtype=np.int64)
     multi_tet = np.zeros((1,), dtype=np.int64)
@@ -415,7 +437,7 @@ def multiregion_freudenthal_extract(
                 _data_pointer(key_data),
             )
         )
-    if status != MeshcoreStatus.OK:
+    if not _check_status(status, "multiregion_freudenthal_extract"):
         return None
     flat_keys = key_data.tolist()
     offs = key_offsets.tolist()
@@ -443,15 +465,26 @@ def multiregion_region_cycles(
     fn = _resolve_symbol("phx_mc_multiregion_region_cycles")
     if fn is None:
         return None
-    labels_c = np.ascontiguousarray(labels, dtype=np.int64)
-    edges_c = np.ascontiguousarray(face_edges, dtype=np.int64)
-    signs_c = np.ascontiguousarray(face_edge_signs, dtype=np.int64)
-    finite_c = np.ascontiguousarray(region_finite, dtype=np.uint8)
+    labels_c = _native_integer_array(labels, "labels", np.dtype(np.int64))
+    edges_c = _native_integer_array(face_edges, "face_edges", np.dtype(np.int64))
+    signs_c = _native_integer_array(
+        face_edge_signs, "face_edge_signs", np.dtype(np.int64)
+    )
+    finite_c = _flag_array(region_finite, "region_finite", np.dtype(np.uint8))
+    if labels_c.ndim != 2 or labels_c.shape[1] != 2:
+        raise ValueError("labels must have shape (face_count, 2).")
+    face_count = labels_c.shape[0]
+    if edges_c.shape != (face_count, 3) or signs_c.shape != (face_count, 3):
+        raise ValueError(
+            "face_edges and face_edge_signs must have shape (face_count, 3)."
+        )
+    if finite_c.shape != (region_count,):
+        raise ValueError("region_finite must have shape (region_count,).")
     out_inc = np.zeros((1,), dtype=np.int64)
     out_open = np.zeros((1,), dtype=np.int64)
     status = int(
         fn(
-            labels_c.shape[0],
+            face_count,
             edge_count,
             region_count,
             _data_pointer(labels_c),
@@ -462,7 +495,7 @@ def multiregion_region_cycles(
             _data_pointer(out_open),
         )
     )
-    if status != MeshcoreStatus.OK:
+    if not _check_status(status, "multiregion_region_cycles"):
         return None
     return int(out_inc[0]), int(out_open[0])
 
@@ -481,16 +514,31 @@ def multiregion_edge_wedges(
     fn = _resolve_symbol("phx_mc_multiregion_edge_wedges")
     if fn is None:
         return None
-    pts_c = np.ascontiguousarray(points, dtype=np.float64)
-    faces_c = np.ascontiguousarray(faces, dtype=np.int64)
-    labels_c = np.ascontiguousarray(labels, dtype=np.int64)
-    edges_c = np.ascontiguousarray(edges, dtype=np.int64)
-    ef_c = np.ascontiguousarray(edge_faces, dtype=np.int64)
-    es_c = np.ascontiguousarray(edge_signs, dtype=np.int64)
-    fin_c = np.ascontiguousarray(region_finite, dtype=np.uint8)
+    pts_c = _real_array(points, "points")
+    faces_c = _native_integer_array(faces, "faces", np.dtype(np.int64))
+    labels_c = _native_integer_array(labels, "labels", np.dtype(np.int64))
+    edges_c = _native_integer_array(edges, "edges", np.dtype(np.int64))
+    ef_c = _native_integer_array(edge_faces, "edge_faces", np.dtype(np.int64))
+    es_c = _native_integer_array(edge_signs, "edge_signs", np.dtype(np.int64))
+    fin_c = _flag_array(region_finite, "region_finite", np.dtype(np.uint8))
 
+    if pts_c.ndim != 2 or pts_c.shape[1] != 3:
+        raise ValueError("points must have shape (vertex_count, 3).")
+    if faces_c.ndim != 2 or faces_c.shape[1] != 3:
+        raise ValueError("faces must have shape (face_count, 3).")
+    face_count = faces_c.shape[0]
+    if labels_c.shape != (face_count, 2):
+        raise ValueError("labels must have shape (face_count, 2).")
+    if edges_c.ndim != 2 or edges_c.shape[1] != 2:
+        raise ValueError("edges must have shape (edge_count, 2).")
     edge_count = edges_c.shape[0]
-    edge_width = ef_c.shape[1] if ef_c.ndim == 2 else 0
+    if ef_c.ndim != 2 or ef_c.shape[0] != edge_count or es_c.shape != ef_c.shape:
+        raise ValueError(
+            "edge_faces and edge_signs must have matching shape (edge_count, edge_width)."
+        )
+    if fin_c.ndim != 1:
+        raise ValueError("region_finite must be a 1D array.")
+    edge_width = ef_c.shape[1]
     max_links = max(1, edge_count * max(1, edge_width))
     out_inc = np.zeros((1,), dtype=np.int64)
     out_unc = np.zeros((1,), dtype=np.int64)
@@ -500,7 +548,7 @@ def multiregion_edge_wedges(
     status = int(
         fn(
             pts_c.shape[0],
-            faces_c.shape[0],
+            face_count,
             edge_count,
             edge_width,
             fin_c.shape[0],
@@ -525,7 +573,7 @@ def multiregion_edge_wedges(
         status = int(
             fn(
                 pts_c.shape[0],
-                faces_c.shape[0],
+                face_count,
                 edge_count,
                 edge_width,
                 fin_c.shape[0],
@@ -544,7 +592,7 @@ def multiregion_edge_wedges(
                 _data_pointer(out_links),
             )
         )
-    if status != MeshcoreStatus.OK:
+    if not _check_status(status, "multiregion_edge_wedges"):
         return None
     return (
         int(out_inc[0]),
@@ -568,19 +616,31 @@ def multiregion_vertex_stars(
     fn = _resolve_symbol("phx_mc_multiregion_vertex_stars")
     if fn is None:
         return None
-    faces_c = np.ascontiguousarray(faces, dtype=np.int64)
-    labels_c = np.ascontiguousarray(labels, dtype=np.int64)
-    edges_c = np.ascontiguousarray(edges, dtype=np.int64)
-    ef_c = np.ascontiguousarray(edge_faces, dtype=np.int64)
-    border_c = np.ascontiguousarray(border, dtype=np.uint8)
-    edge_width = ef_c.shape[1] if ef_c.ndim == 2 else 0
+    faces_c = _native_integer_array(faces, "faces", np.dtype(np.int64))
+    labels_c = _native_integer_array(labels, "labels", np.dtype(np.int64))
+    edges_c = _native_integer_array(edges, "edges", np.dtype(np.int64))
+    ef_c = _native_integer_array(edge_faces, "edge_faces", np.dtype(np.int64))
+    border_c = _flag_array(border, "border", np.dtype(np.uint8))
+    if faces_c.ndim != 2 or faces_c.shape[1] != 3:
+        raise ValueError("faces must have shape (face_count, 3).")
+    face_count = faces_c.shape[0]
+    if labels_c.shape != (face_count, 2):
+        raise ValueError("labels must have shape (face_count, 2).")
+    if edges_c.ndim != 2 or edges_c.shape[1] != 2:
+        raise ValueError("edges must have shape (edge_count, 2).")
+    edge_count = edges_c.shape[0]
+    if ef_c.ndim != 2 or ef_c.shape[0] != edge_count:
+        raise ValueError("edge_faces must have shape (edge_count, edge_width).")
+    if border_c.shape != (edge_count,):
+        raise ValueError("border must have shape (edge_count,).")
+    edge_width = ef_c.shape[1]
     out_sing = np.zeros((vertex_count,), dtype=np.uint8)
     out_incomp = np.zeros((vertex_count,), dtype=np.uint8)
     status = int(
         fn(
             vertex_count,
-            faces_c.shape[0],
-            edges_c.shape[0],
+            face_count,
+            edge_count,
             edge_width,
             region_count,
             _data_pointer(faces_c),
@@ -592,7 +652,7 @@ def multiregion_vertex_stars(
             _data_pointer(out_incomp),
         )
     )
-    if status != MeshcoreStatus.OK:
+    if not _check_status(status, "multiregion_vertex_stars"):
         return None
     return out_sing.astype(np.bool_), out_incomp.astype(np.bool_)
 
@@ -604,8 +664,12 @@ def multiregion_degenerate_faces(
     fn = _resolve_symbol("phx_mc_multiregion_degenerate_faces")
     if fn is None:
         return None
-    pts_c = np.ascontiguousarray(points, dtype=np.float64)
-    faces_c = np.ascontiguousarray(faces, dtype=np.int64)
+    pts_c = _real_array(points, "points")
+    faces_c = _native_integer_array(faces, "faces", np.dtype(np.int64))
+    if pts_c.ndim != 2 or pts_c.shape[1] != 3:
+        raise ValueError("points must have shape (vertex_count, 3).")
+    if faces_c.ndim != 2 or faces_c.shape[1] != 3:
+        raise ValueError("faces must have shape (face_count, 3).")
     face_count = faces_c.shape[0]
     out_deg = np.zeros((face_count,), dtype=np.uint8)
     out_cert = np.zeros((face_count,), dtype=np.uint8)
@@ -619,7 +683,7 @@ def multiregion_degenerate_faces(
             _data_pointer(out_cert),
         )
     )
-    if status != MeshcoreStatus.OK:
+    if not _check_status(status, "multiregion_degenerate_faces"):
         return None
     return out_deg.astype(np.bool_), out_cert.astype(np.bool_)
 
@@ -637,16 +701,31 @@ def multiregion_shell_nesting(
     fn = _resolve_symbol("phx_mc_multiregion_shell_nesting")
     if fn is None:
         return None
-    pts_c = np.ascontiguousarray(points, dtype=np.float64)
-    faces_c = np.ascontiguousarray(faces, dtype=np.int64)
-    labels_c = np.ascontiguousarray(labels, dtype=np.int64)
-    fin_c = np.ascontiguousarray(region_finite, dtype=np.uint8)
-    comps_c = np.ascontiguousarray(face_side_components, dtype=np.int64)
+    pts_c = _real_array(points, "points")
+    faces_c = _native_integer_array(faces, "faces", np.dtype(np.int64))
+    labels_c = _native_integer_array(labels, "labels", np.dtype(np.int64))
+    fin_c = _flag_array(region_finite, "region_finite", np.dtype(np.uint8))
+    comps_c = _native_integer_array(
+        face_side_components, "face_side_components", np.dtype(np.int64)
+    )
+    if pts_c.ndim != 2 or pts_c.shape[1] != 3:
+        raise ValueError("points must have shape (vertex_count, 3).")
+    if faces_c.ndim != 2 or faces_c.shape[1] != 3:
+        raise ValueError("faces must have shape (face_count, 3).")
+    face_count = faces_c.shape[0]
+    if labels_c.shape != (face_count, 2):
+        raise ValueError("labels must have shape (face_count, 2).")
+    if fin_c.ndim != 1:
+        raise ValueError("region_finite must be a 1D array.")
+    if comps_c.shape not in ((face_count, 2), (2 * face_count,)):
+        raise ValueError(
+            "face_side_components must have shape (face_count, 2) or (2 * face_count,)."
+        )
     out_ok = np.zeros((1,), dtype=np.int32)
     status = int(
         fn(
             pts_c.shape[0],
-            faces_c.shape[0],
+            face_count,
             edge_count,
             fin_c.shape[0],
             _data_pointer(pts_c),
@@ -657,7 +736,7 @@ def multiregion_shell_nesting(
             _data_pointer(out_ok),
         )
     )
-    if status != MeshcoreStatus.OK:
+    if not _check_status(status, "multiregion_shell_nesting"):
         return None
     return bool(out_ok[0])
 
@@ -669,8 +748,14 @@ def multiregion_triangle_distances(
     fn = _resolve_symbol("phx_mc_multiregion_triangle_distances")
     if fn is None:
         return None
-    first_c = np.ascontiguousarray(first, dtype=np.float64)
-    second_c = np.ascontiguousarray(second, dtype=np.float64)
+    first_c = _real_array(first, "first")
+    second_c = _real_array(second, "second")
+    if (
+        first_c.ndim != 3
+        or first_c.shape[1:] != (3, 3)
+        or second_c.shape != first_c.shape
+    ):
+        raise ValueError("first and second must have matching shape (pair_count, 3, 3).")
     pair_count = first_c.shape[0]
     out_dist = np.empty((pair_count,), dtype=np.float64)
     out_rnd = np.empty((pair_count,), dtype=np.float64)
@@ -683,7 +768,7 @@ def multiregion_triangle_distances(
             _data_pointer(out_rnd),
         )
     )
-    if status != MeshcoreStatus.OK:
+    if not _check_status(status, "multiregion_triangle_distances"):
         return None
     return out_dist, out_rnd
 
@@ -695,7 +780,9 @@ def multiregion_certify_diameter(
     fn = _resolve_symbol("phx_mc_multiregion_certify_diameter")
     if fn is None:
         return None
-    pts_c = np.ascontiguousarray(points, dtype=np.float64)
+    pts_c = _real_array(points, "points")
+    if pts_c.ndim != 2 or pts_c.shape[1] != 3:
+        raise ValueError("points must have shape (point_count, 3).")
     out_below = np.zeros((1,), dtype=np.int32)
     out_exam = np.zeros((1,), dtype=np.int64)
     status = int(
@@ -707,7 +794,7 @@ def multiregion_certify_diameter(
             _data_pointer(out_exam),
         )
     )
-    if status != MeshcoreStatus.OK:
+    if not _check_status(status, "multiregion_certify_diameter"):
         return None
     return bool(out_below[0]), int(out_exam[0])
 
@@ -719,8 +806,12 @@ def multiregion_find_neck_loops(
     fn = _resolve_symbol("phx_mc_multiregion_find_neck_loops")
     if fn is None:
         return None
-    pts_c = np.ascontiguousarray(points, dtype=np.float64)
-    faces_c = np.ascontiguousarray(faces, dtype=np.int64)
+    pts_c = _real_array(points, "points")
+    faces_c = _native_integer_array(faces, "faces", np.dtype(np.int64))
+    if pts_c.ndim != 2 or pts_c.shape[1] != 3:
+        raise ValueError("points must have shape (vertex_count, 3).")
+    if faces_c.ndim != 2 or faces_c.shape[1] != 3:
+        raise ValueError("faces must have shape (face_count, 3).")
     max_loops = 64
     out_cnt = np.zeros((1,), dtype=np.int64)
     out_loops = np.empty((max_loops, 3), dtype=np.int64)
@@ -755,7 +846,7 @@ def multiregion_find_neck_loops(
                 _data_pointer(out_perims),
             )
         )
-    if status != MeshcoreStatus.OK:
+    if not _check_status(status, "multiregion_find_neck_loops"):
         return None
     count = int(out_cnt[0])
     return out_loops[:count], out_perims[:count]
@@ -768,10 +859,16 @@ def multiregion_local_intersections(
     fn = _resolve_symbol("phx_mc_multiregion_local_intersections")
     if fn is None:
         return None
-    pts_c = np.ascontiguousarray(points, dtype=np.float64)
-    faces_c = np.ascontiguousarray(faces, dtype=np.int64)
-    chg_c = np.ascontiguousarray(changed, dtype=np.int64).reshape(-1)
-    oth_c = np.ascontiguousarray(others, dtype=np.int64).reshape(-1)
+    pts_c = _real_array(points, "points")
+    faces_c = _native_integer_array(faces, "faces", np.dtype(np.int64))
+    chg_c = _native_integer_array(changed, "changed", np.dtype(np.int64))
+    oth_c = _native_integer_array(others, "others", np.dtype(np.int64))
+    if pts_c.ndim != 2 or pts_c.shape[1] != 3:
+        raise ValueError("points must have shape (vertex_count, 3).")
+    if faces_c.ndim != 2 or faces_c.shape[1] != 3:
+        raise ValueError("faces must have shape (face_count, 3).")
+    if chg_c.ndim != 1 or oth_c.ndim != 1:
+        raise ValueError("changed and others must be 1D index arrays.")
     out_hit = np.zeros((1,), dtype=np.int32)
     status = int(
         fn(
@@ -786,7 +883,7 @@ def multiregion_local_intersections(
             _data_pointer(out_hit),
         )
     )
-    if status != MeshcoreStatus.OK:
+    if not _check_status(status, "multiregion_local_intersections"):
         return None
     return bool(out_hit[0])
 
@@ -804,20 +901,31 @@ def multiregion_face_aabb_query(
     fn = _resolve_symbol("phx_mc_multiregion_face_aabb_query")
     if fn is None:
         return None
-    pos_c = np.ascontiguousarray(positions, dtype=np.float64)
-    faces_c = np.ascontiguousarray(faces, dtype=np.int64)
-    alive_c = np.ascontiguousarray(face_alive, dtype=np.uint8).reshape(-1)
-    lo_c = np.ascontiguousarray(box_low, dtype=np.float64).reshape((3,))
-    hi_c = np.ascontiguousarray(box_high, dtype=np.float64).reshape((3,))
-    excl_c = np.ascontiguousarray(excluded_sorted, dtype=np.int64).reshape(-1)
+    pos_c = _real_array(positions, "positions")
+    faces_c = _native_integer_array(faces, "faces", np.dtype(np.int64))
+    alive_c = _flag_array(face_alive, "face_alive", np.dtype(np.uint8))
+    lo_c = _real_array(box_low, "box_low")
+    hi_c = _real_array(box_high, "box_high")
+    excl_c = _native_integer_array(excluded_sorted, "excluded_sorted", np.dtype(np.int64))
+    if pos_c.ndim != 2 or pos_c.shape[1] != 3:
+        raise ValueError("positions must have shape (vertex_count, 3).")
+    if faces_c.ndim != 2 or faces_c.shape[1] != 3:
+        raise ValueError("faces must have shape (face_count, 3).")
+    face_count = faces_c.shape[0]
+    if alive_c.shape != (face_count,):
+        raise ValueError("face_alive must have shape (face_count,).")
+    if lo_c.shape != (3,) or hi_c.shape != (3,):
+        raise ValueError("box_low and box_high must have shape (3,).")
+    if excl_c.ndim != 1:
+        raise ValueError("excluded_sorted must be a 1D index array.")
 
-    max_out = min(256, max(1, faces_c.shape[0]))
+    max_out = min(256, max(1, face_count))
     out_cnt = np.zeros((1,), dtype=np.int64)
     out_faces = np.empty((max_out,), dtype=np.int64)
     status = int(
         fn(
             pos_c.shape[0],
-            faces_c.shape[0],
+            face_count,
             _data_pointer(pos_c),
             _data_pointer(faces_c),
             _data_pointer(alive_c),
@@ -836,7 +944,7 @@ def multiregion_face_aabb_query(
         status = int(
             fn(
                 pos_c.shape[0],
-                faces_c.shape[0],
+                face_count,
                 _data_pointer(pos_c),
                 _data_pointer(faces_c),
                 _data_pointer(alive_c),
@@ -849,7 +957,7 @@ def multiregion_face_aabb_query(
                 _data_pointer(out_faces),
             )
         )
-    if status != MeshcoreStatus.OK:
+    if not _check_status(status, "multiregion_face_aabb_query"):
         return None
     return out_faces[: int(out_cnt[0])]
 
@@ -866,16 +974,28 @@ def multiregion_independent_set_2ring(
     fn = _resolve_symbol("phx_mc_multiregion_independent_set_2ring")
     if fn is None:
         return None
-    faces_c = np.ascontiguousarray(faces, dtype=np.int64)
-    alive_c = np.ascontiguousarray(face_alive, dtype=np.uint8).reshape(-1)
-    off_c = np.ascontiguousarray(prop_offsets, dtype=np.int64).reshape(-1)
-    verts_c = np.ascontiguousarray(prop_vertices, dtype=np.int64).reshape(-1)
+    if vertex_count < 0:
+        raise ValueError("vertex_count must be nonnegative.")
+    faces_c = _native_integer_array(faces, "faces", np.dtype(np.int64))
+    alive_c = _flag_array(face_alive, "face_alive", np.dtype(np.uint8))
+    off_c = _native_integer_array(prop_offsets, "prop_offsets", np.dtype(np.int64))
+    verts_c = _native_integer_array(prop_vertices, "prop_vertices", np.dtype(np.int64))
+    if faces_c.ndim != 2 or faces_c.shape[1] != 3:
+        raise ValueError("faces must have shape (face_count, 3).")
+    face_count = faces_c.shape[0]
+    if alive_c.shape != (face_count,):
+        raise ValueError("face_alive must have shape (face_count,).")
+    if off_c.ndim != 1 or off_c.shape[0] < 1:
+        raise ValueError("prop_offsets must be a nonempty 1D CSR offset array.")
+    if verts_c.ndim != 1:
+        raise ValueError("prop_vertices must be a 1D index array.")
     prop_count = off_c.shape[0] - 1
+    _validate_csr_offsets(off_c, prop_count, verts_c.shape[0], "prop_offsets")
     out_sel = np.zeros((prop_count,), dtype=np.uint8)
     status = int(
         fn(
             vertex_count,
-            faces_c.shape[0],
+            face_count,
             _data_pointer(faces_c),
             _data_pointer(alive_c),
             prop_count,
@@ -884,7 +1004,7 @@ def multiregion_independent_set_2ring(
             _data_pointer(out_sel),
         )
     )
-    if status != MeshcoreStatus.OK:
+    if not _check_status(status, "multiregion_independent_set_2ring"):
         return None
     return out_sel.astype(np.bool_)
 
@@ -907,22 +1027,38 @@ def multiregion_restore_volumes(
     fn = _resolve_symbol("phx_mc_multiregion_restore_volumes")
     if fn is None:
         return None
-    pts_inout = np.array(points, dtype=np.float64, order="C", copy=True)
-    faces_c = np.ascontiguousarray(new_faces, dtype=np.int64)
-    labels_c = np.ascontiguousarray(new_labels, dtype=np.int64)
-    fin_c = np.ascontiguousarray(region_finite, dtype=np.uint8).reshape(-1)
-    act_c = np.ascontiguousarray(active_regions, dtype=np.int64).reshape(-1)
-    ref_c = np.ascontiguousarray(reference, dtype=np.float64).reshape((3,))
-    base_c = np.ascontiguousarray(base_volumes, dtype=np.float64).reshape(-1)
-    core_c = np.ascontiguousarray(core_free, dtype=np.int64).reshape(-1)
-    ring_c = np.ascontiguousarray(ring_free, dtype=np.int64).reshape(-1)
+    pts_in = _real_array(points, "points")
+    if pts_in.ndim != 2 or pts_in.shape[1] != 3:
+        raise ValueError("points must have shape (point_count, 3).")
+    pts_inout = np.array(pts_in, dtype=np.float64, order="C", copy=True)
+    faces_c = _native_integer_array(new_faces, "new_faces", np.dtype(np.int64))
+    labels_c = _native_integer_array(new_labels, "new_labels", np.dtype(np.int64))
+    fin_c = _flag_array(region_finite, "region_finite", np.dtype(np.uint8))
+    act_c = _native_integer_array(active_regions, "active_regions", np.dtype(np.int64))
+    ref_c = _real_array(reference, "reference")
+    base_c = _real_array(base_volumes, "base_volumes")
+    core_c = _native_integer_array(core_free, "core_free", np.dtype(np.int64))
+    ring_c = _native_integer_array(ring_free, "ring_free", np.dtype(np.int64))
+    if faces_c.ndim != 2 or faces_c.shape[1] != 3:
+        raise ValueError("new_faces must have shape (new_face_count, 3).")
+    if labels_c.shape != (faces_c.shape[0], 2):
+        raise ValueError("new_labels must have shape (new_face_count, 2).")
+    if fin_c.ndim != 1:
+        raise ValueError("region_finite must be a 1D array.")
+    region_count = fin_c.shape[0]
+    if base_c.shape != (region_count,):
+        raise ValueError("base_volumes must have shape (region_count,).")
+    if ref_c.shape != (3,):
+        raise ValueError("reference must have shape (3,).")
+    if act_c.ndim != 1 or core_c.ndim != 1 or ring_c.ndim != 1:
+        raise ValueError("active_regions, core_free, and ring_free must be 1D arrays.")
     out_res = np.zeros((1,), dtype=np.float64)
     out_ok = np.zeros((1,), dtype=np.int32)
     status = int(
         fn(
             pts_inout.shape[0],
             faces_c.shape[0],
-            fin_c.shape[0],
+            region_count,
             act_c.shape[0],
             core_c.shape[0],
             ring_c.shape[0],
@@ -941,6 +1077,6 @@ def multiregion_restore_volumes(
             _data_pointer(out_ok),
         )
     )
-    if status != MeshcoreStatus.OK:
+    if not _check_status(status, "multiregion_restore_volumes"):
         return None
     return pts_inout, float(out_res[0]), bool(out_ok[0])

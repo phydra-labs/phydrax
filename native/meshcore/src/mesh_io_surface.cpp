@@ -58,6 +58,12 @@ inline bool starts_with_ci(std::string_view sv, std::string_view prefix) noexcep
   return true;
 }
 
+inline bool starts_with_word_ci(std::string_view sv, std::string_view word) noexcept {
+  if (!starts_with_ci(sv, word)) return false;
+  return sv.size() == word.size() ||
+         phx::mc::codec::detail::is_ascii_space(static_cast<unsigned char>(sv[word.size()]));
+}
+
 inline bool ends_with_ci(std::string_view sv, std::string_view suffix) noexcept {
   if (sv.size() < suffix.size()) return false;
   const std::size_t off = sv.size() - suffix.size();
@@ -255,6 +261,7 @@ bool stl_decode_ascii(const char* data, int64_t length, SurfaceIoResult& out) {
   bool in_facet = false;
   int facet_verts = 0;
   bool saw_solid = false;
+  bool saw_endsolid = false;
   std::vector<std::string_view> tokens;
 
   int64_t pos = 0;
@@ -267,14 +274,24 @@ bool stl_decode_ascii(const char* data, int64_t length, SurfaceIoResult& out) {
     const std::string_view line = trim_ascii(raw_line);
     if (line.empty()) continue;
 
-    if (starts_with_ci(line, "solid")) {
+    if (starts_with_word_ci(line, "solid")) {
+      if (in_facet) return set_surf_err(out, "Malformed ASCII STL solid block.");
       saw_solid = true;
+      saw_endsolid = false;
       const std::string_view sname = trim_ascii(line.substr(5));
       out.solid_name.assign(sname.data(), sname.size());
-    } else if (starts_with_ci(line, "facet")) {
+    } else if (starts_with_word_ci(line, "endsolid")) {
+      if (!saw_solid || saw_endsolid || in_facet) {
+        return set_surf_err(out, "Malformed ASCII STL endsolid record.");
+      }
+      saw_endsolid = true;
+    } else if (starts_with_word_ci(line, "facet")) {
+      if (!saw_solid || saw_endsolid || in_facet) {
+        return set_surf_err(out, "Malformed ASCII STL facet block.");
+      }
       in_facet = true;
       facet_verts = 0;
-    } else if (starts_with_ci(line, "vertex")) {
+    } else if (starts_with_word_ci(line, "vertex")) {
       if (!in_facet) return set_surf_err(out, "STL vertex appeared outside facet block.");
       split_ws(line, tokens);
       if (tokens.size() < 4U) return set_surf_err(out, "Malformed ASCII STL vertex line.");
@@ -302,14 +319,14 @@ bool stl_decode_ascii(const char* data, int64_t length, SurfaceIoResult& out) {
       }
       tri_indices.push_back(vid);
       ++facet_verts;
-    } else if (starts_with_ci(line, "endfacet")) {
+    } else if (starts_with_word_ci(line, "endfacet")) {
       if (!in_facet || facet_verts != 3) {
         return set_surf_err(out, "ASCII STL facet must contain exactly 3 vertices.");
       }
       in_facet = false;
     }
   }
-  if (!saw_solid || in_facet) {
+  if (!saw_solid || !saw_endsolid || in_facet) {
     return set_surf_err(out, "Malformed ASCII STL payload.");
   }
   if (!tri_indices.empty()) {
@@ -346,6 +363,9 @@ bool stl_deduplicate_f32(int64_t tri_count, const float* raw_vertices_f32, Surfa
     const float x = raw_vertices_f32[i * 3 + 0];
     const float y = raw_vertices_f32[i * 3 + 1];
     const float z = raw_vertices_f32[i * 3 + 2];
+    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) {
+      return set_surf_err(out, "Binary STL contains non-finite vertex coordinates.");
+    }
     const std::array<uint32_t, 3> key{canonical_f32_bits(x), canonical_f32_bits(y),
                                       canonical_f32_bits(z)};
     auto it = vert_map.find(key);
@@ -459,6 +479,7 @@ bool obj_decode(const char* data, int64_t length, SurfaceIoResult& out) {
   std::vector<std::string> group_names;
   FlatHashMap<std::string, int64_t> group_name_to_id;
   std::vector<int64_t> active_group_ids;
+  FlatHashSet<int64_t> active_group_set;
   std::vector<int64_t> cell_group_ids;
 
   std::string line_buf;
@@ -475,7 +496,8 @@ bool obj_decode(const char* data, int64_t length, SurfaceIoResult& out) {
       double z = 0.0;
       if (!parse_ascii_real_token(tokens[1].data(), tokens[1].data() + tokens[1].size(), x) ||
           !parse_ascii_real_token(tokens[2].data(), tokens[2].data() + tokens[2].size(), y) ||
-          !parse_ascii_real_token(tokens[3].data(), tokens[3].data() + tokens[3].size(), z)) {
+          !parse_ascii_real_token(tokens[3].data(), tokens[3].data() + tokens[3].size(), z) ||
+          !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) {
         return set_surf_err(out, "Malformed OBJ vertex coordinates.");
       }
       out.points_f64.push_back(x);
@@ -483,16 +505,20 @@ bool obj_decode(const char* data, int64_t length, SurfaceIoResult& out) {
       out.points_f64.push_back(z);
     } else if (tag == "g" || tag == "o") {
       active_group_ids.clear();
+      active_group_set.clear();
       for (std::size_t i = 1; i < tokens.size(); ++i) {
         std::string gname(tokens[i]);
+        int64_t gid = 0;
         auto it = group_name_to_id.find(gname);
         if (it == group_name_to_id.end()) {
-          const int64_t gid = static_cast<int64_t>(group_names.size());
+          gid = static_cast<int64_t>(group_names.size());
           group_name_to_id.emplace(gname, gid);
           group_names.push_back(std::move(gname));
-          active_group_ids.push_back(gid);
         } else {
-          active_group_ids.push_back(it->second);
+          gid = it->second;
+        }
+        if (active_group_set.insert(gid).second) {
+          active_group_ids.push_back(gid);
         }
       }
     } else if (tag == "f") {
@@ -640,16 +666,36 @@ int32_t obj_encode(int64_t point_count, const double* points, int64_t cell_count
                    const char* group_line_bytes, std::string& out) {
   if (point_count < 0 || cell_count < 0 || group_line_count < 0 ||
       (point_count > 0 && points == nullptr) ||
-      (cell_count > 0 && (cell_prefixes == nullptr || cell_offsets == nullptr))) {
+      (cell_count > 0 && (cell_prefixes == nullptr || cell_offsets == nullptr)) ||
+      (group_line_count > 0 && (group_line_cell_idx == nullptr || group_line_offsets == nullptr))) {
     return PHX_MC_INVALID_ARGUMENT;
   }
-  if (cell_count > 0 && cell_offsets[0] != 0) return PHX_MC_INVALID_INPUT;
-  const int64_t total_cv = (cell_count > 0) ? cell_offsets[cell_count] : 0;
-  if (total_cv < 0 || (total_cv > 0 && cell_vertices == nullptr)) return PHX_MC_INVALID_ARGUMENT;
-  if (group_line_count > 0 &&
-      (group_line_cell_idx == nullptr || group_line_offsets == nullptr ||
-       (group_line_offsets[group_line_count] > 0 && group_line_bytes == nullptr))) {
-    return PHX_MC_INVALID_ARGUMENT;
+  const GradualNearestScope fp_mode;
+  if (!fp_mode.established()) return PHX_MC_INTERNAL_ERROR;
+
+  if (cell_count > 0) {
+    if (cell_offsets[0] != 0) return PHX_MC_INVALID_INPUT;
+    for (int64_t c = 0; c < cell_count; ++c) {
+      if (cell_offsets[c + 1] < cell_offsets[c]) return PHX_MC_INVALID_INPUT;
+    }
+    const int64_t total_cv = cell_offsets[cell_count];
+    if (total_cv > 0 && cell_vertices == nullptr) return PHX_MC_INVALID_ARGUMENT;
+    for (int64_t p = 0; p < total_cv; ++p) {
+      const int64_t v = cell_vertices[p];
+      if (v < 0 || v >= point_count || v == std::numeric_limits<int64_t>::max()) {
+        return PHX_MC_INVALID_INPUT;
+      }
+    }
+  }
+  if (group_line_count > 0) {
+    if (group_line_offsets[0] != 0) return PHX_MC_INVALID_INPUT;
+    for (int64_t g = 0; g < group_line_count; ++g) {
+      if (group_line_offsets[g + 1] < group_line_offsets[g]) return PHX_MC_INVALID_INPUT;
+    }
+    const int64_t group_line_bytes_len = group_line_offsets[group_line_count];
+    if (group_line_bytes_len > 0 && group_line_bytes == nullptr) {
+      return PHX_MC_INVALID_ARGUMENT;
+    }
   }
 
   out.clear();
@@ -671,7 +717,9 @@ int32_t obj_encode(int64_t point_count, const double* points, int64_t cell_count
       const int64_t gb = group_line_offsets[g_pos];
       const int64_t ge = group_line_offsets[g_pos + 1];
       out.append("g ");
-      out.append(group_line_bytes + gb, static_cast<std::size_t>(ge - gb));
+      if (ge > gb) {
+        out.append(group_line_bytes + gb, static_cast<std::size_t>(ge - gb));
+      }
       out.push_back('\n');
       ++g_pos;
     }
@@ -679,7 +727,6 @@ int32_t obj_encode(int64_t point_count, const double* points, int64_t cell_count
     out.push_back(prefix);
     const int64_t b = cell_offsets[c];
     const int64_t e = cell_offsets[c + 1];
-    if (e < b) return PHX_MC_INVALID_INPUT;
     for (int64_t p = b; p < e; ++p) {
       out.push_back(' ');
       append_int64(out, cell_vertices[p] + 1);
@@ -752,7 +799,8 @@ bool off_decode(const char* data, int64_t length, SurfaceIoResult& out) {
     double z = 0.0;
     if (!parse_ascii_real_token(tokens[0].data(), tokens[0].data() + tokens[0].size(), x) ||
         !parse_ascii_real_token(tokens[1].data(), tokens[1].data() + tokens[1].size(), y) ||
-        !parse_ascii_real_token(tokens[2].data(), tokens[2].data() + tokens[2].size(), z)) {
+        !parse_ascii_real_token(tokens[2].data(), tokens[2].data() + tokens[2].size(), z) ||
+        !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) {
       return set_surf_err(out, "Malformed OFF vertex coordinates.");
     }
     out.points_f64.push_back(x);
@@ -793,9 +841,15 @@ int32_t off_encode(int64_t point_count, const double* points, int64_t face_count
       face_offsets == nullptr) {
     return PHX_MC_INVALID_ARGUMENT;
   }
+  const GradualNearestScope fp_mode;
+  if (!fp_mode.established()) return PHX_MC_INTERNAL_ERROR;
+
   if (face_offsets[0] != 0) return PHX_MC_INVALID_INPUT;
+  for (int64_t f = 0; f < face_count; ++f) {
+    if (face_offsets[f + 1] < face_offsets[f]) return PHX_MC_INVALID_INPUT;
+  }
   const int64_t total_v = face_offsets[face_count];
-  if (total_v < 0 || (total_v > 0 && face_vertices == nullptr)) return PHX_MC_INVALID_ARGUMENT;
+  if (total_v > 0 && face_vertices == nullptr) return PHX_MC_INVALID_ARGUMENT;
 
   out.clear();
   out.reserve(static_cast<std::size_t>(point_count) * 48U +
@@ -849,6 +903,8 @@ bool ply_decode_faces(const char* data, int64_t length, int64_t start_offset, bo
   for (int32_t p = 0; p < prop_count; ++p) {
     if (prop_kinds[p] == 0) {
       scalar_prop_map[static_cast<std::size_t>(p)] = static_cast<int32_t>(n_scalar_cols++);
+    } else if (prop_kinds[p] != 1) {
+      return set_surf_err(out, "Invalid PLY face property kind; expected 0 (scalar) or 1 (list).");
     }
   }
   int64_t total_scalars = 0;

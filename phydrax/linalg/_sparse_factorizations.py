@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import IntEnum
 from functools import partial
 from hashlib import sha256
@@ -62,7 +62,6 @@ from ._sparse_supernodal import SupernodalAnalysis
 from ._sparse_triangular import (
     _cusparse_precond_available,
     _is_cpu_target,
-    _is_cuda_target,
     analyze_sparse_triangular,
     solve_sparse_triangular,
     SparseTriangularAnalysis,
@@ -1552,7 +1551,7 @@ def _supernodal_analysis(
         size, indices, indptr, ordering.inverse_permutation
     )
     widths = np.diff(boundaries)
-    entries = int(counts.source_rows.size)
+    entries = counts.source_rows.size
     rows_total = int(heights.sum())
     index = storage.indices.dtype.itemsize
     tracker.admit_supernodal(
@@ -1830,9 +1829,12 @@ def _prune_row_raw(
     drop_tolerance: float,
     maximum_fill_per_row: int | None,
     /,
-) -> tuple[Array, Array]:
+) -> tuple[Array, Array, Array]:
     safe_positions, valid = _window(factor_indptr[row], factor_indptr[row + 1], row_width)
     row_values = values[safe_positions]
+    row_finite = jnp.all(
+        jnp.where(valid, jnp.isfinite(row_values), jnp.asarray(True, dtype=jnp.bool_))
+    )
     real_dtype = row_values.real.dtype
     diagonal = safe_positions == diagonal_positions[row]
     row_scale = jnp.max(
@@ -1863,7 +1865,7 @@ def _prune_row_raw(
     pruned = values.at[jnp.where(removed, safe_positions, values.size)].set(
         jnp.zeros((), values.dtype), mode="drop"
     )
-    return pruned, jnp.sum(removed, dtype=jnp.int32)
+    return pruned, jnp.sum(removed, dtype=jnp.int32), row_finite
 
 
 def _prune_row(
@@ -1872,7 +1874,7 @@ def _prune_row(
     schedule: SparseEliminationSchedule,
     row: Array,
     /,
-) -> tuple[Array, Array]:
+) -> tuple[Array, Array, Array]:
     return _prune_row_raw(
         values,
         schedule.factor_indptr,
@@ -2178,8 +2180,15 @@ def _elimination_pivot_step(
 ) -> tuple[Array, Array, Array, Array, Array, Array, Array]:
     current, marker, status, replaced, rejected, dropped, minimum_pivot = carry
     if plan.policy.drop_tolerance > 0.0 or plan.policy.maximum_fill_per_row is not None:
-        current, row_dropped = _prune_row(current, plan, schedule, pivot_index)
+        current, row_dropped, row_finite = _prune_row(
+            current, plan, schedule, pivot_index
+        )
         dropped = dropped + row_dropped
+        status = jnp.where(
+            ~row_finite,
+            int(SparseFactorizationStatus.NONFINITE),
+            status,
+        ).astype(jnp.int32)
     pivot_position = plan.diagonal_positions[pivot_index]
     pivot = current[pivot_position]
     finite = jnp.isfinite(pivot)
@@ -2254,6 +2263,7 @@ def _factor_elimination_single(
     /,
 ) -> tuple[Array, Array, Array, Array, Array, Array, Array, Array]:
     input_accum = input_values.astype(constants.accum_dtype)
+    input_finite = jnp.all(jnp.isfinite(input_accum))
     safe_input = jnp.maximum(schedule.input_positions, 0)
     gathered = input_accum[safe_input]
     gathered = jnp.where(schedule.input_conjugate, jnp.conj(gathered), gathered)
@@ -2263,10 +2273,15 @@ def _factor_elimination_single(
         jnp.zeros((), dtype=constants.accum_dtype),
     )
     values = values.at[plan.diagonal_positions].add(constants.diagonal_shift_accum)
+    initial_status = jnp.where(
+        input_finite,
+        int(SparseFactorizationStatus.SUCCESS),
+        int(SparseFactorizationStatus.NONFINITE),
+    ).astype(jnp.int32)
     initial = (
         values,
         jnp.full((plan.shape[0],), -1, dtype=schedule.factor_indices.dtype),
-        jnp.asarray(int(SparseFactorizationStatus.SUCCESS), dtype=jnp.int32),
+        initial_status,
         jnp.asarray(0, dtype=jnp.int32),
         jnp.asarray(0, dtype=jnp.int32),
         jnp.asarray(0, dtype=jnp.int32),
@@ -2326,6 +2341,7 @@ def _csr_elimination_jax_batch(
     column_width: int,
     upper_width: int,
     is_cholesky: bool,
+    is_zero_fill: bool,
     diagonal_shift: float,
     pivot_tolerance: float,
     drop_tolerance: float,
@@ -2334,6 +2350,7 @@ def _csr_elimination_jax_batch(
     replacement_value: float,
 ) -> tuple[Array, Array, Array, Array, Array, Array]:
     """Differentiable JAX fallback for unpadded CSR elimination."""
+    del is_zero_fill
     accum_dtype = np.dtype(input_accum.dtype)
     accum_real_dtype = np.dtype(jnp.finfo(accum_dtype).dtype)
     zero_real = jnp.zeros((), dtype=accum_real_dtype)
@@ -2350,6 +2367,7 @@ def _csr_elimination_jax_batch(
     do_prune = drop_tolerance > 0.0 or maximum_fill_per_row is not None
 
     def run_single(single: Array, /) -> tuple[Array, Array, Array, Array, Array, Array]:
+        input_finite = jnp.all(jnp.isfinite(single))
         safe_input = jnp.maximum(input_positions, 0)
         gathered = single[safe_input]
         gathered = jnp.where(input_conjugate, jnp.conj(gathered), gathered)
@@ -2359,10 +2377,15 @@ def _csr_elimination_jax_batch(
             jnp.zeros((), dtype=accum_dtype),
         )
         values = values.at[diagonal_positions].add(shift_accum)
+        initial_status = jnp.where(
+            input_finite,
+            int(SparseFactorizationStatus.SUCCESS),
+            int(SparseFactorizationStatus.NONFINITE),
+        ).astype(jnp.int32)
         initial = (
             values,
             jnp.full((size,), -1, dtype=factor_indices.dtype),
-            jnp.asarray(int(SparseFactorizationStatus.SUCCESS), dtype=jnp.int32),
+            initial_status,
             jnp.asarray(0, dtype=jnp.int32),
             jnp.asarray(0, dtype=jnp.int32),
             jnp.asarray(0, dtype=jnp.int32),
@@ -2375,7 +2398,7 @@ def _csr_elimination_jax_batch(
         ) -> tuple[Array, Array, Array, Array, Array, Array, Array]:
             current, marker, status, replaced, rejected, dropped, min_piv = carry
             if do_prune:
-                current, row_dropped = _prune_row_raw(
+                current, row_dropped, row_finite = _prune_row_raw(
                     current,
                     factor_indptr,
                     diagonal_positions,
@@ -2385,6 +2408,11 @@ def _csr_elimination_jax_batch(
                     maximum_fill_per_row,
                 )
                 dropped = dropped + row_dropped
+                status = jnp.where(
+                    ~row_finite,
+                    int(SparseFactorizationStatus.NONFINITE),
+                    status,
+                ).astype(jnp.int32)
             pivot_position = diagonal_positions[pivot_index]
             pivot = current[pivot_position]
             finite = jnp.isfinite(pivot)
@@ -2462,6 +2490,11 @@ def _csr_elimination_jax_batch(
         values_out, _, status, replaced, rejected, dropped, min_piv = jax.lax.fori_loop(
             0, size, step, initial
         )
+        status = jnp.where(
+            ~jnp.all(jnp.isfinite(values_out)),
+            int(SparseFactorizationStatus.NONFINITE),
+            status,
+        ).astype(jnp.int32)
         return values_out, status, min_piv, replaced, rejected, dropped
 
     batch_shape = input_accum.shape[:-1]
@@ -2496,6 +2529,7 @@ def _csr_elimination_abstract(
     column_width: int,
     upper_width: int,
     is_cholesky: bool,
+    is_zero_fill: bool,
     diagonal_shift: float,
     pivot_tolerance: float,
     drop_tolerance: float,
@@ -2509,6 +2543,7 @@ def _csr_elimination_abstract(
         column_width,
         upper_width,
         is_cholesky,
+        is_zero_fill,
         diagonal_shift,
         pivot_tolerance,
         drop_tolerance,
@@ -2547,6 +2582,7 @@ def _csr_elimination_cpu_body(
     column_width: int,
     upper_width: int,
     is_cholesky: bool,
+    is_zero_fill: bool,
     diagonal_shift: float,
     pivot_tolerance: float,
     drop_tolerance: float,
@@ -2595,6 +2631,7 @@ def _csr_elimination_cpu_body(
         column_width=column_width,
         upper_width=upper_width,
         is_cholesky=is_cholesky,
+        is_zero_fill=is_zero_fill,
         diagonal_shift=diagonal_shift,
         pivot_tolerance=pivot_tolerance,
         drop_tolerance=drop_tolerance,
@@ -2622,6 +2659,7 @@ def _csr_elimination_cuda_body(
     column_width: int,
     upper_width: int,
     is_cholesky: bool,
+    is_zero_fill: bool,
     diagonal_shift: float,
     pivot_tolerance: float,
     drop_tolerance: float,
@@ -2629,29 +2667,32 @@ def _csr_elimination_cuda_body(
     allow_replacement: bool,
     replacement_value: float,
 ) -> tuple[Array, Array, Array, Array, Array, Array]:
-    batch_count = input_accum.shape[0]
-    max_i32 = int(np.iinfo(np.int32).max)
+    batch_shape = input_accum.shape[:-1]
+    batch_count = prod(batch_shape) if batch_shape else 1
+    max_i32 = np.iinfo(np.int32).max
     if (
         _cusparse_precond_available()
         and np.dtype(input_accum.dtype) in _NATIVE_SPARSE_DTYPES
         and _eliminate_pivot is _ORIGINAL_ELIMINATE_PIVOT
+        and batch_count == 1
         and size > 0
         and factor_indptr.dtype == jnp.dtype(jnp.int32)
         and factor_indices.dtype == jnp.dtype(jnp.int32)
-        and size * batch_count <= max_i32
-        and factor_nnz * batch_count <= max_i32
+        and size <= max_i32
+        and factor_nnz <= max_i32
+        and is_zero_fill
         and diagonal_shift == 0.0
         and pivot_tolerance == 0.0
         and drop_tolerance == 0.0
         and maximum_fill_per_row is None
         and not allow_replacement
-        and factor_nnz == input_accum.shape[1]
     ):
         from .._cuda_native import cuda_partition_key
         from .backends import _cusparse_precond_ffi as cusparse_ffi
 
+        flat_input = input_accum.reshape((batch_count, input_accum.shape[-1]))
         safe_input = jnp.maximum(input_positions, 0)
-        gathered = input_accum[:, safe_input]
+        gathered = flat_input[:, safe_input]
         gathered = jnp.where(input_conjugate[None, :], jnp.conj(gathered), gathered)
         csr_values = jnp.where(
             input_positions[None, :] >= 0,
@@ -2659,7 +2700,7 @@ def _csr_elimination_cuda_body(
             jnp.zeros((), dtype=input_accum.dtype),
         )
         mode: cusparse_ffi.CusparsePrecondMode = "ic0" if is_cholesky else "ilu0"
-        val_in = csr_values[0] if batch_count == 1 else csr_values
+        val_in = csr_values[0]
         token = cusparse_ffi.analyze(
             val_in,
             factor_indptr,
@@ -2671,25 +2712,57 @@ def _csr_elimination_cuda_body(
             unit_diagonal=False,
         )
         factored = cusparse_ffi.factorize(token, val_in, pivot_tolerance=0.0)
-        factor_vals = (
-            factored.factor_values[None, :]
-            if batch_count == 1
-            else factored.factor_values
+        raw_factor_vals, raw_status, id_after = jax.lax.optimization_barrier(
+            (factored.factor_values, factored.status, factored.id)
         )
+        cusparse_ffi.release(replace(factored, id=id_after))
+        factor_vals = raw_factor_vals[None, :]
         real_dtype = np.dtype(jnp.finfo(input_accum.dtype).dtype)
         diag_vals = factor_vals[:, diagonal_positions]
         if is_cholesky:
-            min_piv = jnp.min(jnp.real(diag_vals).astype(real_dtype), axis=1)
+            min_piv = jnp.min((jnp.real(diag_vals) ** 2).astype(real_dtype), axis=1)
         else:
             min_piv = jnp.min(jnp.abs(diag_vals).astype(real_dtype), axis=1)
-        status_vec = jnp.broadcast_to(factored.status.reshape(-1)[:1], (batch_count,))
+        success_code = jnp.int32(int(SparseFactorizationStatus.SUCCESS))
+        nonfinite_code = jnp.int32(int(SparseFactorizationStatus.NONFINITE))
+        nonpos_code = jnp.int32(int(SparseFactorizationStatus.NONPOSITIVE_PIVOT))
+        input_finite = jnp.all(jnp.isfinite(flat_input), axis=1)
+        status_vec = jnp.broadcast_to(raw_status.reshape(-1)[:1], (batch_count,))
+        if is_cholesky and jnp.issubdtype(input_accum.dtype, jnp.complexfloating):
+            input_diag = csr_values[:, diagonal_positions]
+            real_diag = jnp.real(input_diag).astype(real_dtype)
+            imag_abs = jnp.abs(jnp.imag(input_diag)).astype(real_dtype)
+            hermitian_eps = (
+                jnp.asarray(64.0, dtype=real_dtype) * jnp.finfo(real_dtype).eps
+            )
+            imag_tol = hermitian_eps * jnp.maximum(
+                jnp.ones((), dtype=real_dtype), jnp.abs(real_diag)
+            )
+            nonhermitian_diag = jnp.any(
+                jnp.isfinite(input_diag) & (imag_abs > imag_tol), axis=1
+            )
+            status_vec = jnp.where(
+                (status_vec == success_code) & nonhermitian_diag,
+                nonpos_code,
+                status_vec,
+            )
+        status_vec = jnp.where(~input_finite, nonfinite_code, status_vec).astype(
+            jnp.int32
+        )
         zero_counts = jnp.zeros((batch_count,), dtype=jnp.int32)
         rejected = jnp.where(
-            status_vec == jnp.int32(int(SparseFactorizationStatus.SUCCESS)),
+            status_vec == success_code,
             zero_counts,
             jnp.ones((batch_count,), dtype=jnp.int32),
         )
-        return factor_vals, status_vec, min_piv, zero_counts, rejected, zero_counts
+        return (
+            factor_vals.reshape(batch_shape + (factor_nnz,)),
+            status_vec.reshape(batch_shape),
+            min_piv.reshape(batch_shape),
+            zero_counts.reshape(batch_shape),
+            rejected.reshape(batch_shape),
+            zero_counts.reshape(batch_shape),
+        )
     return _csr_elimination_jax_batch(
         factor_indptr,
         factor_indices,
@@ -2706,6 +2779,7 @@ def _csr_elimination_cuda_body(
         column_width=column_width,
         upper_width=upper_width,
         is_cholesky=is_cholesky,
+        is_zero_fill=is_zero_fill,
         diagonal_shift=diagonal_shift,
         pivot_tolerance=pivot_tolerance,
         drop_tolerance=drop_tolerance,
@@ -2818,19 +2892,7 @@ def refresh_sparse_factorization_values(
     if (
         _eliminate_pivot is _ORIGINAL_ELIMINATE_PIVOT
         and constants.accum_dtype in _NATIVE_SPARSE_DTYPES
-        and (
-            (sparse_cpu_ffi_available() and _is_cpu_target(numeric_values))
-            or (
-                _is_cuda_target(numeric_values)
-                and _cusparse_precond_available()
-                and plan.policy.fill_level == 0
-                and plan.policy.drop_tolerance == 0.0
-                and plan.policy.maximum_fill_per_row is None
-                and not plan.policy.allow_pivot_replacement
-                and plan.policy.pivot_tolerance == 0.0
-                and plan.policy.diagonal_shift == 0.0
-            )
-        )
+        and (sparse_cpu_ffi_available() or _cusparse_precond_available())
     ):
         vals_acc, status_raw, min_piv_raw, replaced, rejected_raw, dropped = (
             _csr_elimination_p.bind(
@@ -2849,6 +2911,7 @@ def refresh_sparse_factorization_values(
                 column_width=schedule.column_width,
                 upper_width=schedule.upper_width,
                 is_cholesky=plan.kind == "cholesky",
+                is_zero_fill=plan.policy.fill_level == 0,
                 diagonal_shift=plan.policy.diagonal_shift,
                 pivot_tolerance=plan.policy.pivot_tolerance,
                 drop_tolerance=plan.policy.drop_tolerance,

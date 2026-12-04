@@ -7,6 +7,7 @@ from __future__ import annotations
 import pytest
 
 import phydrax as phx
+from phydrax.backends import highs as highs_backend
 
 
 def test_highs_capabilities_and_plan_contracts() -> None:
@@ -67,17 +68,24 @@ def test_highs_capabilities_and_plan_contracts() -> None:
         phx.backends.HiGHSPlan(threads=True)
 
 
-def test_unavailable_highs_fails_at_explicit_prepare_boundary() -> None:
-    availability = phx.backends.highs_availability()
-    if availability.available:
-        pytest.skip("highspy is installed in this environment.")
+def test_unavailable_highs_fails_at_explicit_prepare_boundary(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    unavailable = phx.backends.BackendAvailability(
+        capabilities=phx.backends.HIGHS_CAPABILITIES,
+        available=False,
+        requirement="install phydrax[highs]",
+        reason="required module 'highspy' is not installed",
+    )
+    monkeypatch.setattr(highs_backend, "highs_availability", lambda: unavailable)
 
     with pytest.raises(phx.backends.BackendUnavailableError, match="highs"):
         phx.backends.prepare_highs()
 
 
 def test_live_highs_prepare_when_installed() -> None:
-    pytest.importorskip("highspy")
+    if not phx.backends.highs_availability().available:
+        pytest.skip("highspy is not installed in this environment.")
 
     prepared = phx.backends.prepare_highs()
     assert prepared.plan.plan_id == phx.backends.HiGHSPlan().plan_id

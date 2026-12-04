@@ -6,16 +6,24 @@
 // correlation dimension, streaming Wannier90 HR/MMN, CIF 1.1, ExtendedXYZ
 // parsers, and ragged HEP event packing.
 #include <algorithm>
+#include <array>
+#include <cerrno>
+#include <charconv>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 #include <limits>
+#include <locale.h>
 #include <numeric>
 #include <string>
 #include <utility>
 #include <vector>
+#if defined(__APPLE__)
+#include <xlocale.h>
+#endif
 
 #include "base/capi_guard.hpp"
 #include "base/flat_hash.hpp"
@@ -24,10 +32,42 @@
 namespace {
 
 using phx::compute::addressable;
+using phx::compute::checked_mul_size;
 using phx::compute::flat_hash_combine;
 using phx::compute::flat_hash_mix64;
 using phx::compute::FlatHashMap;
 using phx::compute::guarded;
+
+bool addressable_factors(std::initializer_list<int64_t> factors, std::size_t item_bytes) noexcept {
+  if (item_bytes == 0) return false;
+  const std::size_t limit =
+      static_cast<std::size_t>(std::numeric_limits<std::ptrdiff_t>::max()) / item_bytes;
+  std::size_t prod = 1;
+  for (int64_t f : factors) {
+    if (f < 0) return false;
+    if (f == 0) return true;
+    if (!checked_mul_size(prod, static_cast<std::size_t>(f), prod)) return false;
+    if (prod > limit) return false;
+  }
+  return true;
+}
+
+bool checked_binomial(int64_t n, int64_t k, std::size_t& out) noexcept {
+  if (n < 0 || k < 0 || k > n) return false;
+  if (k > n - k) k = n - k;
+  std::size_t res = 1;
+  for (int64_t i = 1; i <= k; ++i) {
+    std::size_t num = static_cast<std::size_t>(n - k + i);
+    std::size_t den = static_cast<std::size_t>(i);
+    const std::size_t g = std::gcd(num, den);
+    num /= g;
+    den /= g;
+    res /= den;
+    if (!checked_mul_size(res, num, res)) return false;
+  }
+  out = res;
+  return true;
+}
 
 // ============================================================================
 // Weak compositions and single-agent simplex transfer tables (Master Equation)
@@ -153,15 +193,130 @@ bool parse_strict_i32(const uint8_t* data, int64_t start, int64_t end, int32_t& 
   return true;
 }
 
+// Distinguishes underflow (-1) from overflow (+1) when std::from_chars reports
+// std::errc::result_out_of_range on a fully consumed decimal string.
+int classify_decimal_out_of_range(const char* first, const char* last) noexcept {
+  const char* p = first;
+  if (p < last && (*p == '-' || *p == '+')) ++p;
+  bool seen_dot = false;
+  bool found_nz = false;
+  int64_t int_after_nz = 0;
+  int64_t frac_zeros_before_nz = 0;
+  while (p < last && *p != 'e' && *p != 'E') {
+    if (*p == '.') {
+      seen_dot = true;
+    } else if (*p >= '0' && *p <= '9') {
+      if (!found_nz) {
+        if (*p != '0') {
+          found_nz = true;
+          if (!seen_dot) int_after_nz = 1;
+        } else if (seen_dot && frac_zeros_before_nz < 1000000000LL) {
+          ++frac_zeros_before_nz;
+        }
+      } else if (!seen_dot && int_after_nz < 1000000000LL) {
+        ++int_after_nz;
+      }
+    }
+    ++p;
+  }
+  if (!found_nz) return -1;
+  const int64_t lead_exp10 =
+      seen_dot && int_after_nz == 0 ? -(frac_zeros_before_nz + 1) : (int_after_nz - 1);
+  int64_t exp_val = 0;
+  if (p < last && (*p == 'e' || *p == 'E')) {
+    ++p;
+    bool exp_neg = false;
+    if (p < last && (*p == '+' || *p == '-')) {
+      exp_neg = (*p == '-');
+      ++p;
+    }
+    int64_t mag = 0;
+    while (p < last && *p >= '0' && *p <= '9') {
+      if (mag < 1000000000LL) mag = mag * 10 + (*p - '0');
+      ++p;
+    }
+    exp_val = exp_neg ? -mag : mag;
+  }
+  return (lead_exp10 + exp_val < 0) ? -1 : 1;
+}
+
+bool parse_c_locale_f64_span(const char* first, const char* last, double& out,
+                             bool allow_nonfinite) {
+  if (first >= last) return false;
+  const bool neg = (*first == '-');
+#if !defined(__APPLE__) && !defined(_WIN32) && defined(__cpp_lib_to_chars) && \
+    __cpp_lib_to_chars >= 201611L
+  double v = 0.0;
+  const auto res = std::from_chars(first, last, v, std::chars_format::general);
+  if (res.ptr != last) return false;
+  if (res.ec == std::errc::result_out_of_range) {
+    if (classify_decimal_out_of_range(first, last) < 0) {
+      out = neg ? -0.0 : 0.0;
+      return true;
+    }
+    if (!allow_nonfinite) return false;
+    out = neg ? -std::numeric_limits<double>::infinity() : std::numeric_limits<double>::infinity();
+    return true;
+  }
+  if (res.ec != std::errc{}) return false;
+  if (!allow_nonfinite && !std::isfinite(v)) return false;
+  out = v;
+  return true;
+#else
+  const std::size_t n = static_cast<std::size_t>(last - first);
+  auto parse_z = [&](const char* zbuf) -> bool {
+    errno = 0;
+    char* endptr = nullptr;
+#if defined(_WIN32)
+    static _locale_t c_loc = _create_locale(LC_NUMERIC, "C");
+    const double v =
+        (c_loc != nullptr) ? _strtod_l(zbuf, &endptr, c_loc) : std::strtod(zbuf, &endptr);
+#else
+    static locale_t c_loc = newlocale(LC_NUMERIC_MASK, "C", static_cast<locale_t>(nullptr));
+    const double v =
+        (c_loc != nullptr) ? strtod_l(zbuf, &endptr, c_loc) : std::strtod(zbuf, &endptr);
+#endif
+    if (endptr != zbuf + n) return false;
+    if (errno == ERANGE) {
+      if (std::fabs(v) == 0.0 || classify_decimal_out_of_range(first, last) < 0) {
+        out = neg ? -0.0 : 0.0;
+        return true;
+      }
+      if (!allow_nonfinite) return false;
+      out =
+          neg ? -std::numeric_limits<double>::infinity() : std::numeric_limits<double>::infinity();
+      return true;
+    }
+    if (!allow_nonfinite && !std::isfinite(v)) return false;
+    out = v;
+    return true;
+  };
+  if (n <= 127) {
+    char zbuf[128];
+    std::memcpy(zbuf, first, n);
+    zbuf[n] = '\0';
+    return parse_z(zbuf);
+  }
+  std::string dyn(first, n);
+  return parse_z(dyn.c_str());
+#endif
+}
+
+// Locale-independent strict Fortran float parser:
 // Matches regex: [+-]?(?:(?:\d+(?:\.\d*)?)|(?:\.\d+))(?:[EeDd][+-]?\d+)?
-bool parse_strict_fortran_f64(const uint8_t* data, int64_t start, int64_t end,
-                              double& out) noexcept {
+// Uses locale-independent C parsing with dynamic std::string fallback for
+// len > 127 and explicit rejection of C99 hex prefixes.
+bool parse_strict_fortran_f64(const uint8_t* data, int64_t start, int64_t end, double& out) {
   if (start >= end) return false;
   const int64_t len = end - start;
-  if (len > 127) return false;
   int64_t pos = start;
   if (data[pos] == '+' || data[pos] == '-') ++pos;
   if (pos >= end) return false;
+
+  // Reject C99 hex prefixes explicitly.
+  if (pos + 1 < end && data[pos] == '0' && (data[pos + 1] == 'x' || data[pos + 1] == 'X')) {
+    return false;
+  }
 
   bool has_int = false;
   while (pos < end && data[pos] >= '0' && data[pos] <= '9') {
@@ -178,14 +333,6 @@ bool parse_strict_fortran_f64(const uint8_t* data, int64_t start, int64_t end,
   }
   if (!has_int && !has_frac) return false;
 
-  char buf[128];
-  for (int64_t k = 0; k < len; ++k) {
-    char c = static_cast<char>(data[start + k]);
-    if (c == 'D' || c == 'd') c = 'e';
-    buf[k] = c;
-  }
-  buf[len] = '\0';
-
   if (pos < end) {
     const uint8_t e = data[pos];
     if (e != 'e' && e != 'E' && e != 'd' && e != 'D') return false;
@@ -199,11 +346,49 @@ bool parse_strict_fortran_f64(const uint8_t* data, int64_t start, int64_t end,
     if (!has_exp || pos != end) return false;
   }
 
-  char* endptr = nullptr;
-  const double v = std::strtod(buf, &endptr);
-  if (endptr != buf + len || !std::isfinite(v)) return false;
-  out = v;
-  return true;
+  auto parse_normalized = [&](const char* ptr, std::size_t n) -> bool {
+    const char* first = ptr;
+    const char* last = ptr + n;
+    if (first < last && *first == '+') ++first;
+    return parse_c_locale_f64_span(first, last, out, /*allow_nonfinite=*/false);
+  };
+
+  if (len <= 127) {
+    char buf[128];
+    for (int64_t k = 0; k < len; ++k) {
+      char c = static_cast<char>(data[start + k]);
+      if (c == 'D' || c == 'd') c = 'e';
+      buf[k] = c;
+    }
+    return parse_normalized(buf, static_cast<std::size_t>(len));
+  }
+  std::string dyn(static_cast<std::size_t>(len), '\0');
+  for (int64_t k = 0; k < len; ++k) {
+    char c = static_cast<char>(data[start + k]);
+    if (c == 'D' || c == 'd') c = 'e';
+    dyn[static_cast<std::size_t>(k)] = c;
+  }
+  return parse_normalized(dyn.data(), dyn.size());
+}
+
+// Locale-independent ExtendedXYZ ASCII float parser matching Python float()
+// (accepts finite decimal/scientific floats and inf/nan, rejects C99 hex 0x/0X).
+bool parse_strict_extxyz_f64(const uint8_t* data, int64_t start, int64_t end, double& out) {
+  if (start >= end) return false;
+  const char* first = reinterpret_cast<const char*>(data + start);
+  const char* last = reinterpret_cast<const char*>(data + end);
+  if (*first == '+') {
+    ++first;
+    if (first >= last || *first == '+' || *first == '-') return false;
+  }
+  const bool neg = (*first == '-');
+  const char* body = neg ? (first + 1) : first;
+  if (body >= last) return false;
+  if (body + 1 < last && body[0] == '0' && (body[1] == 'x' || body[1] == 'X')) return false;
+  for (const char* p = body; p < last; ++p) {
+    if (*p == '(' || *p == ')') return false;  // reject C nan(payload) syntax
+  }
+  return parse_c_locale_f64_span(first, last, out, /*allow_nonfinite=*/true);
 }
 
 inline double chaos_pair_dist(const double* a, const double* b, std::size_t dim,
@@ -246,10 +431,11 @@ PHX_COMPUTE_API int32_t phx_compute_common_info_stage_eval(
     uint8_t* out_bayes_consistent, uint8_t* out_q_finite) {
   return guarded([&]() -> int32_t {
     if (num_players <= 0 || num_common_states <= 0 || num_joint_types <= 0 ||
-        num_joint_actions <= 0 || candidate_count <= 0 || type_counts == nullptr ||
-        action_counts == nullptr || joint_types == nullptr || belief == nullptr ||
-        next_beliefs == nullptr || stage_cost_slice == nullptr || next_values == nullptr ||
-        type_trans_slice == nullptr || obs_trans_slice == nullptr ||
+        num_joint_actions <= 0 || candidate_count <= 0 || !std::isfinite(incentive_tol) ||
+        incentive_tol < 0.0 || !std::isfinite(bayes_tol) || bayes_tol < 0.0 ||
+        type_counts == nullptr || action_counts == nullptr || joint_types == nullptr ||
+        belief == nullptr || next_beliefs == nullptr || stage_cost_slice == nullptr ||
+        next_values == nullptr || type_trans_slice == nullptr || obs_trans_slice == nullptr ||
         flat_prescriptions == nullptr || prescription_offsets == nullptr ||
         profile_actions == nullptr || out_q_values == nullptr || out_expected_costs == nullptr ||
         out_cond_costs_flat == nullptr || out_inc_gains_flat == nullptr ||
@@ -263,6 +449,52 @@ PHX_COMPUTE_API int32_t phx_compute_common_info_stage_eval(
     const std::size_t T = static_cast<std::size_t>(num_joint_types);
     const std::size_t A = static_cast<std::size_t>(num_joint_actions);
     const std::size_t K = static_cast<std::size_t>(candidate_count);
+
+    // Pre-validate positive type/action counts, action product, and all index arrays.
+    std::size_t action_prod = 1;
+    for (std::size_t p = 0; p < P; ++p) {
+      if (type_counts[p] <= 0 || action_counts[p] <= 0) {
+        return PHX_COMPUTE_INVALID_ARGUMENT;
+      }
+      if (!checked_mul_size(action_prod, static_cast<std::size_t>(action_counts[p]), action_prod)) {
+        return PHX_COMPUTE_INDEX_RANGE_ERROR;
+      }
+    }
+    if (action_prod != A) {
+      return PHX_COMPUTE_INVALID_ARGUMENT;
+    }
+    if (prescription_offsets[0] < 0) return PHX_COMPUTE_INVALID_ARGUMENT;
+    for (std::size_t p = 0; p < P; ++p) {
+      const std::size_t tc = static_cast<std::size_t>(type_counts[p]);
+      std::size_t needed = 0;
+      if (!checked_mul_size(K, tc, needed)) return PHX_COMPUTE_INDEX_RANGE_ERROR;
+      if (prescription_offsets[p + 1] < prescription_offsets[p] ||
+          static_cast<std::size_t>(prescription_offsets[p + 1] - prescription_offsets[p]) <
+              needed) {
+        return PHX_COMPUTE_INVALID_ARGUMENT;
+      }
+    }
+    for (std::size_t t = 0; t < T; ++t) {
+      for (std::size_t p = 0; p < P; ++p) {
+        const int32_t jt = joint_types[t * P + p];
+        if (jt < 0 || jt >= type_counts[p]) return PHX_COMPUTE_INDEX_RANGE_ERROR;
+      }
+    }
+    for (std::size_t k = 0; k < K; ++k) {
+      for (std::size_t t = 0; t < T; ++t) {
+        const int32_t act = profile_actions[k * T + t];
+        if (act < 0 || act >= num_joint_actions) return PHX_COMPUTE_INDEX_RANGE_ERROR;
+      }
+    }
+    for (std::size_t p = 0; p < P; ++p) {
+      const std::size_t tc = static_cast<std::size_t>(type_counts[p]);
+      const int32_t ac = action_counts[p];
+      const int32_t* p_base =
+          flat_prescriptions + static_cast<std::size_t>(prescription_offsets[p]);
+      for (std::size_t idx = 0; idx < K * tc; ++idx) {
+        if (p_base[idx] < 0 || p_base[idx] >= ac) return PHX_COMPUTE_INDEX_RANGE_ERROR;
+      }
+    }
 
     // Step 1: Compute backward Q-values (T, A, P).
     bool q_finite = true;
@@ -358,6 +590,8 @@ PHX_COMPUTE_API int32_t phx_compute_common_info_stage_eval(
             const double cw = belief[t] / prob;
             const std::size_t base_act = static_cast<std::size_t>(act_row[t]);
             chosen += cw * out_q_values[(t * A + base_act) * P + p];
+            const std::size_t cur_act_p = (base_act / stride) % ac;
+            if (cur_act_p != chosen_act_p) return PHX_COMPUTE_INVALID_INPUT;
             const std::size_t zero_act = base_act - chosen_act_p * stride;
             for (std::size_t d = 0; d < ac; ++d) {
               const std::size_t dev_act = zero_act + d * stride;
@@ -366,12 +600,17 @@ PHX_COMPUTE_API int32_t phx_compute_common_info_stage_eval(
           }
           cond_p[pt] = chosen;
           double max_gain = -std::numeric_limits<double>::infinity();
+          bool gain_nan = false;
           for (std::size_t d = 0; d < ac; ++d) {
             const double g = chosen - dev_costs[d];
             gain_p[pt * ac + d] = g;
-            if (g > max_gain) max_gain = g;
+            if (std::isnan(g)) {
+              gain_nan = true;
+            } else if (g > max_gain) {
+              max_gain = g;
+            }
           }
-          if (max_gain > incentive_tol) is_nash = 0;
+          if (gain_nan || !(max_gain <= incentive_tol)) is_nash = 0;
         }
       }
       out_nash[k] = is_nash;
@@ -397,12 +636,21 @@ PHX_COMPUTE_API int32_t phx_compute_common_info_stage_eval(
           norm += mass[t2 * C + c2];
         double res = 0.0;
         if (norm > 0.0) {
+          bool diff_nan = false;
           for (std::size_t t2 = 0; t2 < T; ++t2) {
             const double post = mass[t2 * C + c2] / norm;
             const double diff = std::abs(post - next_beliefs[c2 * T + t2]);
-            if (diff > res) res = diff;
+            if (std::isnan(diff)) {
+              diff_nan = true;
+            } else if (diff > res) {
+              res = diff;
+            }
           }
-          if (res > bayes_tol) bc = 0;
+          if (diff_nan) res = std::numeric_limits<double>::quiet_NaN();
+          if (!(res <= bayes_tol)) bc = 0;
+        } else if (!std::isfinite(norm)) {
+          res = std::numeric_limits<double>::quiet_NaN();
+          bc = 0;
         }
         out_bayes_consistency[k * C + c2] = res;
       }
@@ -425,7 +673,8 @@ PHX_COMPUTE_API int32_t phx_compute_master_eq_solve(
     double* out_law_transitions, double* out_law_simplex_residuals, int32_t* out_status) {
   return guarded([&]() -> int32_t {
     if (horizon < 0 || num_states <= 0 || num_actions <= 0 || num_laws <= 0 ||
-        population_size <= 0 || lattice_counts == nullptr || terminal_values == nullptr ||
+        population_size <= 0 || !std::isfinite(probability_tolerance) ||
+        probability_tolerance < 0.0 || lattice_counts == nullptr || terminal_values == nullptr ||
         out_values == nullptr || out_status == nullptr) {
       return PHX_COMPUTE_INVALID_ARGUMENT;
     }
@@ -440,6 +689,25 @@ PHX_COMPUTE_API int32_t phx_compute_master_eq_solve(
     const std::size_t A = static_cast<std::size_t>(num_actions);
     const std::size_t L = static_cast<std::size_t>(num_laws);
     const std::size_t N = static_cast<std::size_t>(population_size);
+
+    // H8: Verify exact binomial count C(N + S - 1, S - 1) == L BEFORE touching buffers or
+    // materializing compositions.
+    if (horizon > 0) {
+      const int64_t n_plus_s_m1 =
+          static_cast<int64_t>(population_size) + static_cast<int64_t>(num_states) - 1;
+      std::size_t expected_l = 0;
+      if (!checked_binomial(n_plus_s_m1, static_cast<int64_t>(num_states) - 1, expected_l)) {
+        return PHX_COMPUTE_INDEX_RANGE_ERROR;
+      }
+      if (expected_l != L) return PHX_COMPUTE_INVALID_INPUT;
+      if (L > static_cast<std::size_t>(std::numeric_limits<int32_t>::max())) {
+        return PHX_COMPUTE_INDEX_RANGE_ERROR;
+      }
+    }
+    if (!addressable_factors({static_cast<int64_t>(horizon) + 1, num_states, num_laws},
+                             sizeof(double))) {
+      return PHX_COMPUTE_INDEX_RANGE_ERROR;
+    }
 
     // Copy terminal values into out_values[H, :, :].
     std::copy(terminal_values, terminal_values + S * L, out_values + H * S * L);
@@ -573,7 +841,8 @@ PHX_COMPUTE_API int32_t phx_compute_master_eq_solve(
           const double law_res = all_fin ? std::max(std::abs(sum_p - 1.0), std::max(0.0, -min_p))
                                          : std::numeric_limits<double>::infinity();
           out_law_simplex_residuals[t * L + law] = law_res;
-          if (!all_fin || law_res > probability_tolerance || min_p < 0.0 || max_p > 1.0) {
+          if (!all_fin || !(law_res <= probability_tolerance) || !(min_p >= 0.0) ||
+              !(max_p <= 1.0)) {
             *out_status = 4;  // INVALID_AGGREGATE_LAW_TRANSITION
             return PHX_COMPUTE_OK;
           }
@@ -665,16 +934,30 @@ PHX_COMPUTE_API int32_t phx_compute_chaos_rqa(
       return PHX_COMPUTE_INVALID_ARGUMENT;
     }
     if (case_count == 0) return PHX_COMPUTE_OK;
-    if (!addressable(case_count * n_samples, state_dim, sizeof(double))) {
+    if (n_samples > std::numeric_limits<int32_t>::max() ||
+        !addressable_factors({case_count, n_samples, state_dim}, sizeof(double)) ||
+        !addressable_factors({case_count, n_samples + 1}, sizeof(int32_t)) ||
+        ((out_recurrence != nullptr || out_eligible != nullptr || out_distances != nullptr) &&
+         !addressable_factors({case_count, n_samples, n_samples}, sizeof(double)))) {
       return PHX_COMPUTE_INDEX_RANGE_ERROR;
     }
     const std::size_t C = static_cast<std::size_t>(case_count);
     const std::size_t N = static_cast<std::size_t>(n_samples);
     const std::size_t D = static_cast<std::size_t>(state_dim);
+    for (std::size_t c = 0; c < C; ++c) {
+      if (!std::isfinite(radii[c])) return PHX_COMPUTE_NONFINITE_INPUT;
+      if (!(radii[c] > 0.0)) return PHX_COMPUTE_INVALID_ARGUMENT;
+    }
     const double nan_val = std::numeric_limits<double>::quiet_NaN();
 
     std::vector<int32_t> diag_run(2 * N, 0);
     std::vector<int32_t> vert_run(N, 0);
+
+    auto inc_hist = [](int32_t& slot) noexcept -> bool {
+      if (slot == std::numeric_limits<int32_t>::max()) return false;
+      slot += 1;
+      return true;
+    };
 
     for (std::size_t c = 0; c < C; ++c) {
       const double* st = states + c * N * D;
@@ -718,17 +1001,17 @@ PHX_COMPUTE_API int32_t phx_compute_chaos_rqa(
             vert_run[j] += 1;
           } else {
             if (diag_run[d_idx] > 0) {
-              dhist[diag_run[d_idx]] += 1;
+              if (!inc_hist(dhist[diag_run[d_idx]])) return PHX_COMPUTE_INDEX_RANGE_ERROR;
               diag_run[d_idx] = 0;
             }
             if (vert_run[j] > 0) {
-              vhist[vert_run[j]] += 1;
+              if (!inc_hist(vhist[vert_run[j]])) return PHX_COMPUTE_INDEX_RANGE_ERROR;
               vert_run[j] = 0;
             }
           }
           // Flush diagonal terminating at right boundary (j == N - 1) or bottom (i == N - 1).
           if ((j + 1 == N || i + 1 == N) && diag_run[d_idx] > 0) {
-            dhist[diag_run[d_idx]] += 1;
+            if (!inc_hist(dhist[diag_run[d_idx]])) return PHX_COMPUTE_INDEX_RANGE_ERROR;
             diag_run[d_idx] = 0;
           }
         }
@@ -736,7 +1019,7 @@ PHX_COMPUTE_API int32_t phx_compute_chaos_rqa(
       // Flush remaining vertical runs at bottom boundary.
       for (std::size_t j = 0; j < N; ++j) {
         if (vert_run[j] > 0) {
-          vhist[vert_run[j]] += 1;
+          if (!inc_hist(vhist[vert_run[j]])) return PHX_COMPUTE_INDEX_RANGE_ERROR;
           vert_run[j] = 0;
         }
       }
@@ -816,10 +1099,20 @@ PHX_COMPUTE_API int32_t phx_compute_chaos_corr_sum(int64_t case_count, int64_t n
       return PHX_COMPUTE_INVALID_ARGUMENT;
     }
     if (case_count == 0) return PHX_COMPUTE_OK;
+    if (!addressable_factors({case_count, n_samples, state_dim}, sizeof(double)) ||
+        !addressable(case_count, n_radii, sizeof(double))) {
+      return PHX_COMPUTE_INDEX_RANGE_ERROR;
+    }
     const std::size_t C = static_cast<std::size_t>(case_count);
     const std::size_t N = static_cast<std::size_t>(n_samples);
     const std::size_t D = static_cast<std::size_t>(state_dim);
     const std::size_t R = static_cast<std::size_t>(n_radii);
+    for (std::size_t r = 0; r < R; ++r) {
+      if (!std::isfinite(radii[r])) return PHX_COMPUTE_NONFINITE_INPUT;
+      if (radii[r] < 0.0 || (r > 0 && radii[r] < radii[r - 1])) {
+        return PHX_COMPUTE_INVALID_ARGUMENT;
+      }
+    }
     const double nan_val = std::numeric_limits<double>::quiet_NaN();
     std::vector<int64_t> hist(R + 1, 0);
 
@@ -957,6 +1250,11 @@ PHX_COMPUTE_API int32_t phx_compute_parse_wannier90_hr_body(
       return PHX_COMPUTE_INVALID_ARGUMENT;
     }
     *out_err_code = 0;
+    if (!addressable_factors({translation_count, orbital_count, orbital_count, 2},
+                             sizeof(double)) ||
+        !addressable_factors({translation_count, 3}, sizeof(int32_t))) {
+      return PHX_COMPUTE_INDEX_RANGE_ERROR;
+    }
     const int64_t deg_lines = (static_cast<int64_t>(translation_count) + 14) / 15;
     const int64_t rec_count = static_cast<int64_t>(translation_count) *
                               static_cast<int64_t>(orbital_count) *
@@ -1022,12 +1320,12 @@ PHX_COMPUTE_API int32_t phx_compute_parse_wannier90_hr_body(
         *out_err_code = 7;  // integer parse failure
         return PHX_COMPUTE_OK;
       }
-      row -= 1;
-      col -= 1;
-      if (row < 0 || row >= orbital_count || col < 0 || col >= orbital_count) {
+      if (row <= 0 || row > orbital_count || col <= 0 || col > orbital_count) {
         *out_err_code = 8;  // orbital index out of bounds
         return PHX_COMPUTE_OK;
       }
+      row -= 1;
+      col -= 1;
       double re = 0.0, im = 0.0;
       if (!parse_strict_fortran_f64(base, toks[5].start, toks[5].end, re) ||
           !parse_strict_fortran_f64(base, toks[6].start, toks[6].end, im)) {
@@ -1045,9 +1343,10 @@ PHX_COMPUTE_API int32_t phx_compute_parse_wannier90_hr_body(
         }
         t_idx = seen_trans++;
         trans_to_idx.emplace(lat, t_idx);
-        out_translations[t_idx * 3 + 0] = t0;
-        out_translations[t_idx * 3 + 1] = t1;
-        out_translations[t_idx * 3 + 2] = t2;
+        const std::size_t t_off = static_cast<std::size_t>(t_idx) * 3;
+        out_translations[t_off + 0] = t0;
+        out_translations[t_off + 1] = t1;
+        out_translations[t_off + 2] = t2;
       } else {
         t_idx = it->second;
       }
@@ -1068,8 +1367,9 @@ PHX_COMPUTE_API int32_t phx_compute_parse_wannier90_hr_body(
       return PHX_COMPUTE_OK;
     }
     for (int32_t t_idx = 0; t_idx < translation_count; ++t_idx) {
+      const std::size_t t_off = static_cast<std::size_t>(t_idx) * 3;
       for (int32_t axis = cell_rank; axis < 3; ++axis) {
-        if (out_translations[t_idx * 3 + axis] != 0) {
+        if (out_translations[t_off + static_cast<std::size_t>(axis)] != 0) {
           *out_err_code = 12;  // outside cell rank
           return PHX_COMPUTE_OK;
         }
@@ -1155,10 +1455,18 @@ PHX_COMPUTE_API int32_t phx_compute_parse_wannier90_mmn_body(
       return PHX_COMPUTE_INVALID_ARGUMENT;
     }
     *out_err_code = 0;
-    const int64_t b2 = static_cast<int64_t>(band_count) * static_cast<int64_t>(band_count);
-    const int64_t expected_lines = static_cast<int64_t>(edge_count) * (1 + b2);
+    if (!addressable_factors({edge_count, band_count, band_count, 2}, sizeof(double)) ||
+        !addressable_factors({edge_count, cell_rank}, sizeof(int32_t))) {
+      return PHX_COMPUTE_INDEX_RANGE_ERROR;
+    }
+    const std::size_t B = static_cast<std::size_t>(band_count);
+    const std::size_t b2 = B * B;
+    std::size_t expected_lines = 0;
+    if (!checked_mul_size(static_cast<std::size_t>(edge_count), 1 + b2, expected_lines)) {
+      return PHX_COMPUTE_INDEX_RANGE_ERROR;
+    }
     const auto lines = split_lines_py(data + body_offset, length - body_offset);
-    if (static_cast<int64_t>(lines.size()) != expected_lines) {
+    if (lines.size() != expected_lines) {
       *out_err_code = 1;  // truncated or extra records
       return PHX_COMPUTE_OK;
     }
@@ -1166,8 +1474,9 @@ PHX_COMPUTE_API int32_t phx_compute_parse_wannier90_mmn_body(
     FlatHashMap<std::array<int32_t, 5>, int32_t> edge_map;
     for (int32_t e = 0; e < edge_count; ++e) {
       std::array<int32_t, 5> key{edge_sources[e], edge_targets[e], 0, 0, 0};
+      const std::size_t sh_base = static_cast<std::size_t>(e) * static_cast<std::size_t>(cell_rank);
       for (int32_t d = 0; d < cell_rank; ++d) {
-        key[2 + static_cast<std::size_t>(d)] = edge_shifts[e * cell_rank + d];
+        key[2 + static_cast<std::size_t>(d)] = edge_shifts[sh_base + static_cast<std::size_t>(d)];
       }
       edge_map.emplace(key, e);
     }
@@ -1176,7 +1485,6 @@ PHX_COMPUTE_API int32_t phx_compute_parse_wannier90_mmn_body(
     const uint8_t* base = data + body_offset;
     std::vector<TokenSpan> toks;
     std::size_t cursor = 0;
-    const std::size_t B = static_cast<std::size_t>(band_count);
 
     for (int32_t ei = 0; ei < edge_count; ++ei) {
       const auto& hln = lines[cursor++];
@@ -1200,6 +1508,10 @@ PHX_COMPUTE_API int32_t phx_compute_parse_wannier90_mmn_body(
           *out_err_code = 4;  // shift outside cell rank
           return PHX_COMPUTE_OK;
         }
+      }
+      if (src <= 0 || tgt <= 0) {
+        *out_err_code = 5;  // absent from connectivity (and avoids INT32_MIN - 1 UB)
+        return PHX_COMPUTE_OK;
       }
       std::array<int32_t, 5> key{src - 1, tgt - 1, 0, 0, 0};
       for (int32_t d = 0; d < cell_rank; ++d)
@@ -1358,8 +1670,22 @@ PHX_COMPUTE_API int32_t phx_compute_cif_expand(int64_t n_sites, int64_t n_ops,
         out_total_expanded == nullptr || out_err_site == nullptr) {
       return PHX_COMPUTE_INVALID_ARGUMENT;
     }
-    if (!addressable(n_sites, n_ops * 3, sizeof(double))) {
+    if (!addressable_factors({n_sites, n_ops, 3}, sizeof(double)) ||
+        !addressable_factors({n_ops, 9}, sizeof(double)) ||
+        !addressable_factors({n_sites, 3}, sizeof(double))) {
       return PHX_COMPUTE_INDEX_RANGE_ERROR;
+    }
+    for (int i = 0; i < 9; ++i) {
+      if (!std::isfinite(cell_vectors[i])) return PHX_COMPUTE_NONFINITE_INPUT;
+    }
+    for (int64_t i = 0; i < n_sites * 3; ++i) {
+      if (!std::isfinite(site_frac[i])) return PHX_COMPUTE_NONFINITE_INPUT;
+    }
+    for (int64_t i = 0; i < n_ops * 9; ++i) {
+      if (!std::isfinite(op_rotations[i])) return PHX_COMPUTE_NONFINITE_INPUT;
+    }
+    for (int64_t i = 0; i < n_ops * 3; ++i) {
+      if (!std::isfinite(op_translations[i])) return PHX_COMPUTE_NONFINITE_INPUT;
     }
 
     *out_err_site = -1;
@@ -1405,6 +1731,7 @@ PHX_COMPUTE_API int32_t phx_compute_cif_expand(int64_t n_sites, int64_t n_ops,
         for (int axis = 0; axis < 3; ++axis) {
           double v = r[axis * 3 + 0] * coord[0] + r[axis * 3 + 1] * coord[1] +
                      r[axis * 3 + 2] * coord[2] + t[axis];
+          if (!std::isfinite(v)) return PHX_COMPUTE_NONFINITE_INPUT;
           v -= std::floor(v);
           if (v >= 1.0) v -= 1.0;
           images[o * 3 + static_cast<std::size_t>(axis)] = v;
@@ -1422,6 +1749,10 @@ PHX_COMPUTE_API int32_t phx_compute_cif_expand(int64_t n_sites, int64_t n_ops,
           }
         }
         if (!dup) kept.push_back(static_cast<int64_t>(o));
+      }
+
+      if (kept.size() > static_cast<std::size_t>(std::numeric_limits<int32_t>::max())) {
+        return PHX_COMPUTE_INDEX_RANGE_ERROR;
       }
 
       // Check overlap with all previously expanded atoms.
@@ -1470,7 +1801,6 @@ PHX_COMPUTE_API int32_t phx_compute_parse_extxyz_coords(const uint8_t* data, int
 
     int64_t pos = 0;
     std::vector<TokenSpan> toks;
-    char buf[128];
     for (int64_t row = 0; row < count; ++row) {
       if (pos >= length) {
         *out_err_code = 1;  // truncated / wrong arity
@@ -1494,17 +1824,9 @@ PHX_COMPUTE_API int32_t phx_compute_parse_extxyz_coords(const uint8_t* data, int
       }
       for (int axis = 0; axis < 3; ++axis) {
         const auto& tk = toks[static_cast<std::size_t>(axis + 1)];
-        const int64_t tlen = tk.end - tk.start;
-        if (tlen <= 0 || tlen > 127) {
+        double v = 0.0;
+        if (!parse_strict_extxyz_f64(data, tk.start, tk.end, v)) {
           *out_err_code = 2;  // invalid float
-          return PHX_COMPUTE_OK;
-        }
-        std::memcpy(buf, data + tk.start, static_cast<std::size_t>(tlen));
-        buf[tlen] = '\0';
-        char* endptr = nullptr;
-        const double v = std::strtod(buf, &endptr);
-        if (endptr != buf + tlen) {
-          *out_err_code = 2;
           return PHX_COMPUTE_OK;
         }
         out_positions[row * 3 + axis] = v;
@@ -1537,6 +1859,58 @@ PHX_COMPUTE_API int32_t phx_compute_hep_pack_events(const phx_hep_pack_inputs* i
         out->event_statuses == nullptr) {
       return PHX_COMPUTE_INVALID_ARGUMENT;
     }
+    if (!addressable_factors({in->event_capacity, in->particle_capacity, 4}, sizeof(double)) ||
+        !addressable_factors({in->event_capacity, in->vertex_capacity, 4}, sizeof(double))) {
+      return PHX_COMPUTE_INDEX_RANGE_ERROR;
+    }
+
+    // Pre-validate non-negative monotonic event offsets and non-empty input buffers.
+    if (in->event_particle_offsets[0] < 0 || in->event_vertex_offsets[0] < 0) {
+      return PHX_COMPUTE_INDEX_RANGE_ERROR;
+    }
+    for (int64_t e = 0; e < in->n_admitted_events; ++e) {
+      if (in->event_particle_offsets[e + 1] < in->event_particle_offsets[e] ||
+          in->event_vertex_offsets[e + 1] < in->event_vertex_offsets[e]) {
+        return PHX_COMPUTE_INDEX_RANGE_ERROR;
+      }
+    }
+    const int64_t p_start = in->event_particle_offsets[0];
+    const int64_t total_p = in->event_particle_offsets[in->n_admitted_events];
+    const int64_t v_start = in->event_vertex_offsets[0];
+    const int64_t total_v = in->event_vertex_offsets[in->n_admitted_events];
+    if (!addressable_factors({total_p, 4}, sizeof(double)) ||
+        !addressable_factors({total_v, 4}, sizeof(double))) {
+      return PHX_COMPUTE_INDEX_RANGE_ERROR;
+    }
+    if (total_p > p_start) {
+      if (in->in_particle_ids == nullptr || in->in_pdg_ids == nullptr || in->in_roles == nullptr ||
+          in->in_provider_status == nullptr || in->in_momenta == nullptr ||
+          in->in_rest_energies == nullptr || in->in_color_flow == nullptr ||
+          in->in_prod_vtx_id == nullptr || in->in_end_vtx_id == nullptr) {
+        return PHX_COMPUTE_INVALID_ARGUMENT;
+      }
+    }
+    if (total_v > v_start) {
+      if (in->in_vertex_ids == nullptr || in->in_vertex_pos == nullptr ||
+          in->in_vtx_incoming_offsets == nullptr) {
+        return PHX_COMPUTE_INVALID_ARGUMENT;
+      }
+      if (in->in_vtx_incoming_offsets[v_start] < 0) {
+        return PHX_COMPUTE_INDEX_RANGE_ERROR;
+      }
+      for (int64_t vi = v_start; vi < total_v; ++vi) {
+        if (in->in_vtx_incoming_offsets[vi + 1] < in->in_vtx_incoming_offsets[vi]) {
+          return PHX_COMPUTE_INDEX_RANGE_ERROR;
+        }
+      }
+      const int64_t inc_end = in->in_vtx_incoming_offsets[total_v];
+      if (!addressable(inc_end, 1, sizeof(int64_t))) {
+        return PHX_COMPUTE_INDEX_RANGE_ERROR;
+      }
+      if (inc_end > in->in_vtx_incoming_offsets[v_start] && in->in_vtx_incoming_ids == nullptr) {
+        return PHX_COMPUTE_INVALID_ARGUMENT;
+      }
+    }
 
     const std::size_t P_cap = static_cast<std::size_t>(in->particle_capacity);
     const std::size_t V_cap = static_cast<std::size_t>(in->vertex_capacity);
@@ -1558,20 +1932,25 @@ PHX_COMPUTE_API int32_t phx_compute_hep_pack_events(const phx_hep_pack_inputs* i
       p_order.resize(n_p);
       for (std::size_t i = 0; i < n_p; ++i)
         p_order[i] = p_beg + static_cast<int64_t>(i);
-      std::sort(p_order.begin(), p_order.end(), [&](int64_t a, int64_t b) {
+      std::stable_sort(p_order.begin(), p_order.end(), [&](int64_t a, int64_t b) {
         return in->in_particle_ids[a] < in->in_particle_ids[b];
       });
 
       v_order.resize(n_v);
       for (std::size_t i = 0; i < n_v; ++i)
         v_order[i] = v_beg + static_cast<int64_t>(i);
-      std::sort(v_order.begin(), v_order.end(),
-                [&](int64_t a, int64_t b) { return in->in_vertex_ids[a] < in->in_vertex_ids[b]; });
+      std::stable_sort(v_order.begin(), v_order.end(), [&](int64_t a, int64_t b) {
+        return in->in_vertex_ids[a] < in->in_vertex_ids[b];
+      });
 
       const bool p_over = n_p > P_cap;
       const bool v_over = n_v > V_cap;
       const std::size_t kept_p = std::min(n_p, P_cap);
       const std::size_t kept_v = std::min(n_v, V_cap);
+      if (kept_p > static_cast<std::size_t>(std::numeric_limits<int32_t>::max()) ||
+          kept_v > static_cast<std::size_t>(std::numeric_limits<int32_t>::max())) {
+        return PHX_COMPUTE_INDEX_RANGE_ERROR;
+      }
 
       p_slots.clear();
       for (std::size_t slot = 0; slot < kept_p; ++slot) {
@@ -1591,13 +1970,13 @@ PHX_COMPUTE_API int32_t phx_compute_hep_pack_events(const phx_hep_pack_inputs* i
       }
 
       for (std::size_t slot = 0; slot < kept_p; ++slot) {
-        const int64_t pi = p_order[slot];
+        const std::size_t pi = static_cast<std::size_t>(p_order[slot]);
         const std::size_t dst = eu * P_cap + slot;
         out->particle_ids[dst] = in->in_particle_ids[pi];
         out->pdg_ids[dst] = in->in_pdg_ids[pi];
         out->roles[dst] = in->in_roles[pi];
         out->provider_status[dst] = in->in_provider_status[pi];
-        for (int k = 0; k < 4; ++k)
+        for (std::size_t k = 0; k < 4; ++k)
           out->momenta[dst * 4 + k] = in->in_momenta[pi * 4 + k];
         out->rest_energies[dst] = in->in_rest_energies[pi];
         out->particle_active[dst] = 1;
@@ -1647,10 +2026,10 @@ PHX_COMPUTE_API int32_t phx_compute_hep_pack_events(const phx_hep_pack_inputs* i
       }
 
       for (std::size_t slot = 0; slot < kept_v; ++slot) {
-        const int64_t vi = v_order[slot];
+        const std::size_t vi = static_cast<std::size_t>(v_order[slot]);
         const std::size_t dst = eu * V_cap + slot;
         out->vertex_ids[dst] = in->in_vertex_ids[vi];
-        for (int k = 0; k < 4; ++k)
+        for (std::size_t k = 0; k < 4; ++k)
           out->vertices[dst * 4 + k] = in->in_vertex_pos[vi * 4 + k];
         out->vertex_active[dst] = 1;
       }

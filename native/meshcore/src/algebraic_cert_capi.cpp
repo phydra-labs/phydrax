@@ -2,13 +2,31 @@
 // C ABI entry points for filtered directed-interval algebraic certification.
 #include <cmath>
 #include <cstdint>
+#include <limits>
+#include <vector>
 
 #include "algebraic_cert.hpp"
 #include "capi_guard.hpp"
 #include "floating_point_mode.hpp"
 #include "phx_algebraic_cert.h"
 
+namespace phx::mc::algebraic {
+
+int32_t continuation_tube_enclosed(
+    int32_t equation_count, int64_t term_count, const int32_t* equation_indices,
+    const int32_t* exponents, const double* coeff_lower, const double* coeff_upper,
+    const int32_t* unknown_columns, int32_t param_column, double param_lower, double param_upper,
+    const double* box_lower, const double* box_upper, const double* center_lower,
+    const double* center_upper, const double* radius_lower, const double* radius_upper,
+    const double* weight_lower, const double* weight_upper, const double* precond_lower,
+    const double* precond_upper, int32_t* decision, double* theta_lower, double* theta_upper,
+    double* out_image_lower, double* out_image_upper);
+
+}  // namespace phx::mc::algebraic
+
 namespace {
+
+constexpr int32_t kMaxDegree = 1 << 20;
 
 bool validate_sparse_support(int32_t equation_count, int32_t variable_count, int64_t term_count,
                              const int32_t* equation_indices, const int32_t* exponents) noexcept {
@@ -21,7 +39,7 @@ bool validate_sparse_support(int32_t equation_count, int32_t variable_count, int
     if (eq < 0 || eq >= equation_count) return false;
     const int32_t* row = exponents + t * variable_count;
     for (int32_t j = 0; j < variable_count; ++j) {
-      if (row[j] < 0) return false;
+      if (row[j] < 0 || row[j] > kMaxDegree) return false;
     }
   }
   return true;
@@ -166,19 +184,33 @@ int32_t phx_mc_algebraic_continuation_tube(
     int32_t equation_count, int64_t term_count, const int32_t* equation_indices,
     const int32_t* exponents, const double* coeff_lower, const double* coeff_upper,
     const int32_t* unknown_columns, int32_t param_column, double param_lower, double param_upper,
-    const double* box_lower, const double* box_upper, const double* precond_lower,
+    const double* box_lower, const double* box_upper, const double* center_lower,
+    const double* center_upper, const double* radius_lower, const double* radius_upper,
+    const double* weight_lower, const double* weight_upper, const double* precond_lower,
     const double* precond_upper, int32_t* decision, double* theta_lower, double* theta_upper,
     double* out_image_lower, double* out_image_upper) {
   return phx::mc::guarded([&]() -> int32_t {
     const phx::mc::GradualNearestScope mode;
     if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
+    if (equation_count < 1 || equation_count >= std::numeric_limits<int32_t>::max()) {
+      return PHX_MC_INVALID_ARGUMENT;
+    }
     const int32_t vars = equation_count + 1;
-    if (equation_count < 1 ||
-        !validate_sparse_support(equation_count, vars, term_count, equation_indices, exponents) ||
+    if (!validate_sparse_support(equation_count, vars, term_count, equation_indices, exponents) ||
         unknown_columns == nullptr || box_lower == nullptr || box_upper == nullptr ||
         precond_lower == nullptr || precond_upper == nullptr || decision == nullptr ||
         theta_lower == nullptr || theta_upper == nullptr || out_image_lower == nullptr ||
         out_image_upper == nullptr) {
+      return PHX_MC_INVALID_ARGUMENT;
+    }
+    const bool has_center_lo = center_lower != nullptr;
+    const bool has_any_enclosure = has_center_lo || center_upper != nullptr ||
+                                   radius_lower != nullptr || radius_upper != nullptr ||
+                                   weight_lower != nullptr || weight_upper != nullptr;
+    const bool has_all_enclosures = has_center_lo && center_upper != nullptr &&
+                                    radius_lower != nullptr && radius_upper != nullptr &&
+                                    weight_lower != nullptr && weight_upper != nullptr;
+    if (has_any_enclosure && !has_all_enclosures) {
       return PHX_MC_INVALID_ARGUMENT;
     }
     if (param_column < 0 || param_column >= vars) return PHX_MC_INVALID_ARGUMENT;
@@ -202,11 +234,23 @@ int32_t phx_mc_algebraic_continuation_tube(
                             precond_upper)) {
       return PHX_MC_NONFINITE_INPUT;
     }
-    return phx::mc::algebraic::continuation_tube(
+    if (has_all_enclosures) {
+      if (!validate_intervals(equation_count, center_lower, center_upper) ||
+          !validate_intervals(equation_count, radius_lower, radius_upper) ||
+          !validate_intervals(equation_count, weight_lower, weight_upper)) {
+        return PHX_MC_NONFINITE_INPUT;
+      }
+      for (int32_t i = 0; i < equation_count; ++i) {
+        if (radius_lower[i] < 0.0 || weight_lower[i] < 0.0 || !(weight_upper[i] > 0.0)) {
+          return PHX_MC_INVALID_ARGUMENT;
+        }
+      }
+    }
+    return phx::mc::algebraic::continuation_tube_enclosed(
         equation_count, term_count, equation_indices, exponents, coeff_lower, coeff_upper,
-        unknown_columns, param_column, param_lower, param_upper, box_lower, box_upper,
-        precond_lower, precond_upper, decision, theta_lower, theta_upper, out_image_lower,
-        out_image_upper);
+        unknown_columns, param_column, param_lower, param_upper, box_lower, box_upper, center_lower,
+        center_upper, radius_lower, radius_upper, weight_lower, weight_upper, precond_lower,
+        precond_upper, decision, theta_lower, theta_upper, out_image_lower, out_image_upper);
   });
 }
 

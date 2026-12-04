@@ -76,7 +76,7 @@ import importlib.util
 import math
 import sys
 import threading
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from enum import IntEnum
 from pathlib import Path
 from typing import Any, final, Literal, NoReturn, TYPE_CHECKING, TypeAlias
@@ -86,7 +86,9 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from jax import Array
-from jax.core import Tracer
+from jax.core import ShapedArray, Tracer
+from jax.extend import core as ext_core
+from jax.interpreters import ad, batching, mlir
 from jax.typing import ArrayLike
 
 from ...._config_environment import LIBRARY_ENVIRONMENT
@@ -388,6 +390,10 @@ _FFI_SIGNATURES: Mapping[str, tuple[Any, tuple[Any, ...]]] = {
         _I32,
         (_I32, _P, _I32, _P, _I32, _P, _I64, _P, _I32, _P, _P, _F64, _I32, _P, _P),
     ),
+    "phx_libcint_direct_jk_vjp": (
+        _I32,
+        (_I32, _P, _I32, _P, _I32, _P, _I64, _P, _P, _P, _I32, _F64, _I32, _P),
+    ),
     "phx_libcint_int3c2e": (
         _I32,
         (_I32, _I32, _P, _I32, _P, _I32, _I32, _P, _I64, _I32, _P, _I64),
@@ -506,6 +512,39 @@ def _discover_raw_libcint(sibling_dir: Path | None = None, /) -> Path | None:
         if candidate.is_file():
             return candidate
     return None
+
+
+def _discover_sibling_libcgto(libcint_path: Path, /) -> Path | None:
+    """Locate a sibling PySCF ``libcgto`` shared library for ``ECPscalar_*`` symbols."""
+    parent = libcint_path.parent
+    if not parent.is_dir():
+        return None
+    suffixes = _shared_lib_suffixes()
+    for name in ("libcgto", "cgto"):
+        for suffix in suffixes:
+            candidate = parent / f"{name}{suffix}"
+            if candidate.is_file():
+                return candidate
+    candidates = sorted(
+        path
+        for path in parent.iterdir()
+        if path.is_file()
+        and path.name.startswith(("libcgto", "cgto"))
+        and any(
+            path.name.endswith(suffix) or f"{suffix}." in path.name for suffix in suffixes
+        )
+    )
+    return candidates[0] if candidates else None
+
+
+def _load_sibling_ecp_cdll(libcint_path: Path, /) -> ctypes.CDLL | None:
+    cgto_path = _discover_sibling_libcgto(libcint_path)
+    if cgto_path is None:
+        return None
+    try:
+        return ctypes.CDLL(str(cgto_path))
+    except OSError:
+        return None
 
 
 def _file_sha256(path: Path, /) -> str:
@@ -711,6 +750,7 @@ class LibcintLibrary:
         "_ffi",
         "_raw",
         "_raw_cache",
+        "_raw_ecp",
         "backend_path",
         "identity",
         "kind",
@@ -726,6 +766,7 @@ class LibcintLibrary:
         identity: str,
         ffi: LibcintFFILibrary | None = None,
         raw: ctypes.CDLL | None = None,
+        raw_ecp: ctypes.CDLL | None = None,
     ) -> None:
         self.kind = kind
         self.path = path
@@ -733,6 +774,7 @@ class LibcintLibrary:
         self.identity = identity
         self._ffi = ffi
         self._raw = raw
+        self._raw_ecp = raw_ecp
         self._raw_cache: dict[str, Any] = {}
 
     @property
@@ -744,9 +786,16 @@ class LibcintLibrary:
             return self._raw_cache[name]
         if self._raw is None:
             return None
+        fn: Any = None
         try:
             fn = self._raw[name]
         except AttributeError:
+            if name.startswith("ECPscalar") and self._raw_ecp is not None:
+                try:
+                    fn = self._raw_ecp[name]
+                except AttributeError:
+                    fn = None
+        if fn is None:
             self._raw_cache[name] = None
             return None
         fn.restype = _I32
@@ -909,7 +958,72 @@ class LibcintLibrary:
             )
             _raise_for_status(status, _INT2E_NAMES[op])
             return out
-        return self._raw_int2e(op, is_sph, atm_c, bas_c, env_c, nao)
+        return self._raw_int2e(
+            op,
+            is_sph,
+            atm_c,
+            bas_c,
+            env_c,
+            nao,
+            screening_threshold=screening_threshold,
+        )
+
+    def _raw_schwarz_bounds(
+        self,
+        is_sph: bool,
+        atm: np.ndarray,
+        bas: np.ndarray,
+        env: np.ndarray,
+        dims: np.ndarray,
+    ) -> np.ndarray:
+        suffix = "_sph" if is_sph else "_cart"
+        eri_fn = self._raw_symbol(f"{_INT2E_NAMES[_Op2e.ERI]}{suffix}")
+        if eri_fn is None:
+            raise NotImplementedError(
+                f"libcint library does not export {_INT2E_NAMES[_Op2e.ERI]}{suffix}."
+            )
+        nbas = bas.shape[0]
+        bounds = np.zeros((nbas, nbas), dtype=np.float64)
+        shls = np.zeros((4,), dtype=np.int32)
+        dim_arr = np.zeros((4,), dtype=np.int32)
+        max_dim = int(np.max(dims)) if dims.size else 1
+        buf = np.empty((max_dim**4,), dtype=np.float64)
+        for i in range(nbas):
+            di = int(dims[i])
+            for j in range(i, nbas):
+                dj = int(dims[j])
+                shls[0], shls[1], shls[2], shls[3] = i, j, i, j
+                dim_arr[0], dim_arr[1], dim_arr[2], dim_arr[3] = di, dj, di, dj
+                nz = int(
+                    eri_fn(
+                        buf.ctypes.data,
+                        dim_arr.ctypes.data,
+                        shls.ctypes.data,
+                        atm.ctypes.data,
+                        atm.shape[0],
+                        bas.ctypes.data,
+                        nbas,
+                        env.ctypes.data,
+                        None,
+                        None,
+                    )
+                )
+                if nz == 0:
+                    continue
+                block = (
+                    buf[: di * dj * di * dj]
+                    .reshape((dj, di, dj, di))
+                    .transpose((3, 2, 1, 0))
+                )
+                idx_i = np.arange(di, dtype=np.intp)
+                idx_j = np.arange(dj, dtype=np.intp)
+                diag = block[
+                    idx_i[:, None], idx_j[None, :], idx_i[:, None], idx_j[None, :]
+                ]
+                qij = float(np.sqrt(np.max(np.abs(diag))))
+                bounds[i, j] = qij
+                bounds[j, i] = qij
+        return bounds
 
     def _raw_int2e(
         self,
@@ -919,6 +1033,8 @@ class LibcintLibrary:
         bas: np.ndarray,
         env: np.ndarray,
         nao: int,
+        *,
+        screening_threshold: float = 0.0,
     ) -> np.ndarray:
         suffix = "_sph" if is_sph else "_cart"
         fn = self._raw_symbol(f"{_INT2E_NAMES[op]}{suffix}")
@@ -929,6 +1045,10 @@ class LibcintLibrary:
         ncomp = _INT2E_COMPS[op]
         nbas = bas.shape[0]
         offsets, dims, _ = _shell_ao_offsets(bas, nbas, is_sph)
+        use_schwarz = screening_threshold > 0.0
+        schwarz = (
+            self._raw_schwarz_bounds(is_sph, atm, bas, env, dims) if use_schwarz else None
+        )
         out = np.zeros((ncomp, nao, nao, nao, nao), dtype=np.float64)
         shls = np.zeros((4,), dtype=np.int32)
         dim_arr = np.zeros((4,), dtype=np.int32)
@@ -937,9 +1057,15 @@ class LibcintLibrary:
         sym_kl = op is not _Op2e.IP1IP2
         for i in range(nbas):
             for j in range(nbas):
+                qij = float(schwarz[i, j]) if schwarz is not None else 0.0
                 for k in range(nbas):
                     l_start = k if sym_kl else 0
                     for l_idx in range(l_start, nbas):
+                        if (
+                            schwarz is not None
+                            and qij * float(schwarz[k, l_idx]) < screening_threshold
+                        ):
+                            continue
                         di, dj, dk, dl = (
                             int(dims[i]),
                             int(dims[j]),
@@ -1026,9 +1152,21 @@ class LibcintLibrary:
             )
             _raise_for_status(status, "direct_jk")
             return out_j, out_k
-        eri = self._raw_int2e(_Op2e.ERI, is_sph, atm_c, bas_c, env_c, nao)
-        j_mat = np.asarray(contract("cd,abcd->ab", jnp.asarray(dens), jnp.asarray(eri)))
-        k_mat = np.asarray(contract("bd,abcd->ac", jnp.asarray(dens), jnp.asarray(eri)))
+        eri = self._raw_int2e(
+            _Op2e.ERI,
+            is_sph,
+            atm_c,
+            bas_c,
+            env_c,
+            nao,
+            screening_threshold=screening_threshold,
+        )
+        j_mat = np.ascontiguousarray(
+            np.einsum("cd,abcd->ab", dens, eri, optimize=True), dtype=np.float64
+        )
+        k_mat = np.ascontiguousarray(
+            np.einsum("bd,abcd->ac", dens, eri, optimize=True), dtype=np.float64
+        )
         return j_mat, k_mat
 
     def direct_jk_jvp1(
@@ -1073,18 +1211,29 @@ class LibcintLibrary:
             )
             _raise_for_status(status, "direct_jk_jvp1")
             return out_dj, out_dk
-        ip1 = jnp.asarray(self._raw_int2e(_Op2e.IP1, is_sph, atm_c, bas_c, env_c, nao))
-        dr_ao = jnp.asarray(dpos[ao_centers], dtype=jnp.float64)
-        d_eri = -(
-            contract("ax,xabcd->abcd", dr_ao, ip1)
-            + contract("bx,xbacd->abcd", dr_ao, ip1)
-            + contract("cx,xcdab->abcd", dr_ao, ip1)
-            + contract("dx,xdcab->abcd", dr_ao, ip1)
+        ip1 = self._raw_int2e(
+            _Op2e.IP1,
+            is_sph,
+            atm_c,
+            bas_c,
+            env_c,
+            nao,
+            screening_threshold=screening_threshold,
         )
-        dens_j = jnp.asarray(dens)
+        dr_ao = np.asarray(dpos[ao_centers], dtype=np.float64)
+        d_eri = -(
+            np.einsum("ax,xabcd->abcd", dr_ao, ip1, optimize=True)
+            + np.einsum("bx,xbacd->abcd", dr_ao, ip1, optimize=True)
+            + np.einsum("cx,xcdab->abcd", dr_ao, ip1, optimize=True)
+            + np.einsum("dx,xdcab->abcd", dr_ao, ip1, optimize=True)
+        )
         return (
-            np.asarray(contract("cd,abcd->ab", dens_j, d_eri)),
-            np.asarray(contract("bd,abcd->ac", dens_j, d_eri)),
+            np.ascontiguousarray(
+                np.einsum("cd,abcd->ab", dens, d_eri, optimize=True), dtype=np.float64
+            ),
+            np.ascontiguousarray(
+                np.einsum("bd,abcd->ac", dens, d_eri, optimize=True), dtype=np.float64
+            ),
         )
 
     def direct_jk_jvp2(
@@ -1132,34 +1281,122 @@ class LibcintLibrary:
             )
             _raise_for_status(status, "direct_jk_jvp2")
             return out_ddj, out_ddk
-        ipip1 = jnp.asarray(
-            self._raw_int2e(_Op2e.IPIP1, is_sph, atm_c, bas_c, env_c, nao)
+        ipip1 = self._raw_int2e(
+            _Op2e.IPIP1,
+            is_sph,
+            atm_c,
+            bas_c,
+            env_c,
+            nao,
+            screening_threshold=screening_threshold,
         ).reshape((3, 3, nao, nao, nao, nao))
-        ipvip1 = jnp.asarray(
-            self._raw_int2e(_Op2e.IPVIP1, is_sph, atm_c, bas_c, env_c, nao)
+        ipvip1 = self._raw_int2e(
+            _Op2e.IPVIP1,
+            is_sph,
+            atm_c,
+            bas_c,
+            env_c,
+            nao,
+            screening_threshold=screening_threshold,
         ).reshape((3, 3, nao, nao, nao, nao))
-        ip1ip2 = jnp.asarray(
-            self._raw_int2e(_Op2e.IP1IP2, is_sph, atm_c, bas_c, env_c, nao)
+        ip1ip2 = self._raw_int2e(
+            _Op2e.IP1IP2,
+            is_sph,
+            atm_c,
+            bas_c,
+            env_c,
+            nao,
+            screening_threshold=screening_threshold,
         ).reshape((3, 3, nao, nao, nao, nao))
-        dr1 = jnp.asarray(dpos1[ao_centers], dtype=jnp.float64)
-        dr2 = jnp.asarray(dpos2[ao_centers], dtype=jnp.float64)
+        dr1 = np.asarray(dpos1[ao_centers], dtype=np.float64)
+        dr2 = np.asarray(dpos2[ao_centers], dtype=np.float64)
         d_ip1 = -(
-            contract("ay,xyabcd->xabcd", dr2, ipip1)
-            + contract("by,xyabcd->xabcd", dr2, ipvip1)
-            + contract("cy,xyabcd->xabcd", dr2, ip1ip2)
-            + contract("dy,xyabdc->xabcd", dr2, ip1ip2)
+            np.einsum("ay,xyabcd->xabcd", dr2, ipip1, optimize=True)
+            + np.einsum("by,xyabcd->xabcd", dr2, ipvip1, optimize=True)
+            + np.einsum("cy,xyabcd->xabcd", dr2, ip1ip2, optimize=True)
+            + np.einsum("dy,xyabdc->xabcd", dr2, ip1ip2, optimize=True)
         )
         dd_eri = -(
-            contract("ax,xabcd->abcd", dr1, d_ip1)
-            + contract("bx,xbacd->abcd", dr1, d_ip1)
-            + contract("cx,xcdab->abcd", dr1, d_ip1)
-            + contract("dx,xdcab->abcd", dr1, d_ip1)
+            np.einsum("ax,xabcd->abcd", dr1, d_ip1, optimize=True)
+            + np.einsum("bx,xbacd->abcd", dr1, d_ip1, optimize=True)
+            + np.einsum("cx,xcdab->abcd", dr1, d_ip1, optimize=True)
+            + np.einsum("dx,xdcab->abcd", dr1, d_ip1, optimize=True)
         )
-        dens_j = jnp.asarray(dens)
         return (
-            np.asarray(contract("cd,abcd->ab", dens_j, dd_eri)),
-            np.asarray(contract("bd,abcd->ac", dens_j, dd_eri)),
+            np.ascontiguousarray(
+                np.einsum("cd,abcd->ab", dens, dd_eri, optimize=True), dtype=np.float64
+            ),
+            np.ascontiguousarray(
+                np.einsum("bd,abcd->ac", dens, dd_eri, optimize=True), dtype=np.float64
+            ),
         )
+
+    def direct_jk_vjp(
+        self,
+        is_sph: bool,
+        atm: np.ndarray,
+        bas: np.ndarray,
+        env: np.ndarray,
+        density: np.ndarray,
+        cotangent_j: np.ndarray,
+        cotangent_k: np.ndarray,
+        ao_centers: np.ndarray,
+        *,
+        screening_threshold: float = 0.0,
+        num_threads: int = 1,
+    ) -> np.ndarray:
+        dens = np.ascontiguousarray(density, dtype=np.float64)
+        ct_j = np.ascontiguousarray(cotangent_j, dtype=np.float64)
+        ct_k = np.ascontiguousarray(cotangent_k, dtype=np.float64)
+        nao = dens.shape[0]
+        atm_c = np.ascontiguousarray(atm, dtype=np.int32)
+        bas_c = np.ascontiguousarray(bas, dtype=np.int32)
+        env_c = np.ascontiguousarray(env, dtype=np.float64)
+        natm = atm_c.shape[0]
+        if self._ffi is not None:
+            out_grad = np.zeros((natm, 3), dtype=np.float64)
+            status = int(
+                self._ffi["phx_libcint_direct_jk_vjp"](
+                    1 if is_sph else 0,
+                    atm_c.ctypes.data,
+                    natm,
+                    bas_c.ctypes.data,
+                    bas_c.shape[0],
+                    env_c.ctypes.data,
+                    env_c.size,
+                    dens.ctypes.data,
+                    ct_j.ctypes.data,
+                    ct_k.ctypes.data,
+                    nao,
+                    screening_threshold,
+                    num_threads,
+                    out_grad.ctypes.data,
+                )
+            )
+            _raise_for_status(status, "direct_jk_vjp")
+            return out_grad
+        ip1 = self._raw_int2e(
+            _Op2e.IP1,
+            is_sph,
+            atm_c,
+            bas_c,
+            env_c,
+            nao,
+            screening_threshold=screening_threshold,
+        )
+        j_sym = ct_j + ct_j.T
+        d_sym = dens + dens.T
+        g_ao = -(
+            np.einsum("xabcd,ab,cd->ax", ip1, j_sym, dens, optimize=True)
+            + np.einsum("xabcd,cd,ab->ax", ip1, ct_j, d_sym, optimize=True)
+            + np.einsum("xabcd,ac,bd->ax", ip1, ct_k, dens, optimize=True)
+            + np.einsum("xabcd,bc,ad->ax", ip1, ct_k, dens, optimize=True)
+            + np.einsum("xabcd,ca,db->ax", ip1, ct_k, dens, optimize=True)
+            + np.einsum("xabcd,cb,da->ax", ip1, ct_k, dens, optimize=True)
+        )
+        grad = np.zeros((natm, 3), dtype=np.float64)
+        np.add.at(grad, ao_centers, g_ao)
+        return np.ascontiguousarray(grad, dtype=np.float64)
 
     def int3c2e(
         self,
@@ -1444,6 +1681,7 @@ def _resolve_libcint(configured: str, /) -> LibcintLibrary | str:
                 backend_path=str(path),
                 identity=f"libcint {_file_sha256(path)}",
                 raw=cdll,
+                raw_ecp=_load_sibling_ecp_cdll(path),
             )
         return (
             f"{env_key}={configured!r} is neither a phydrax-libcint wrapper "
@@ -1476,6 +1714,7 @@ def _resolve_libcint(configured: str, /) -> LibcintLibrary | str:
         backend_path=str(raw_path),
         identity=f"libcint {_file_sha256(raw_path)}",
         raw=cdll,
+        raw_ecp=_load_sibling_ecp_cdll(raw_path),
     )
 
 
@@ -1577,6 +1816,100 @@ def libcint_spherical_scales(angular_momentum: int, /) -> tuple[float, ...]:
     if angular < 0 or angular > 16:
         raise ValueError("Gaussian angular momentum must lie in [0, 16].")
     return tuple(1.0 for _ in range(2 * angular + 1))
+
+
+def _build_libcint_arrays_host(
+    positions: np.ndarray,
+    charges: np.ndarray,
+    bas_template: np.ndarray,
+    exponents: np.ndarray,
+    coefficients: np.ndarray,
+    /,
+    *,
+    aux_bas_template: np.ndarray | None = None,
+    aux_exponents: np.ndarray | None = None,
+    aux_coefficients: np.ndarray | None = None,
+    ecp_rows: tuple[tuple[int, int, int, np.ndarray, np.ndarray], ...] = (),
+    rinv_origin: np.ndarray | None = None,
+    rinv_atom: int | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Pack host ``(atm, bas, env)`` arrays purely in NumPy (safe inside pure_callback)."""
+    pos = np.asarray(positions, dtype=np.float64)
+    chg = np.asarray(charges, dtype=np.float64)
+    natm = pos.shape[0]
+    atm = np.zeros((natm, _ATM_SLOTS), dtype=np.int32)
+    env_parts: list[np.ndarray] = [np.zeros((_PTR_ENV_START,), dtype=np.float64)]
+    env_cursor = _PTR_ENV_START
+
+    if rinv_origin is not None:
+        env_parts[0][_PTR_RINV_ORIG : _PTR_RINV_ORIG + 3] = np.asarray(
+            rinv_origin, dtype=np.float64
+        )
+    if rinv_atom is not None:
+        env_parts[0][_AS_RINV_ORIG_ATOM] = float(rinv_atom)
+
+    for a in range(natm):
+        z_val = float(chg[a])
+        atm[a, _PTR_COORD] = env_cursor
+        env_parts.append(pos[a])
+        env_cursor += 3
+        rounded = round(z_val)
+        if z_val >= 0.0 and abs(z_val - rounded) <= 1.0e-12:
+            atm[a, _CHARGE_OF] = int(rounded)
+            atm[a, _NUC_MOD_OF] = _POINT_NUC
+        else:
+            atm[a, _CHARGE_OF] = 0
+            atm[a, _NUC_MOD_OF] = _FRAC_CHARGE_NUC
+            atm[a, _PTR_FRAC_CHARGE] = env_cursor
+            env_parts.append(np.asarray([z_val], dtype=np.float64))
+            env_cursor += 1
+
+    def append_block(
+        bas_t: np.ndarray, exp_arr: np.ndarray, coeff_arr: np.ndarray
+    ) -> np.ndarray:
+        nonlocal env_cursor
+        bas_local = np.asarray(bas_t, dtype=np.int32).copy()
+        exps = np.asarray(exp_arr, dtype=np.float64)
+        coeffs = np.asarray(coeff_arr, dtype=np.float64)
+        exp_base = env_cursor
+        env_parts.append(exps)
+        env_cursor += exps.size
+        coeff_base = env_cursor
+        env_parts.append(coeffs)
+        env_cursor += coeffs.size
+        bas_local[:, _PTR_EXP] += exp_base
+        bas_local[:, _PTR_COEFF] += coeff_base
+        return bas_local
+
+    primary_bas = append_block(bas_template, exponents, coefficients)
+    bas_blocks: list[np.ndarray] = [primary_bas]
+    if (
+        aux_bas_template is not None
+        and aux_exponents is not None
+        and aux_coefficients is not None
+    ):
+        bas_blocks.append(append_block(aux_bas_template, aux_exponents, aux_coefficients))
+
+    if ecp_rows:
+        ecp_bas = np.zeros((len(ecp_rows), _BAS_SLOTS), dtype=np.int32)
+        for idx, (atom_idx, ang_val, r_power, e_vec, c_vec) in enumerate(ecp_rows):
+            ecp_bas[idx, _ATOM_OF] = atom_idx
+            ecp_bas[idx, _ANG_OF] = ang_val
+            ecp_bas[idx, _NPRIM_OF] = e_vec.size
+            ecp_bas[idx, _RADI_POWER] = r_power
+            ecp_bas[idx, _PTR_EXP] = env_cursor
+            env_parts.append(e_vec)
+            env_cursor += e_vec.size
+            ecp_bas[idx, _PTR_COEFF] = env_cursor
+            env_parts.append(c_vec)
+            env_cursor += c_vec.size
+        env_parts[0][_AS_ECPBAS_OFFSET] = float(primary_bas.shape[0])
+        env_parts[0][_AS_NECPBAS] = float(len(ecp_rows))
+        bas_blocks.append(ecp_bas)
+
+    bas = np.ascontiguousarray(np.concatenate(bas_blocks, axis=0), dtype=np.int32)
+    env = np.ascontiguousarray(np.concatenate(env_parts, axis=0), dtype=np.float64)
+    return atm, bas, env
 
 
 class LibcintBasisLayout(StrictModule, NonTrainableState):
@@ -1779,7 +2112,9 @@ class LibcintBasisLayout(StrictModule, NonTrainableState):
         indices = self.native_to_vendor
         native = jnp.take(jnp.take(matrix, indices, axis=-2), indices, axis=-1)
         scales = self.component_scales
-        return native * scales[:, None] * scales[None, :]
+        lead = (1,) * (native.ndim - 2)
+        nao = self.basis_function_count
+        return native * scales.reshape((*lead, nao, 1)) * scales.reshape((*lead, 1, nao))
 
     def matrix_to_vendor(self, values: ArrayLike, /) -> Array:
         """Inverse covariant conversion from native to libcint AOs."""
@@ -1787,7 +2122,9 @@ class LibcintBasisLayout(StrictModule, NonTrainableState):
         indices = self.vendor_to_native
         vendor = jnp.take(jnp.take(matrix, indices, axis=-2), indices, axis=-1)
         scales = self.component_scales[indices]
-        return vendor / scales[:, None] / scales[None, :]
+        lead = (1,) * (vendor.ndim - 2)
+        nao = self.basis_function_count
+        return vendor / scales.reshape((*lead, nao, 1)) / scales.reshape((*lead, 1, nao))
 
     def density_to_vendor(self, values: ArrayLike, /) -> Array:
         """Convert contravariant density D from native to libcint, preserving tr(D M)."""
@@ -1795,7 +2132,9 @@ class LibcintBasisLayout(StrictModule, NonTrainableState):
         indices = self.vendor_to_native
         vendor = jnp.take(jnp.take(matrix, indices, axis=-2), indices, axis=-1)
         scales = self.component_scales[indices]
-        return vendor * scales[:, None] * scales[None, :]
+        lead = (1,) * (vendor.ndim - 2)
+        nao = self.basis_function_count
+        return vendor * scales.reshape((*lead, nao, 1)) * scales.reshape((*lead, 1, nao))
 
     def density_from_vendor(self, values: ArrayLike, /) -> Array:
         """Inverse contravariant density conversion from libcint to native."""
@@ -1803,7 +2142,9 @@ class LibcintBasisLayout(StrictModule, NonTrainableState):
         indices = self.native_to_vendor
         native = jnp.take(jnp.take(matrix, indices, axis=-2), indices, axis=-1)
         scales = self.component_scales
-        return native / scales[:, None] / scales[None, :]
+        lead = (1,) * (native.ndim - 2)
+        nao = self.basis_function_count
+        return native / scales.reshape((*lead, nao, 1)) / scales.reshape((*lead, 1, nao))
 
     def eri_from_vendor(self, values: ArrayLike, /) -> Array:
         """Convert covariant 4-index ERI tensor ``(..., nao, nao, nao, nao)`` to native."""
@@ -1820,12 +2161,13 @@ class LibcintBasisLayout(StrictModule, NonTrainableState):
             axis=-1,
         )
         s = self.component_scales
+        lead = (1,) * (native.ndim - 4)
         return (
             native
-            * s[:, None, None, None]
-            * s[None, :, None, None]
-            * s[None, None, :, None]
-            * s[None, None, None, :]
+            * s.reshape((*lead, nao, 1, 1, 1))
+            * s.reshape((*lead, 1, nao, 1, 1))
+            * s.reshape((*lead, 1, 1, nao, 1))
+            * s.reshape((*lead, 1, 1, 1, nao))
         )
 
     def three_center_from_vendor(
@@ -1848,7 +2190,13 @@ class LibcintBasisLayout(StrictModule, NonTrainableState):
         )
         s_aux = auxiliary_layout.component_scales
         s_orb = self.component_scales
-        return native * s_aux[:, None, None] * s_orb[None, :, None] * s_orb[None, None, :]
+        lead = (1,) * (native.ndim - 3)
+        return (
+            native
+            * s_aux.reshape((*lead, naux, 1, 1))
+            * s_orb.reshape((*lead, 1, nao, 1))
+            * s_orb.reshape((*lead, 1, 1, nao))
+        )
 
     def build_libcint_arrays(
         self,
@@ -1862,76 +2210,31 @@ class LibcintBasisLayout(StrictModule, NonTrainableState):
         rinv_atom: int | None = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Pack host ``(atm, bas, env)`` arrays for one libcint call."""
-        pos = np.asarray(positions, dtype=np.float64)
-        chg = np.asarray(charges, dtype=np.float64)
-        natm = pos.shape[0]
-        atm = np.zeros((natm, _ATM_SLOTS), dtype=np.int32)
-        env_parts: list[np.ndarray] = [np.zeros((_PTR_ENV_START,), dtype=np.float64)]
-        env_cursor = _PTR_ENV_START
-
-        if rinv_origin is not None:
-            env_parts[0][_PTR_RINV_ORIG : _PTR_RINV_ORIG + 3] = np.asarray(
-                rinv_origin, dtype=np.float64
-            )
-        if rinv_atom is not None:
-            env_parts[0][_AS_RINV_ORIG_ATOM] = float(rinv_atom)
-
-        # Atom coordinates & nuclear charges.
-        for a in range(natm):
-            z_val = float(chg[a])
-            atm[a, _PTR_COORD] = env_cursor
-            env_parts.append(pos[a])
-            env_cursor += 3
-            rounded = round(z_val)
-            if z_val >= 0.0 and abs(z_val - rounded) <= 1.0e-12:
-                atm[a, _CHARGE_OF] = int(rounded)
-                atm[a, _NUC_MOD_OF] = _POINT_NUC
-            else:
-                atm[a, _CHARGE_OF] = 0
-                atm[a, _NUC_MOD_OF] = _FRAC_CHARGE_NUC
-                atm[a, _PTR_FRAC_CHARGE] = env_cursor
-                env_parts.append(np.asarray([z_val], dtype=np.float64))
-                env_cursor += 1
-
-        def append_layout(layout: LibcintBasisLayout) -> np.ndarray:
-            nonlocal env_cursor
-            bas_local = np.asarray(layout.bas_template, dtype=np.int32).copy()
-            exps = np.asarray(layout.exponents, dtype=np.float64)
-            coeffs = np.asarray(layout.coefficients, dtype=np.float64)
-            exp_base = env_cursor
-            env_parts.append(exps)
-            env_cursor += exps.size
-            coeff_base = env_cursor
-            env_parts.append(coeffs)
-            env_cursor += coeffs.size
-            bas_local[:, _PTR_EXP] += exp_base
-            bas_local[:, _PTR_COEFF] += coeff_base
-            return bas_local
-
-        bas_blocks: list[np.ndarray] = [append_layout(self)]
-        if auxiliary_layout is not None:
-            bas_blocks.append(append_layout(auxiliary_layout))
-
-        if ecp_rows:
-            ecp_bas = np.zeros((len(ecp_rows), _BAS_SLOTS), dtype=np.int32)
-            for idx, (atom_idx, ang_val, r_power, e_vec, c_vec) in enumerate(ecp_rows):
-                ecp_bas[idx, _ATOM_OF] = atom_idx
-                ecp_bas[idx, _ANG_OF] = ang_val
-                ecp_bas[idx, _NPRIM_OF] = e_vec.size
-                ecp_bas[idx, _RADI_POWER] = r_power
-                ecp_bas[idx, _PTR_EXP] = env_cursor
-                env_parts.append(e_vec)
-                env_cursor += e_vec.size
-                ecp_bas[idx, _PTR_COEFF] = env_cursor
-                env_parts.append(c_vec)
-                env_cursor += c_vec.size
-            env_parts[0][_AS_ECPBAS_OFFSET] = float(self.shell_count)
-            env_parts[0][_AS_NECPBAS] = float(len(ecp_rows))
-            bas_blocks.append(ecp_bas)
-
-        bas = np.ascontiguousarray(np.concatenate(bas_blocks, axis=0), dtype=np.int32)
-        env = np.ascontiguousarray(np.concatenate(env_parts, axis=0), dtype=np.float64)
-        return atm, bas, env
+        return _build_libcint_arrays_host(
+            positions,
+            charges,
+            np.asarray(self.bas_template, dtype=np.int32),
+            np.asarray(self.exponents, dtype=np.float64),
+            np.asarray(self.coefficients, dtype=np.float64),
+            aux_bas_template=(
+                None
+                if auxiliary_layout is None
+                else np.asarray(auxiliary_layout.bas_template, dtype=np.int32)
+            ),
+            aux_exponents=(
+                None
+                if auxiliary_layout is None
+                else np.asarray(auxiliary_layout.exponents, dtype=np.float64)
+            ),
+            aux_coefficients=(
+                None
+                if auxiliary_layout is None
+                else np.asarray(auxiliary_layout.coefficients, dtype=np.float64)
+            ),
+            ecp_rows=ecp_rows,
+            rinv_origin=rinv_origin,
+            rinv_atom=rinv_atom,
+        )
 
 
 # ===========================================================================
@@ -1996,35 +2299,50 @@ def _make_one_body_kernel(
 ) -> Callable[[Array], Array]:
     lib = load_libcint()
     nao = layout.basis_function_count
+    nbas = layout.shell_count
     is_sph = bool(layout.pure)
     ao_centers = layout.ao_center_indices
+    bas_t = layout.bas_template
+    exps = layout.exponents
+    coeffs = layout.coefficients
 
     def _call_op(op: _Op1e, pos: Array) -> Array:
         ncomp = _INT1E_COMPS[op]
         out_shape = (nao, nao) if ncomp == 1 else (ncomp, nao, nao)
 
-        def cb(pos_host: np.ndarray) -> np.ndarray:
+        def cb(
+            pos_host: np.ndarray,
+            bas_host: np.ndarray,
+            exp_host: np.ndarray,
+            coeff_host: np.ndarray,
+        ) -> np.ndarray:
             pos_np = np.asarray(pos_host, dtype=np.float64)
             zeros = np.zeros((pos_np.shape[0],), dtype=np.float64)
-            atm, bas, env = layout.build_libcint_arrays(pos_np, zeros)
+            atm, bas, env = _build_libcint_arrays_host(
+                pos_np, zeros, bas_host, exp_host, coeff_host
+            )
             raw = lib.int1e(
                 op,
                 is_sph,
                 atm,
                 bas,
-                layout.shell_count,
+                nbas,
                 env,
                 nao,
                 num_threads=num_threads,
             )
-            return np.asarray(layout.matrix_from_vendor(raw), dtype=np.float64)
+            return np.ascontiguousarray(raw, dtype=np.float64)
 
-        return jax.pure_callback(
+        raw_vendor = jax.pure_callback(
             cb,
             jax.ShapeDtypeStruct(out_shape, jnp.float64),
             pos,
+            bas_t,
+            exps,
+            coeffs,
             vmap_method="sequential",
         )
+        return layout.matrix_from_vendor(raw_vendor)
 
     @jax.custom_jvp
     def _eval2(pos: Array) -> tuple[Array, Array]:
@@ -2080,67 +2398,85 @@ def _make_nuclear_attraction_kernel(
 ) -> Callable[[Array, Array], Array]:
     lib = load_libcint()
     nao = layout.basis_function_count
+    nbas = layout.shell_count
     is_sph = bool(layout.pure)
     ao_centers = layout.ao_center_indices
+    bas_t = layout.bas_template
+    exps = layout.exponents
+    coeffs = layout.coefficients
 
     def _eval0(pos: Array, charges: Array) -> Array:
-        def cb(pos_host: np.ndarray, chg_host: np.ndarray) -> np.ndarray:
-            atm, bas, env = layout.build_libcint_arrays(pos_host, chg_host)
+        def cb(
+            pos_host: np.ndarray,
+            chg_host: np.ndarray,
+            bas_host: np.ndarray,
+            exp_host: np.ndarray,
+            coeff_host: np.ndarray,
+        ) -> np.ndarray:
+            atm, bas, env = _build_libcint_arrays_host(
+                pos_host, chg_host, bas_host, exp_host, coeff_host
+            )
             raw = lib.int1e(
                 _Op1e.NUC,
                 is_sph,
                 atm,
                 bas,
-                layout.shell_count,
+                nbas,
                 env,
                 nao,
                 num_threads=num_threads,
             )
-            return np.asarray(layout.matrix_from_vendor(raw), dtype=np.float64)
+            return np.ascontiguousarray(raw, dtype=np.float64)
 
-        return jax.pure_callback(
+        raw_vendor = jax.pure_callback(
             cb,
             jax.ShapeDtypeStruct((nao, nao), jnp.float64),
             pos,
             charges,
+            bas_t,
+            exps,
+            coeffs,
             vmap_method="sequential",
         )
+        return layout.matrix_from_vendor(raw_vendor)
 
     @jax.custom_jvp
     def _eval2(pos: Array, charges: Array) -> tuple[Array, Array, Array, Array]:
         def cb(
-            pos_host: np.ndarray, chg_host: np.ndarray
+            pos_host: np.ndarray,
+            chg_host: np.ndarray,
+            bas_host: np.ndarray,
+            exp_host: np.ndarray,
+            coeff_host: np.ndarray,
         ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
             pos_np = np.asarray(pos_host, dtype=np.float64)
             chg_np = np.asarray(chg_host, dtype=np.float64)
-            atm, bas, env = layout.build_libcint_arrays(pos_np, chg_np)
-            v_ipip = np.asarray(
-                layout.matrix_from_vendor(
-                    lib.int1e(
-                        _Op1e.IPIPNUC,
-                        is_sph,
-                        atm,
-                        bas,
-                        layout.shell_count,
-                        env,
-                        nao,
-                        num_threads=num_threads,
-                    )
+            atm, bas, env = _build_libcint_arrays_host(
+                pos_np, chg_np, bas_host, exp_host, coeff_host
+            )
+            v_ipip = np.ascontiguousarray(
+                lib.int1e(
+                    _Op1e.IPIPNUC,
+                    is_sph,
+                    atm,
+                    bas,
+                    nbas,
+                    env,
+                    nao,
+                    num_threads=num_threads,
                 ),
                 dtype=np.float64,
             ).reshape((3, 3, nao, nao))
-            v_ip_ip = np.asarray(
-                layout.matrix_from_vendor(
-                    lib.int1e(
-                        _Op1e.IPNUCIP,
-                        is_sph,
-                        atm,
-                        bas,
-                        layout.shell_count,
-                        env,
-                        nao,
-                        num_threads=num_threads,
-                    )
+            v_ip_ip = np.ascontiguousarray(
+                lib.int1e(
+                    _Op1e.IPNUCIP,
+                    is_sph,
+                    atm,
+                    bas,
+                    nbas,
+                    env,
+                    nao,
+                    num_threads=num_threads,
                 ),
                 dtype=np.float64,
             ).reshape((3, 3, nao, nao))
@@ -2149,36 +2485,37 @@ def _make_nuclear_attraction_kernel(
             for atom_k in range(natm):
                 if chg_np[atom_k] == 0.0:
                     continue
-                atm_k, bas_k, env_k = layout.build_libcint_arrays(
-                    pos_np, chg_np, rinv_origin=pos_np[atom_k]
+                atm_k, bas_k, env_k = _build_libcint_arrays_host(
+                    pos_np,
+                    chg_np,
+                    bas_host,
+                    exp_host,
+                    coeff_host,
+                    rinv_origin=pos_np[atom_k],
                 )
-                r_ipip[atom_k] = np.asarray(
-                    layout.matrix_from_vendor(
-                        lib.int1e(
-                            _Op1e.IPIPRINV,
-                            is_sph,
-                            atm_k,
-                            bas_k,
-                            layout.shell_count,
-                            env_k,
-                            nao,
-                            num_threads=num_threads,
-                        )
+                r_ipip[atom_k] = np.ascontiguousarray(
+                    lib.int1e(
+                        _Op1e.IPIPRINV,
+                        is_sph,
+                        atm_k,
+                        bas_k,
+                        nbas,
+                        env_k,
+                        nao,
+                        num_threads=num_threads,
                     ),
                     dtype=np.float64,
                 ).reshape((3, 3, nao, nao))
-                r_ip_ip[atom_k] = np.asarray(
-                    layout.matrix_from_vendor(
-                        lib.int1e(
-                            _Op1e.IPRINVIP,
-                            is_sph,
-                            atm_k,
-                            bas_k,
-                            layout.shell_count,
-                            env_k,
-                            nao,
-                            num_threads=num_threads,
-                        )
+                r_ip_ip[atom_k] = np.ascontiguousarray(
+                    lib.int1e(
+                        _Op1e.IPRINVIP,
+                        is_sph,
+                        atm_k,
+                        bas_k,
+                        nbas,
+                        env_k,
+                        nao,
+                        num_threads=num_threads,
                     ),
                     dtype=np.float64,
                 ).reshape((3, 3, nao, nao))
@@ -2190,8 +2527,21 @@ def _make_nuclear_attraction_kernel(
             jax.ShapeDtypeStruct((natm, 3, 3, nao, nao), jnp.float64),
             jax.ShapeDtypeStruct((natm, 3, 3, nao, nao), jnp.float64),
         )
-        return tuple(
-            jax.pure_callback(cb, shapes, pos, charges, vmap_method="sequential")
+        v_ipip_v, v_ip_ip_v, r_ipip_v, r_ip_ip_v = jax.pure_callback(
+            cb,
+            shapes,
+            pos,
+            charges,
+            bas_t,
+            exps,
+            coeffs,
+            vmap_method="sequential",
+        )
+        return (
+            layout.matrix_from_vendor(v_ipip_v),
+            layout.matrix_from_vendor(v_ip_ip_v),
+            layout.matrix_from_vendor(r_ipip_v),
+            layout.matrix_from_vendor(r_ip_ip_v),
         )
 
     _eval2.defjvp(_third_order_refused, symbolic_zeros=True)
@@ -2199,23 +2549,27 @@ def _make_nuclear_attraction_kernel(
     @jax.custom_jvp
     def _eval1(pos: Array, charges: Array) -> tuple[Array, Array]:
         def cb(
-            pos_host: np.ndarray, chg_host: np.ndarray
+            pos_host: np.ndarray,
+            chg_host: np.ndarray,
+            bas_host: np.ndarray,
+            exp_host: np.ndarray,
+            coeff_host: np.ndarray,
         ) -> tuple[np.ndarray, np.ndarray]:
             pos_np = np.asarray(pos_host, dtype=np.float64)
             chg_np = np.asarray(chg_host, dtype=np.float64)
-            atm, bas, env = layout.build_libcint_arrays(pos_np, chg_np)
-            v_ip = np.asarray(
-                layout.matrix_from_vendor(
-                    lib.int1e(
-                        _Op1e.IPNUC,
-                        is_sph,
-                        atm,
-                        bas,
-                        layout.shell_count,
-                        env,
-                        nao,
-                        num_threads=num_threads,
-                    )
+            atm, bas, env = _build_libcint_arrays_host(
+                pos_np, chg_np, bas_host, exp_host, coeff_host
+            )
+            v_ip = np.ascontiguousarray(
+                lib.int1e(
+                    _Op1e.IPNUC,
+                    is_sph,
+                    atm,
+                    bas,
+                    nbas,
+                    env,
+                    nao,
+                    num_threads=num_threads,
                 ),
                 dtype=np.float64,
             )
@@ -2223,21 +2577,24 @@ def _make_nuclear_attraction_kernel(
             for atom_k in range(natm):
                 if chg_np[atom_k] == 0.0:
                     continue
-                atm_k, bas_k, env_k = layout.build_libcint_arrays(
-                    pos_np, chg_np, rinv_origin=pos_np[atom_k]
+                atm_k, bas_k, env_k = _build_libcint_arrays_host(
+                    pos_np,
+                    chg_np,
+                    bas_host,
+                    exp_host,
+                    coeff_host,
+                    rinv_origin=pos_np[atom_k],
                 )
-                r_ip[atom_k] = np.asarray(
-                    layout.matrix_from_vendor(
-                        lib.int1e(
-                            _Op1e.IPRINV,
-                            is_sph,
-                            atm_k,
-                            bas_k,
-                            layout.shell_count,
-                            env_k,
-                            nao,
-                            num_threads=num_threads,
-                        )
+                r_ip[atom_k] = np.ascontiguousarray(
+                    lib.int1e(
+                        _Op1e.IPRINV,
+                        is_sph,
+                        atm_k,
+                        bas_k,
+                        nbas,
+                        env_k,
+                        nao,
+                        num_threads=num_threads,
                     ),
                     dtype=np.float64,
                 )
@@ -2247,9 +2604,17 @@ def _make_nuclear_attraction_kernel(
             jax.ShapeDtypeStruct((3, nao, nao), jnp.float64),
             jax.ShapeDtypeStruct((natm, 3, nao, nao), jnp.float64),
         )
-        return tuple(
-            jax.pure_callback(cb, shapes, pos, charges, vmap_method="sequential")
+        v_ip_v, r_ip_v = jax.pure_callback(
+            cb,
+            shapes,
+            pos,
+            charges,
+            bas_t,
+            exps,
+            coeffs,
+            vmap_method="sequential",
         )
+        return layout.matrix_from_vendor(v_ip_v), layout.matrix_from_vendor(r_ip_v)
 
     def _eval1_jvp(
         primals: tuple[Array, Array], tangents: tuple[Array, Array]
@@ -2315,15 +2680,25 @@ def _make_eri_kernel(
     nao = layout.basis_function_count
     is_sph = bool(layout.pure)
     ao_centers = layout.ao_center_indices
+    bas_t = layout.bas_template
+    exps = layout.exponents
+    coeffs = layout.coefficients
 
     def _call_op(op: _Op2e, pos: Array, screen: float) -> Array:
         ncomp = _INT2E_COMPS[op]
         out_shape = (nao, nao, nao, nao) if ncomp == 1 else (ncomp, nao, nao, nao, nao)
 
-        def cb(pos_host: np.ndarray) -> np.ndarray:
+        def cb(
+            pos_host: np.ndarray,
+            bas_host: np.ndarray,
+            exp_host: np.ndarray,
+            coeff_host: np.ndarray,
+        ) -> np.ndarray:
             pos_np = np.asarray(pos_host, dtype=np.float64)
             zeros = np.zeros((pos_np.shape[0],), dtype=np.float64)
-            atm, bas, env = layout.build_libcint_arrays(pos_np, zeros)
+            atm, bas, env = _build_libcint_arrays_host(
+                pos_np, zeros, bas_host, exp_host, coeff_host
+            )
             raw = lib.int2e(
                 op,
                 is_sph,
@@ -2334,27 +2709,37 @@ def _make_eri_kernel(
                 screening_threshold=screen,
                 num_threads=num_threads,
             )
-            return np.asarray(layout.eri_from_vendor(raw), dtype=np.float64)
+            return np.ascontiguousarray(raw, dtype=np.float64)
 
-        return jax.pure_callback(
+        raw_vendor = jax.pure_callback(
             cb,
             jax.ShapeDtypeStruct(out_shape, jnp.float64),
             pos,
+            bas_t,
+            exps,
+            coeffs,
             vmap_method="sequential",
         )
+        return layout.eri_from_vendor(raw_vendor)
 
     @jax.custom_jvp
     def _eval2(pos: Array) -> tuple[Array, Array, Array]:
-        ipip1 = _call_op(_Op2e.IPIP1, pos, 0.0).reshape((3, 3, nao, nao, nao, nao))
-        ipvip1 = _call_op(_Op2e.IPVIP1, pos, 0.0).reshape((3, 3, nao, nao, nao, nao))
-        ip1ip2 = _call_op(_Op2e.IP1IP2, pos, 0.0).reshape((3, 3, nao, nao, nao, nao))
+        ipip1 = _call_op(_Op2e.IPIP1, pos, screening_threshold).reshape(
+            (3, 3, nao, nao, nao, nao)
+        )
+        ipvip1 = _call_op(_Op2e.IPVIP1, pos, screening_threshold).reshape(
+            (3, 3, nao, nao, nao, nao)
+        )
+        ip1ip2 = _call_op(_Op2e.IP1IP2, pos, screening_threshold).reshape(
+            (3, 3, nao, nao, nao, nao)
+        )
         return ipip1, ipvip1, ip1ip2
 
     _eval2.defjvp(_third_order_refused, symbolic_zeros=True)
 
     @jax.custom_jvp
     def _eval1(pos: Array) -> Array:
-        return _call_op(_Op2e.IP1, pos, 0.0)
+        return _call_op(_Op2e.IP1, pos, screening_threshold)
 
     def _eval1_jvp(primals: tuple[Array], tangents: tuple[Array]) -> tuple[Array, Array]:
         (pos,) = primals
@@ -2398,6 +2783,557 @@ def _make_eri_kernel(
     return kernel
 
 
+_direct_jk_p = ext_core.Primitive("phydrax_libcint_direct_jk")
+_direct_jk_p.multiple_results = True
+_direct_jk_jvp1_p = ext_core.Primitive("phydrax_libcint_direct_jk_jvp1")
+_direct_jk_jvp1_p.multiple_results = True
+
+
+def _direct_jk_impl(
+    pos: Array,
+    dens_v: Array,
+    bas_t: Array,
+    exps: Array,
+    coeffs: Array,
+    vao_centers: Array,
+    *,
+    lib: LibcintLibrary,
+    is_sph: bool,
+    nao: int,
+    screening_threshold: float,
+    num_threads: int,
+) -> tuple[Array, Array]:
+    del vao_centers
+    pair_shape = (
+        jax.ShapeDtypeStruct((nao, nao), jnp.float64),
+        jax.ShapeDtypeStruct((nao, nao), jnp.float64),
+    )
+
+    def cb(
+        pos_host: np.ndarray,
+        dens_host: np.ndarray,
+        bas_host: np.ndarray,
+        exp_host: np.ndarray,
+        coeff_host: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        pos_np = np.asarray(pos_host, dtype=np.float64)
+        zeros = np.zeros((pos_np.shape[0],), dtype=np.float64)
+        atm, bas, env = _build_libcint_arrays_host(
+            pos_np, zeros, bas_host, exp_host, coeff_host
+        )
+        j_v, k_v = lib.direct_jk(
+            is_sph,
+            atm,
+            bas,
+            env,
+            np.asarray(dens_host, dtype=np.float64),
+            screening_threshold=screening_threshold,
+            num_threads=num_threads,
+        )
+        return (
+            np.ascontiguousarray(j_v, dtype=np.float64),
+            np.ascontiguousarray(k_v, dtype=np.float64),
+        )
+
+    out_j, out_k = jax.pure_callback(
+        cb,
+        pair_shape,
+        pos,
+        dens_v,
+        bas_t,
+        exps,
+        coeffs,
+        vmap_method="sequential",
+    )
+    return out_j, out_k
+
+
+def _direct_jk_jvp1_impl(
+    pos: Array,
+    dens_v: Array,
+    dr1: Array,
+    bas_t: Array,
+    exps: Array,
+    coeffs: Array,
+    vao_centers: Array,
+    *,
+    lib: LibcintLibrary,
+    is_sph: bool,
+    nao: int,
+    screening_threshold: float,
+    num_threads: int,
+) -> tuple[Array, Array]:
+    pair_shape = (
+        jax.ShapeDtypeStruct((nao, nao), jnp.float64),
+        jax.ShapeDtypeStruct((nao, nao), jnp.float64),
+    )
+
+    def cb(
+        pos_host: np.ndarray,
+        dens_host: np.ndarray,
+        dr1_host: np.ndarray,
+        bas_host: np.ndarray,
+        exp_host: np.ndarray,
+        coeff_host: np.ndarray,
+        vao_host: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        pos_np = np.asarray(pos_host, dtype=np.float64)
+        zeros = np.zeros((pos_np.shape[0],), dtype=np.float64)
+        atm, bas, env = _build_libcint_arrays_host(
+            pos_np, zeros, bas_host, exp_host, coeff_host
+        )
+        dj_v, dk_v = lib.direct_jk_jvp1(
+            is_sph,
+            atm,
+            bas,
+            env,
+            np.asarray(dens_host, dtype=np.float64),
+            np.asarray(dr1_host, dtype=np.float64),
+            np.asarray(vao_host, dtype=np.int32),
+            screening_threshold=screening_threshold,
+            num_threads=num_threads,
+        )
+        return (
+            np.ascontiguousarray(dj_v, dtype=np.float64),
+            np.ascontiguousarray(dk_v, dtype=np.float64),
+        )
+
+    out_dj, out_dk = jax.pure_callback(
+        cb,
+        pair_shape,
+        pos,
+        dens_v,
+        dr1,
+        bas_t,
+        exps,
+        coeffs,
+        vao_centers,
+        vmap_method="sequential",
+    )
+    return out_dj, out_dk
+
+
+def _direct_jk_vjp_call(
+    pos: Array,
+    dens_v: Array,
+    ct_j: Array,
+    ct_k: Array,
+    bas_t: Array,
+    exps: Array,
+    coeffs: Array,
+    vao_centers: Array,
+    *,
+    lib: LibcintLibrary,
+    is_sph: bool,
+    screening_threshold: float,
+    num_threads: int,
+) -> Array:
+    def cb(
+        pos_host: np.ndarray,
+        dens_host: np.ndarray,
+        ct_j_host: np.ndarray,
+        ct_k_host: np.ndarray,
+        bas_host: np.ndarray,
+        exp_host: np.ndarray,
+        coeff_host: np.ndarray,
+        vao_host: np.ndarray,
+    ) -> np.ndarray:
+        pos_np = np.asarray(pos_host, dtype=np.float64)
+        zeros = np.zeros((pos_np.shape[0],), dtype=np.float64)
+        atm, bas, env = _build_libcint_arrays_host(
+            pos_np, zeros, bas_host, exp_host, coeff_host
+        )
+        grad_pos = lib.direct_jk_vjp(
+            is_sph,
+            atm,
+            bas,
+            env,
+            np.asarray(dens_host, dtype=np.float64),
+            np.asarray(ct_j_host, dtype=np.float64),
+            np.asarray(ct_k_host, dtype=np.float64),
+            np.asarray(vao_host, dtype=np.int32),
+            screening_threshold=screening_threshold,
+            num_threads=num_threads,
+        )
+        return np.ascontiguousarray(grad_pos, dtype=np.float64)
+
+    return jax.pure_callback(
+        cb,
+        jax.ShapeDtypeStruct(pos.shape, jnp.float64),
+        pos,
+        dens_v,
+        ct_j,
+        ct_k,
+        bas_t,
+        exps,
+        coeffs,
+        vao_centers,
+        vmap_method="sequential",
+    )
+
+
+def _direct_jk_eval2_vendor(
+    pos: Array,
+    dens_v: Array,
+    dr1: Array,
+    dr2: Array,
+    bas_t: Array,
+    exps: Array,
+    coeffs: Array,
+    vao_centers: Array,
+    *,
+    lib: LibcintLibrary,
+    is_sph: bool,
+    nao: int,
+    screening_threshold: float,
+    num_threads: int,
+) -> tuple[Array, Array]:
+    pair_shape = (
+        jax.ShapeDtypeStruct((nao, nao), jnp.float64),
+        jax.ShapeDtypeStruct((nao, nao), jnp.float64),
+    )
+
+    @jax.custom_jvp
+    def _eval2(p_: Array, d_: Array, r1_: Array, r2_: Array) -> tuple[Array, Array]:
+        def cb(
+            pos_host: np.ndarray,
+            dens_host: np.ndarray,
+            dr1_host: np.ndarray,
+            dr2_host: np.ndarray,
+            bas_host: np.ndarray,
+            exp_host: np.ndarray,
+            coeff_host: np.ndarray,
+            vao_host: np.ndarray,
+        ) -> tuple[np.ndarray, np.ndarray]:
+            pos_np = np.asarray(pos_host, dtype=np.float64)
+            zeros = np.zeros((pos_np.shape[0],), dtype=np.float64)
+            atm, bas, env = _build_libcint_arrays_host(
+                pos_np, zeros, bas_host, exp_host, coeff_host
+            )
+            ddj_v, ddk_v = lib.direct_jk_jvp2(
+                is_sph,
+                atm,
+                bas,
+                env,
+                np.asarray(dens_host, dtype=np.float64),
+                np.asarray(dr1_host, dtype=np.float64),
+                np.asarray(dr2_host, dtype=np.float64),
+                np.asarray(vao_host, dtype=np.int32),
+                screening_threshold=screening_threshold,
+                num_threads=num_threads,
+            )
+            return (
+                np.ascontiguousarray(ddj_v, dtype=np.float64),
+                np.ascontiguousarray(ddk_v, dtype=np.float64),
+            )
+
+        out_ddj, out_ddk = jax.pure_callback(
+            cb,
+            pair_shape,
+            p_,
+            d_,
+            r1_,
+            r2_,
+            bas_t,
+            exps,
+            coeffs,
+            vao_centers,
+            vmap_method="sequential",
+        )
+        return out_ddj, out_ddk
+
+    def _eval2_jvp(
+        primals: tuple[Array, Array, Array, Array],
+        tangents: tuple[Array, Array, Array, Array],
+    ) -> tuple[tuple[Array, Array], tuple[Array, Array]]:
+        p_, d_, r1_, r2_ = primals
+        dr3_, dd3_, ddr1_, ddr2_ = tangents
+        if not isinstance(dr3_, jax.custom_derivatives.SymbolicZero):
+            _third_order_refused()
+        primal = _eval2(p_, d_, r1_, r2_)
+        tj = jnp.zeros_like(primal[0])
+        tk = jnp.zeros_like(primal[1])
+        if not isinstance(dd3_, jax.custom_derivatives.SymbolicZero):
+            aj, ak = _eval2(p_, dd3_, r1_, r2_)
+            tj, tk = tj + aj, tk + ak
+        if not isinstance(ddr1_, jax.custom_derivatives.SymbolicZero):
+            bj, bk = _eval2(p_, d_, ddr1_, r2_)
+            tj, tk = tj + bj, tk + bk
+        if not isinstance(ddr2_, jax.custom_derivatives.SymbolicZero):
+            cj, ck = _eval2(p_, d_, r1_, ddr2_)
+            tj, tk = tj + cj, tk + ck
+        return primal, (tj, tk)
+
+    _eval2.defjvp(_eval2_jvp, symbolic_zeros=True)
+    return _eval2(pos, dens_v, dr1, dr2)
+
+
+def _direct_jk_abstract(
+    *_args: Any, nao: int, **_params: Any
+) -> tuple[ShapedArray, ShapedArray]:
+    aval = ShapedArray((nao, nao), jnp.float64)
+    return aval, aval
+
+
+def _sequential_pair_batch(
+    primitive: ext_core.Primitive,
+    args: Sequence[Any],
+    bdims: Sequence[int | None],
+    params: Mapping[str, Any],
+) -> tuple[tuple[Array, Array], tuple[int, int]]:
+    batched_pairs = [(idx, dim) for idx, dim in enumerate(bdims) if dim is not None]
+    if not batched_pairs:
+        raise RuntimeError("Direct J/K batching rule requires at least one batched axis.")
+    moved = tuple(jnp.moveaxis(args[idx], dim, 0) for idx, dim in batched_pairs)
+
+    def step(slices: tuple[Array, ...]) -> tuple[Array, Array]:
+        call_args = list(args)
+        for (idx, _), sl in zip(batched_pairs, slices, strict=True):
+            call_args[idx] = sl
+        out_j, out_k = primitive.bind(*call_args, **params)
+        return out_j, out_k
+
+    out_j, out_k = jax.lax.map(step, moved)
+    return (out_j, out_k), (0, 0)
+
+
+def _direct_jk_jvp(
+    primals: Sequence[Any],
+    tangents: Sequence[Any],
+    *,
+    lib: LibcintLibrary,
+    is_sph: bool,
+    nao: int,
+    screening_threshold: float,
+    num_threads: int,
+) -> tuple[tuple[Array, Array], tuple[Any, Any]]:
+    pos, dens_v, bas_t, exps, coeffs, vao_centers = primals
+    dpos, ddens_v, _dbas, _dexp, _dcoeff, _dvao = tangents
+    params: dict[str, Any] = {
+        "lib": lib,
+        "is_sph": is_sph,
+        "nao": nao,
+        "screening_threshold": screening_threshold,
+        "num_threads": num_threads,
+    }
+    primal_j, primal_k = _direct_jk_p.bind(
+        pos, dens_v, bas_t, exps, coeffs, vao_centers, **params
+    )
+    pos_zero = type(dpos) is ad.Zero
+    dens_zero = type(ddens_v) is ad.Zero
+    if pos_zero and dens_zero:
+        return (
+            (primal_j, primal_k),
+            (
+                ad.Zero.from_primal_value(primal_j),
+                ad.Zero.from_primal_value(primal_k),
+            ),
+        )
+    tj: Array | None = None
+    tk: Array | None = None
+    if not pos_zero:
+        pj, pk = _direct_jk_jvp1_p.bind(
+            pos, dens_v, dpos, bas_t, exps, coeffs, vao_centers, **params
+        )
+        tj, tk = pj, pk
+    if not dens_zero:
+        dj, dk = _direct_jk_p.bind(
+            pos, ddens_v, bas_t, exps, coeffs, vao_centers, **params
+        )
+        tj = dj if tj is None else tj + dj
+        tk = dk if tk is None else tk + dk
+    if tj is None or tk is None:
+        raise RuntimeError("Direct J/K JVP produced no active tangent.")
+    return (primal_j, primal_k), (tj, tk)
+
+
+def _direct_jk_transpose(
+    cotangents: Sequence[Any],
+    pos: Any,
+    dens_v: Any,
+    bas_t: Any,
+    exps: Any,
+    coeffs: Any,
+    vao_centers: Any,
+    *,
+    lib: LibcintLibrary,
+    is_sph: bool,
+    nao: int,
+    screening_threshold: float,
+    num_threads: int,
+) -> tuple[Any, ...]:
+    if not ad.is_undefined_primal(dens_v):
+        raise NotImplementedError(
+            "Direct J/K primitive transpose is defined only with respect to density."
+        )
+    ct_j, ct_k = cotangents
+    j_zero = type(ct_j) is ad.Zero
+    k_zero = type(ct_k) is ad.Zero
+    if j_zero and k_zero:
+        return (None, ad.Zero(dens_v.aval), None, None, None, None)
+    params: dict[str, Any] = {
+        "lib": lib,
+        "is_sph": is_sph,
+        "nao": nao,
+        "screening_threshold": screening_threshold,
+        "num_threads": num_threads,
+    }
+    out_d: Array | None = None
+    if not j_zero:
+        j_adj, _ = _direct_jk_p.bind(
+            pos, ct_j, bas_t, exps, coeffs, vao_centers, **params
+        )
+        out_d = j_adj
+    if not k_zero:
+        _, k_adj = _direct_jk_p.bind(
+            pos, ct_k, bas_t, exps, coeffs, vao_centers, **params
+        )
+        out_d = k_adj if out_d is None else out_d + k_adj
+    return (None, out_d, None, None, None, None)
+
+
+def _direct_jk_jvp1_jvp(
+    primals: Sequence[Any],
+    tangents: Sequence[Any],
+    *,
+    lib: LibcintLibrary,
+    is_sph: bool,
+    nao: int,
+    screening_threshold: float,
+    num_threads: int,
+) -> tuple[tuple[Array, Array], tuple[Any, Any]]:
+    pos, dens_v, dr1, bas_t, exps, coeffs, vao_centers = primals
+    dr2, ddens_v, ddr1, _dbas, _dexp, _dcoeff, _dvao = tangents
+    params: dict[str, Any] = {
+        "lib": lib,
+        "is_sph": is_sph,
+        "nao": nao,
+        "screening_threshold": screening_threshold,
+        "num_threads": num_threads,
+    }
+    primal_j, primal_k = _direct_jk_jvp1_p.bind(
+        pos, dens_v, dr1, bas_t, exps, coeffs, vao_centers, **params
+    )
+    dr2_zero = type(dr2) is ad.Zero
+    dens_zero = type(ddens_v) is ad.Zero
+    ddr1_zero = type(ddr1) is ad.Zero
+    if dr2_zero and dens_zero and ddr1_zero:
+        return (
+            (primal_j, primal_k),
+            (
+                ad.Zero.from_primal_value(primal_j),
+                ad.Zero.from_primal_value(primal_k),
+            ),
+        )
+    tj = jnp.zeros_like(primal_j)
+    tk = jnp.zeros_like(primal_k)
+    if not dr2_zero:
+        aj, ak = _direct_jk_eval2_vendor(
+            pos, dens_v, dr1, dr2, bas_t, exps, coeffs, vao_centers, **params
+        )
+        tj, tk = tj + aj, tk + ak
+    if not dens_zero:
+        bj, bk = _direct_jk_jvp1_p.bind(
+            pos, ddens_v, dr1, bas_t, exps, coeffs, vao_centers, **params
+        )
+        tj, tk = tj + bj, tk + bk
+    if not ddr1_zero:
+        cj, ck = _direct_jk_jvp1_p.bind(
+            pos, dens_v, ddr1, bas_t, exps, coeffs, vao_centers, **params
+        )
+        tj, tk = tj + cj, tk + ck
+    return (primal_j, primal_k), (tj, tk)
+
+
+def _direct_jk_jvp1_transpose(
+    cotangents: Sequence[Any],
+    pos: Any,
+    dens_v: Any,
+    dr1: Any,
+    bas_t: Any,
+    exps: Any,
+    coeffs: Any,
+    vao_centers: Any,
+    *,
+    lib: LibcintLibrary,
+    is_sph: bool,
+    nao: int,
+    screening_threshold: float,
+    num_threads: int,
+) -> tuple[Any, ...]:
+    ct_j, ct_k = cotangents
+    j_zero = type(ct_j) is ad.Zero
+    k_zero = type(ct_k) is ad.Zero
+    if ad.is_undefined_primal(dr1):
+        if j_zero and k_zero:
+            return (None, None, ad.Zero(dr1.aval), None, None, None, None)
+        ct_j_arr = jnp.zeros((nao, nao), dtype=jnp.float64) if j_zero else ct_j
+        ct_k_arr = jnp.zeros((nao, nao), dtype=jnp.float64) if k_zero else ct_k
+        grad_pos = _direct_jk_vjp_call(
+            pos,
+            dens_v,
+            ct_j_arr,
+            ct_k_arr,
+            bas_t,
+            exps,
+            coeffs,
+            vao_centers,
+            lib=lib,
+            is_sph=is_sph,
+            screening_threshold=screening_threshold,
+            num_threads=num_threads,
+        )
+        return (None, None, grad_pos, None, None, None, None)
+    if ad.is_undefined_primal(dens_v):
+        if j_zero and k_zero:
+            return (None, ad.Zero(dens_v.aval), None, None, None, None, None)
+        params: dict[str, Any] = {
+            "lib": lib,
+            "is_sph": is_sph,
+            "nao": nao,
+            "screening_threshold": screening_threshold,
+            "num_threads": num_threads,
+        }
+        out_d: Array | None = None
+        if not j_zero:
+            j_adj, _ = _direct_jk_jvp1_p.bind(
+                pos, ct_j, dr1, bas_t, exps, coeffs, vao_centers, **params
+            )
+            out_d = j_adj
+        if not k_zero:
+            _, k_adj = _direct_jk_jvp1_p.bind(
+                pos, ct_k, dr1, bas_t, exps, coeffs, vao_centers, **params
+            )
+            out_d = k_adj if out_d is None else out_d + k_adj
+        return (None, out_d, None, None, None, None, None)
+    raise NotImplementedError(
+        "Direct J/K JVP1 transpose requires an undefined primal in positions or density."
+    )
+
+
+_direct_jk_p.def_impl(_direct_jk_impl)
+_direct_jk_p.def_abstract_eval(_direct_jk_abstract)
+mlir.register_lowering(
+    _direct_jk_p, mlir.lower_fun(_direct_jk_impl, multiple_results=True)
+)
+ad.primitive_jvps[_direct_jk_p] = _direct_jk_jvp
+ad.primitive_transposes[_direct_jk_p] = _direct_jk_transpose
+batching.primitive_batchers[_direct_jk_p] = lambda args, bdims, **params: (
+    _sequential_pair_batch(_direct_jk_p, args, bdims, params)
+)
+
+_direct_jk_jvp1_p.def_impl(_direct_jk_jvp1_impl)
+_direct_jk_jvp1_p.def_abstract_eval(_direct_jk_abstract)
+mlir.register_lowering(
+    _direct_jk_jvp1_p, mlir.lower_fun(_direct_jk_jvp1_impl, multiple_results=True)
+)
+ad.primitive_jvps[_direct_jk_jvp1_p] = _direct_jk_jvp1_jvp
+ad.primitive_transposes[_direct_jk_jvp1_p] = _direct_jk_jvp1_transpose
+batching.primitive_batchers[_direct_jk_jvp1_p] = lambda args, bdims, **params: (
+    _sequential_pair_batch(_direct_jk_jvp1_p, args, bdims, params)
+)
+
+
 def _make_direct_jk_kernel(
     layout: LibcintBasisLayout,
     screening_threshold: float,
@@ -2406,143 +3342,28 @@ def _make_direct_jk_kernel(
     lib = load_libcint()
     nao = layout.basis_function_count
     is_sph = bool(layout.pure)
-    vendor_ao_centers = np.asarray(layout.vendor_ao_center_indices, dtype=np.int32)
-    pair_shape = (
-        jax.ShapeDtypeStruct((nao, nao), jnp.float64),
-        jax.ShapeDtypeStruct((nao, nao), jnp.float64),
-    )
+    bas_t = layout.bas_template
+    exps = layout.exponents
+    coeffs = layout.coefficients
+    vao_centers = layout.vendor_ao_center_indices
 
-    def _eval0(pos: Array, density: Array) -> tuple[Array, Array]:
-        def cb(
-            pos_host: np.ndarray, dens_host: np.ndarray
-        ) -> tuple[np.ndarray, np.ndarray]:
-            pos_np = np.asarray(pos_host, dtype=np.float64)
-            zeros = np.zeros((pos_np.shape[0],), dtype=np.float64)
-            atm, bas, env = layout.build_libcint_arrays(pos_np, zeros)
-            d_vendor = np.asarray(layout.density_to_vendor(dens_host), dtype=np.float64)
-            j_v, k_v = lib.direct_jk(
-                is_sph,
-                atm,
-                bas,
-                env,
-                d_vendor,
-                screening_threshold=screening_threshold,
-                num_threads=num_threads,
-            )
-            return (
-                np.asarray(layout.matrix_from_vendor(j_v), dtype=np.float64),
-                np.asarray(layout.matrix_from_vendor(k_v), dtype=np.float64),
-            )
-
-        return tuple(
-            jax.pure_callback(cb, pair_shape, pos, density, vmap_method="sequential")
-        )
-
-    def _eval1_raw(pos: Array, density: Array, dr1: Array) -> tuple[Array, Array]:
-        def cb(
-            pos_host: np.ndarray, dens_host: np.ndarray, dr1_host: np.ndarray
-        ) -> tuple[np.ndarray, np.ndarray]:
-            pos_np = np.asarray(pos_host, dtype=np.float64)
-            zeros = np.zeros((pos_np.shape[0],), dtype=np.float64)
-            atm, bas, env = layout.build_libcint_arrays(pos_np, zeros)
-            d_vendor = np.asarray(layout.density_to_vendor(dens_host), dtype=np.float64)
-            dj_v, dk_v = lib.direct_jk_jvp1(
-                is_sph,
-                atm,
-                bas,
-                env,
-                d_vendor,
-                np.asarray(dr1_host, dtype=np.float64),
-                vendor_ao_centers,
-                screening_threshold=screening_threshold,
-                num_threads=num_threads,
-            )
-            return (
-                np.asarray(layout.matrix_from_vendor(dj_v), dtype=np.float64),
-                np.asarray(layout.matrix_from_vendor(dk_v), dtype=np.float64),
-            )
-
-        return tuple(
-            jax.pure_callback(cb, pair_shape, pos, density, dr1, vmap_method="sequential")
-        )
-
-    @jax.custom_jvp
-    def _eval2(pos: Array, density: Array, dr1: Array, dr2: Array) -> tuple[Array, Array]:
-        def cb(
-            pos_host: np.ndarray,
-            dens_host: np.ndarray,
-            dr1_host: np.ndarray,
-            dr2_host: np.ndarray,
-        ) -> tuple[np.ndarray, np.ndarray]:
-            pos_np = np.asarray(pos_host, dtype=np.float64)
-            zeros = np.zeros((pos_np.shape[0],), dtype=np.float64)
-            atm, bas, env = layout.build_libcint_arrays(pos_np, zeros)
-            d_vendor = np.asarray(layout.density_to_vendor(dens_host), dtype=np.float64)
-            ddj_v, ddk_v = lib.direct_jk_jvp2(
-                is_sph,
-                atm,
-                bas,
-                env,
-                d_vendor,
-                np.asarray(dr1_host, dtype=np.float64),
-                np.asarray(dr2_host, dtype=np.float64),
-                vendor_ao_centers,
-                screening_threshold=screening_threshold,
-                num_threads=num_threads,
-            )
-            return (
-                np.asarray(layout.matrix_from_vendor(ddj_v), dtype=np.float64),
-                np.asarray(layout.matrix_from_vendor(ddk_v), dtype=np.float64),
-            )
-
-        return tuple(
-            jax.pure_callback(
-                cb, pair_shape, pos, density, dr1, dr2, vmap_method="sequential"
-            )
-        )
-
-    _eval2.defjvp(_third_order_refused, symbolic_zeros=True)
-
-    @jax.custom_jvp
-    def _eval1(pos: Array, density: Array, dr1: Array) -> tuple[Array, Array]:
-        return _eval1_raw(pos, density, dr1)
-
-    def _eval1_jvp(
-        primals: tuple[Array, Array, Array], tangents: tuple[Array, Array, Array]
-    ) -> tuple[tuple[Array, Array], tuple[Array, Array]]:
-        pos, density, dr1 = primals
-        dr2, ddens, ddr1 = tangents
-        _reject_nonzero_tangent(ddens, "density")
-        primal = _eval1_raw(pos, density, dr1)
-        if isinstance(dr2, jax.custom_derivatives.SymbolicZero):
-            t_j = jnp.zeros_like(primal[0])
-            t_k = jnp.zeros_like(primal[1])
-        else:
-            t_j, t_k = _eval2(pos, density, dr1, dr2)
-        if not isinstance(ddr1, jax.custom_derivatives.SymbolicZero):
-            ej, ek = _eval1_raw(pos, density, ddr1)
-            t_j = t_j + ej
-            t_k = t_k + ek
-        return primal, (t_j, t_k)
-
-    _eval1.defjvp(_eval1_jvp, symbolic_zeros=True)
-
-    @jax.custom_jvp
     def kernel(pos: Array, density: Array) -> tuple[Array, Array]:
-        return _eval0(pos, density)
+        d_vendor = layout.density_to_vendor(density)
+        j_v, k_v = _direct_jk_p.bind(
+            pos,
+            d_vendor,
+            bas_t,
+            exps,
+            coeffs,
+            vao_centers,
+            lib=lib,
+            is_sph=is_sph,
+            nao=nao,
+            screening_threshold=screening_threshold,
+            num_threads=num_threads,
+        )
+        return layout.matrix_from_vendor(j_v), layout.matrix_from_vendor(k_v)
 
-    def _kernel_jvp(
-        primals: tuple[Array, Array], tangents: tuple[Array, Array]
-    ) -> tuple[tuple[Array, Array], tuple[Array, Array]]:
-        pos, density = primals
-        dr, ddens = tangents
-        _reject_nonzero_tangent(ddens, "density")
-        primal = kernel(pos, density)
-        if isinstance(dr, jax.custom_derivatives.SymbolicZero):
-            return primal, (jnp.zeros_like(primal[0]), jnp.zeros_like(primal[1]))
-        return primal, _eval1(pos, density, dr)
-
-    kernel.defjvp(_kernel_jvp, symbolic_zeros=True)
     return kernel
 
 
@@ -2554,43 +3375,70 @@ def _make_three_center_kernel(
     lib = load_libcint()
     nao = orbital_layout.basis_function_count
     naux = auxiliary_layout.basis_function_count
+    nbas_orb = orbital_layout.shell_count
+    nbas_aux = auxiliary_layout.shell_count
     is_sph = bool(orbital_layout.pure)
     orb_centers = orbital_layout.ao_center_indices
     aux_centers = auxiliary_layout.ao_center_indices
+    orb_bas = orbital_layout.bas_template
+    orb_exp = orbital_layout.exponents
+    orb_coeff = orbital_layout.coefficients
+    aux_bas = auxiliary_layout.bas_template
+    aux_exp = auxiliary_layout.exponents
+    aux_coeff = auxiliary_layout.coefficients
 
     def _call_op(op: _OpDf, pos: Array) -> Array:
         ncomp = _DF_COMPS[op]
         out_shape = (naux, nao, nao) if ncomp == 1 else (ncomp, naux, nao, nao)
 
-        def cb(pos_host: np.ndarray) -> np.ndarray:
+        def cb(
+            pos_host: np.ndarray,
+            orb_bas_host: np.ndarray,
+            orb_exp_host: np.ndarray,
+            orb_coeff_host: np.ndarray,
+            aux_bas_host: np.ndarray,
+            aux_exp_host: np.ndarray,
+            aux_coeff_host: np.ndarray,
+        ) -> np.ndarray:
             pos_np = np.asarray(pos_host, dtype=np.float64)
             zeros = np.zeros((pos_np.shape[0],), dtype=np.float64)
-            atm, bas, env = orbital_layout.build_libcint_arrays(
-                pos_np, zeros, auxiliary_layout=auxiliary_layout
+            atm, bas, env = _build_libcint_arrays_host(
+                pos_np,
+                zeros,
+                orb_bas_host,
+                orb_exp_host,
+                orb_coeff_host,
+                aux_bas_template=aux_bas_host,
+                aux_exponents=aux_exp_host,
+                aux_coefficients=aux_coeff_host,
             )
             raw = lib.int3c2e(
                 op,
                 is_sph,
                 atm,
                 bas,
-                orbital_layout.shell_count,
-                auxiliary_layout.shell_count,
+                nbas_orb,
+                nbas_aux,
                 env,
                 nao,
                 naux,
                 num_threads=num_threads,
             )
-            return np.asarray(
-                orbital_layout.three_center_from_vendor(raw, auxiliary_layout),
-                dtype=np.float64,
-            )
+            return np.ascontiguousarray(raw, dtype=np.float64)
 
-        return jax.pure_callback(
+        raw_vendor = jax.pure_callback(
             cb,
             jax.ShapeDtypeStruct(out_shape, jnp.float64),
             pos,
+            orb_bas,
+            orb_exp,
+            orb_coeff,
+            aux_bas,
+            aux_exp,
+            aux_coeff,
             vmap_method="sequential",
         )
+        return orbital_layout.three_center_from_vendor(raw_vendor, auxiliary_layout)
 
     @jax.custom_jvp
     def _eval2(pos: Array) -> tuple[Array, Array, Array, Array]:
@@ -2663,24 +3511,38 @@ def _make_two_center_kernel(
     naux = auxiliary_layout.basis_function_count
     is_sph = bool(auxiliary_layout.pure)
     aux_centers = auxiliary_layout.ao_center_indices
+    aux_bas = auxiliary_layout.bas_template
+    aux_exp = auxiliary_layout.exponents
+    aux_coeff = auxiliary_layout.coefficients
 
     def _call_op(op: _OpDf, pos: Array) -> Array:
         ncomp = _DF_COMPS[op]
         out_shape = (naux, naux) if ncomp == 1 else (ncomp, naux, naux)
 
-        def cb(pos_host: np.ndarray) -> np.ndarray:
+        def cb(
+            pos_host: np.ndarray,
+            bas_host: np.ndarray,
+            exp_host: np.ndarray,
+            coeff_host: np.ndarray,
+        ) -> np.ndarray:
             pos_np = np.asarray(pos_host, dtype=np.float64)
             zeros = np.zeros((pos_np.shape[0],), dtype=np.float64)
-            atm, bas, env = auxiliary_layout.build_libcint_arrays(pos_np, zeros)
+            atm, bas, env = _build_libcint_arrays_host(
+                pos_np, zeros, bas_host, exp_host, coeff_host
+            )
             raw = lib.int2c2e(op, is_sph, atm, bas, env, naux, num_threads=num_threads)
-            return np.asarray(auxiliary_layout.matrix_from_vendor(raw), dtype=np.float64)
+            return np.ascontiguousarray(raw, dtype=np.float64)
 
-        return jax.pure_callback(
+        raw_vendor = jax.pure_callback(
             cb,
             jax.ShapeDtypeStruct(out_shape, jnp.float64),
             pos,
+            aux_bas,
+            aux_exp,
+            aux_coeff,
             vmap_method="sequential",
         )
+        return auxiliary_layout.matrix_from_vendor(raw_vendor)
 
     @jax.custom_jvp
     def _eval2(pos: Array) -> tuple[Array, Array]:
@@ -3140,31 +4002,39 @@ class PreparedLibcintIntegrals(StrictModule, NonTrainableState):
         def pulay_energy(coord: Array) -> Array:
             return -contract("ab,ab->", weighted, self.overlap(coord))
 
+        if (alpha_density is None) != (beta_density is None):
+            raise ValueError(
+                "libcint gradient requires both alpha_density and beta_density, or neither."
+            )
+
         if alpha_density is not None and beta_density is not None:
             alpha = _fp64_checked(alpha_density, "alpha density")
             beta = _fp64_checked(beta_density, "beta density")
 
-            def two_energy(coord: Array) -> Array:
-                coulomb = self.jk(coord, dens).coulomb
-                ka = self.jk(coord, alpha).exchange
-                kb = self.jk(coord, beta).exchange
-                return (
+            def two_energy(coord: Array) -> tuple[Array, Array]:
+                res_a = self.jk(coord, alpha)
+                res_b = self.jk(coord, beta)
+                coulomb = res_a.coulomb + res_b.coulomb
+                energy = (
                     0.5 * contract("ab,ab->", dens, coulomb)
-                    - 0.5 * contract("ab,ab->", alpha, ka)
-                    - 0.5 * contract("ab,ab->", beta, kb)
+                    - 0.5 * contract("ab,ab->", alpha, res_a.exchange)
+                    - 0.5 * contract("ab,ab->", beta, res_b.exchange)
                 )
+                return energy, res_a.successful & res_b.successful
 
         else:
 
-            def two_energy(coord: Array) -> Array:
+            def two_energy(coord: Array) -> tuple[Array, Array]:
                 res = self.jk(coord, dens)
-                return 0.5 * contract("ab,ab->", dens, res.coulomb - 0.5 * res.exchange)
+                energy = 0.5 * contract("ab,ab->", dens, res.coulomb - 0.5 * res.exchange)
+                return energy, res.successful
 
         one = jax.jacfwd(one_energy)(pos)
-        two = jax.jacfwd(two_energy)(pos)
+        two, two_successful = jax.jacfwd(two_energy, has_aux=True)(pos)
         pulay = jax.jacfwd(pulay_energy)(pos)
         successful = (
-            jnp.all(jnp.isfinite(one))
+            two_successful
+            & jnp.all(jnp.isfinite(one))
             & jnp.all(jnp.isfinite(two))
             & jnp.all(jnp.isfinite(pulay))
         )
@@ -3230,38 +4100,57 @@ def _make_ecp_kernel(
 ) -> Callable[[Array], Array]:
     lib = load_libcint()
     nao = layout.basis_function_count
+    nbas = layout.shell_count
     is_sph = bool(layout.pure)
     ao_centers = layout.ao_center_indices
     ecp_center = ecp.center_index
+    bas_t = layout.bas_template
+    exps = layout.exponents
+    coeffs = layout.coefficients
 
     def _call_op(op: _Op1e, pos: Array) -> Array:
         ncomp = _INT1E_COMPS[op]
         out_shape = (nao, nao) if ncomp == 1 else (ncomp, nao, nao)
 
-        def cb(pos_host: np.ndarray) -> np.ndarray:
+        def cb(
+            pos_host: np.ndarray,
+            bas_host: np.ndarray,
+            exp_host: np.ndarray,
+            coeff_host: np.ndarray,
+        ) -> np.ndarray:
             pos_np = np.asarray(pos_host, dtype=np.float64)
             zeros = np.zeros((pos_np.shape[0],), dtype=np.float64)
-            atm, bas, env = layout.build_libcint_arrays(
-                pos_np, zeros, ecp_rows=ecp_rows, rinv_atom=ecp_center
+            atm, bas, env = _build_libcint_arrays_host(
+                pos_np,
+                zeros,
+                bas_host,
+                exp_host,
+                coeff_host,
+                ecp_rows=ecp_rows,
+                rinv_atom=ecp_center,
             )
             raw = lib.int1e(
                 op,
                 is_sph,
                 atm,
                 bas,
-                layout.shell_count,
+                nbas,
                 env,
                 nao,
                 num_threads=num_threads,
             )
-            return np.asarray(layout.matrix_from_vendor(raw), dtype=np.float64)
+            return np.ascontiguousarray(raw, dtype=np.float64)
 
-        return jax.pure_callback(
+        raw_vendor = jax.pure_callback(
             cb,
             jax.ShapeDtypeStruct(out_shape, jnp.float64),
             pos,
+            bas_t,
+            exps,
+            coeffs,
             vmap_method="sequential",
         )
+        return layout.matrix_from_vendor(raw_vendor)
 
     @jax.custom_jvp
     def _eval2(pos: Array) -> tuple[Array, Array]:
@@ -3378,8 +4267,16 @@ class LibcintECPProvider(AbstractECPIntegralProvider):
             )(pos)
         successful = (
             jnp.all(jnp.isfinite(mat))
-            & (jnp.asarray(True) if gradient is None else jnp.all(jnp.isfinite(gradient)))
-            & (jnp.asarray(True) if hessian is None else jnp.all(jnp.isfinite(hessian)))
+            & (
+                jnp.asarray(True, dtype=jnp.bool_)
+                if gradient is None
+                else jnp.all(jnp.isfinite(gradient))
+            )
+            & (
+                jnp.asarray(True, dtype=jnp.bool_)
+                if hessian is None
+                else jnp.all(jnp.isfinite(hessian))
+            )
         )
         return ECPIntegralEvaluation(mat, gradient, hessian, successful, self.provider_id)
 

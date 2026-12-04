@@ -11,6 +11,7 @@
 #include <complex>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <utility>
@@ -403,6 +404,7 @@ double column_tail_norm2(const T* a, int32_t lda, int32_t row_start, int32_t m,
 template <class T>
 void larfg_impl(int32_t len, T* x, T& tau) noexcept {
   using Traits = ScalarTraits<T>;
+  using Real = typename Traits::Real;
   if (len <= 0) {
     tau = Traits::zero();
     return;
@@ -410,9 +412,23 @@ void larfg_impl(int32_t len, T* x, T& tau) noexcept {
   const T alpha = x[0];
   double scale = static_cast<double>(Traits::abs_val(alpha));
   double xnorm_scale = 0.0;
+  bool has_nonfinite = !std::isfinite(scale);
   for (int32_t i = 1; i < len; ++i) {
     const double mag = static_cast<double>(Traits::abs_val(x[i]));
-    if (mag > xnorm_scale) xnorm_scale = mag;
+    if (!std::isfinite(mag)) {
+      has_nonfinite = true;
+    } else if (mag > xnorm_scale) {
+      xnorm_scale = mag;
+    }
+  }
+  if (has_nonfinite) {
+    const Real nan_val = std::numeric_limits<Real>::quiet_NaN();
+    tau = Traits::from_real(nan_val);
+    x[0] = Traits::from_real(nan_val);
+    for (int32_t i = 1; i < len; ++i) {
+      x[i] = Traits::from_real(nan_val);
+    }
+    return;
   }
   if (xnorm_scale == 0.0) {
     if constexpr (!Traits::kIsComplex) {
@@ -482,7 +498,17 @@ void geqp3_impl(int32_t m, int32_t n, T* a, int32_t lda, int32_t* jpvt, T* tau, 
   }
   if (m == 0) {
     for (int32_t j = 0; j < n; ++j) {
-      jpvt[j] = j + 1;
+      jpvt[j] = (jpvt[j] != 0) ? -(j + 1) : (j + 1);
+    }
+    int32_t nfxd = 0;
+    for (int32_t j = 0; j < n; ++j) {
+      if (jpvt[j] < 0) {
+        jpvt[j] = -jpvt[j];
+        if (j != nfxd) {
+          std::swap(jpvt[j], jpvt[nfxd]);
+        }
+        ++nfxd;
+      }
     }
     info = 0;
     return;

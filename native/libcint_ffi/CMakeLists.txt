@@ -76,10 +76,23 @@ set(PHX_LIBCINT_HEADERS
   include/phx_libcint.h
 )
 
-# Content identity of the library sources; CMake re-configures when any listed
-# file changes, so the recorded hash always matches the compiled sources.
-set(PHX_LIBCINT_HASH_INPUT "")
-foreach(path IN LISTS PHX_LIBCINT_SOURCES PHX_LIBCINT_HEADERS)
+# Content identity of the library sources, export map, CMake fragments, and XLA
+# FFI configuration; CMake re-configures when any listed file changes, so the
+# recorded hash always matches the compiled artifact.
+if(PHX_LIBCINT_ENABLE_XLA_FFI)
+  set(_phx_libcint_xla_ffi_state "ON")
+else()
+  set(_phx_libcint_xla_ffi_state "OFF")
+endif()
+set(PHX_LIBCINT_HASH_INPUT "PHX_LIBCINT_ENABLE_XLA_FFI:${_phx_libcint_xla_ffi_state}\n")
+set(PHX_LIBCINT_METADATA_FILES
+  exports.map
+)
+file(GLOB _phx_libcint_cmake_files CONFIGURE_DEPENDS RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}"
+  "${CMAKE_CURRENT_SOURCE_DIR}/cmake/*.cmake")
+list(SORT _phx_libcint_cmake_files)
+list(APPEND PHX_LIBCINT_METADATA_FILES ${_phx_libcint_cmake_files})
+foreach(path IN LISTS PHX_LIBCINT_METADATA_FILES PHX_LIBCINT_SOURCES PHX_LIBCINT_HEADERS)
   file(SHA256 "${CMAKE_CURRENT_SOURCE_DIR}/${path}" file_hash)
   string(APPEND PHX_LIBCINT_HASH_INPUT "${path}:${file_hash}\n")
   set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${path}")

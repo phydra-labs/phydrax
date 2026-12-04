@@ -1159,17 +1159,23 @@ int32_t sparse_colamd_impl(int64_t n_rows, int64_t n_cols, const int64_t* indptr
   WorkMeter meter{work_limit, 0, false};
   const int64_t dense = dense_threshold(n_cols);
 
-  // Drop dense rows and count retained column frequencies.
-  std::vector<int64_t> retained_row_ids;
-  retained_row_ids.reserve(static_cast<std::size_t>(n_rows));
+  // Deduplicate each row, drop dense rows, and count retained column frequencies.
+  std::vector<std::vector<int64_t>> unique_rows;
+  unique_rows.reserve(static_cast<std::size_t>(n_rows));
   std::vector<int64_t> col_counts(static_cast<std::size_t>(n_cols), 0);
+  std::vector<int64_t> row_buf;
   for (int64_t r = 0; r < n_rows; ++r) {
-    const int64_t len = indptr[r + 1] - indptr[r];
+    const int64_t start = indptr[r];
+    const int64_t stop = indptr[r + 1];
+    row_buf.assign(indices + start, indices + stop);
+    std::sort(row_buf.begin(), row_buf.end());
+    row_buf.erase(std::unique(row_buf.begin(), row_buf.end()), row_buf.end());
+    const auto len = static_cast<int64_t>(row_buf.size());
     if (len <= dense) {
-      retained_row_ids.push_back(r);
-      for (int64_t p = indptr[r]; p < indptr[r + 1]; ++p) {
-        ++col_counts[static_cast<std::size_t>(indices[p])];
+      for (int64_t c : row_buf) {
+        ++col_counts[static_cast<std::size_t>(c)];
       }
+      unique_rows.push_back(row_buf);
     }
   }
   std::vector<int64_t> postponed;
@@ -1181,13 +1187,13 @@ int32_t sparse_colamd_impl(int64_t n_rows, int64_t n_cols, const int64_t* indptr
     }
   }
 
-  const auto n_retained = static_cast<int64_t>(retained_row_ids.size());
+  const auto n_retained = static_cast<int64_t>(unique_rows.size());
   std::vector<std::vector<int64_t>> retained(static_cast<std::size_t>(n_retained));
   for (int64_t e = 0; e < n_retained; ++e) {
-    const int64_t r = retained_row_ids[static_cast<std::size_t>(e)];
-    auto& row = retained[static_cast<std::size_t>(e)];
-    for (int64_t p = indptr[r]; p < indptr[r + 1]; ++p) {
-      const int64_t c = indices[p];
+    const auto se = static_cast<std::size_t>(e);
+    auto& row = retained[se];
+    row.reserve(unique_rows[se].size());
+    for (int64_t c : unique_rows[se]) {
       if (!is_postponed[static_cast<std::size_t>(c)]) {
         row.push_back(c);
       }
@@ -1205,13 +1211,10 @@ int32_t sparse_colamd_impl(int64_t n_rows, int64_t n_cols, const int64_t* indptr
       return PHX_COMPUTE_CAPACITY_EXCEEDED;
     }
     if (row.size() < 2) continue;
-    auto uniq = row;
-    std::sort(uniq.begin(), uniq.end());
-    uniq.erase(std::unique(uniq.begin(), uniq.end()), uniq.end());
-    graph.element_vars[se] = uniq;
-    graph.element_weight[se] = static_cast<int64_t>(uniq.size());
+    graph.element_vars[se] = row;
+    graph.element_weight[se] = static_cast<int64_t>(row.size());
     graph.element_alive[se] = 1;
-    for (int64_t c : uniq) {
+    for (int64_t c : row) {
       graph.var_elements[static_cast<std::size_t>(c)].push_back(e);
     }
   }

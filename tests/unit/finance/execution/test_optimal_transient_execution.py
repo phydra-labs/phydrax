@@ -207,29 +207,48 @@ def test_obizhaeva_wang_exact_analytic_discrete_optimum() -> None:
         atol=1.0e-11,
     )
 
-    if clarabel_availability().available:
-        scalar_prop = TransientPropagatorModel(
-            jnp.asarray([1.0 / depth], dtype=jnp.float64),
-            jnp.asarray([resilience], dtype=jnp.float64),
-            model_id="scalar-transient",
-        )
-        scalar_result = solve_transient_execution_control(
-            scalar_prop,
-            grid,
-            jnp.asarray([initial_inventory], dtype=jnp.float64),
-            plan=TransientExecutionPlan(
-                solver_backend="clarabel",
-                solver_tolerance=1.0e-10,
-                plan_id="ow-clarabel",
-            ),
-        )
-        assert bool(scalar_result.converged)
-        np.testing.assert_allclose(
-            np.asarray(scalar_result.trade_schedule[:, 0], dtype=np.float64),
-            exact_schedule,
-            rtol=0.0,
-            atol=1.0e-7,
-        )
+
+def test_obizhaeva_wang_exact_analytic_discrete_optimum_clarabel_parity() -> None:
+    availability = clarabel_availability()
+    if not availability.available:
+        pytest.skip(availability.reason)
+    num_steps = 10
+    dt = 0.2
+    depth = 2.5
+    resilience = 1.4
+    initial_inventory = 12.0
+    grid = TimeGrid(
+        jnp.arange(num_steps + 1, dtype=jnp.float64) * dt,
+        time_id="ow-uniform",
+    )
+    exact_schedule, exact_cost = _analytic_obizhaeva_wang_schedule(
+        initial_inventory, num_steps, dt, depth, resilience
+    )
+    scalar_prop = TransientPropagatorModel(
+        jnp.asarray([1.0 / depth], dtype=jnp.float64),
+        jnp.asarray([resilience], dtype=jnp.float64),
+        model_id="scalar-transient",
+    )
+    scalar_result = solve_transient_execution_control(
+        scalar_prop,
+        grid,
+        jnp.asarray([initial_inventory], dtype=jnp.float64),
+        plan=TransientExecutionPlan(
+            solver_backend="clarabel",
+            solver_tolerance=1.0e-10,
+            plan_id="ow-clarabel",
+        ),
+    )
+    assert bool(scalar_result.converged)
+    np.testing.assert_allclose(
+        np.asarray(scalar_result.trade_schedule[:, 0], dtype=np.float64),
+        exact_schedule,
+        rtol=0.0,
+        atol=1.0e-7,
+    )
+    np.testing.assert_allclose(
+        float(scalar_result.total_expected_cost), exact_cost, rtol=0.0, atol=1.0e-9
+    )
 
 
 def test_multi_asset_propagator_scan_jit_and_quadratic_identity() -> None:

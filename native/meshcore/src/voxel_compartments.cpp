@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -75,10 +76,16 @@ int32_t voxel_observed_pairs(int64_t nx, int64_t ny, int64_t nz, const int32_t* 
     return PHX_MC_OK;
   }
 
-  std::vector<PairKey> pairs;
+  std::unordered_set<PairKey, PairKeyHash> unique_pairs;
+  bool has_last = false;
+  PairKey last_key{0, 0};
   const auto record = [&](int32_t a, int32_t b) {
     if (a < 0 || b < 0 || a == b) return;
-    pairs.push_back(a < b ? PairKey{a, b} : PairKey{b, a});
+    const PairKey key = a < b ? PairKey{a, b} : PairKey{b, a};
+    if (has_last && key == last_key) return;
+    unique_pairs.insert(key);
+    last_key = key;
+    has_last = true;
   };
 
   // Axis 0
@@ -118,8 +125,8 @@ int32_t voxel_observed_pairs(int64_t nx, int64_t ny, int64_t nz, const int32_t* 
     }
   }
 
+  std::vector<PairKey> pairs(unique_pairs.begin(), unique_pairs.end());
   std::sort(pairs.begin(), pairs.end());
-  pairs.erase(std::unique(pairs.begin(), pairs.end()), pairs.end());
 
   *out_pair_count = static_cast<int64_t>(pairs.size());
   if (static_cast<int64_t>(pairs.size()) > max_pairs) return PHX_MC_CAPACITY_EXCEEDED;

@@ -127,25 +127,42 @@ PHX_COMPUTE_API int32_t phx_compute_color_distance2_bipartite(
       ++group_deg[static_cast<std::size_t>(g)];
     }
 
-    // Build CSR of memberships[v] -> groups.
+    // Build deduplicated CSR of memberships[v] -> unique groups.
     std::vector<int64_t> vert_offsets(nv + 1, 0);
     for (std::size_t v = 0; v < nv; ++v) {
       vert_offsets[v + 1] = vert_offsets[v] + vert_deg[v];
     }
     std::vector<int64_t> vert_cursor = vert_offsets;
-    std::vector<int64_t> vert_groups(ne);
+    std::vector<int64_t> raw_vert_groups(ne);
     for (std::size_t k = 0; k < ne; ++k) {
       const auto v = static_cast<std::size_t>(vertex_indices[k]);
-      vert_groups[static_cast<std::size_t>(vert_cursor[v]++)] = group_indices[k];
+      raw_vert_groups[static_cast<std::size_t>(vert_cursor[v]++)] = group_indices[k];
     }
+    std::vector<int64_t> dedup_vert_offsets(nv + 1, 0);
+    std::vector<int64_t> vert_groups;
+    vert_groups.reserve(ne);
+    std::fill(group_deg.begin(), group_deg.end(), 0);
+    for (std::size_t v = 0; v < nv; ++v) {
+      auto begin = raw_vert_groups.begin() + static_cast<std::ptrdiff_t>(vert_offsets[v]);
+      auto end = raw_vert_groups.begin() + static_cast<std::ptrdiff_t>(vert_offsets[v + 1]);
+      std::sort(begin, end);
+      end = std::unique(begin, end);
+      vert_deg[v] = static_cast<int64_t>(end - begin);
+      for (auto it = begin; it != end; ++it) {
+        vert_groups.push_back(*it);
+        ++group_deg[static_cast<std::size_t>(*it)];
+      }
+      dedup_vert_offsets[v + 1] = static_cast<int64_t>(vert_groups.size());
+    }
+    vert_offsets.swap(dedup_vert_offsets);
 
-    // Preallocate flat color buffer per group (total pushes <= nnz).
+    // Preallocate flat color buffer per group (total pushes <= unique memberships).
     std::vector<int64_t> group_offsets(ng + 1, 0);
     for (std::size_t g = 0; g < ng; ++g) {
       group_offsets[g + 1] = group_offsets[g] + group_deg[g];
     }
     std::vector<int64_t> group_fill = group_offsets;
-    std::vector<int32_t> group_color_buf(ne, -1);
+    std::vector<int32_t> group_color_buf(vert_groups.size(), -1);
     std::vector<int64_t> group_last_vertex(ng, -1);
 
     // Largest-degree-first ordering: (-len(memberships[v]), v) for active v.
@@ -248,23 +265,28 @@ PHX_COMPUTE_API int32_t phx_compute_validate_ordinary_coloring(
       offsets[g + 1] = offsets[g] + group_deg[g];
     }
     std::vector<int64_t> cursor = offsets;
-    std::vector<int32_t> group_colors(ne);
+    std::vector<int64_t> group_vertices(ne);
     for (std::size_t k = 0; k < ne; ++k) {
       const auto g = static_cast<std::size_t>(group_indices[k]);
-      const auto v = static_cast<std::size_t>(vertex_indices[k]);
-      group_colors[static_cast<std::size_t>(cursor[g]++)] = colors[v];
+      group_vertices[static_cast<std::size_t>(cursor[g]++)] = vertex_indices[k];
     }
 
     std::vector<int64_t> seen_group(static_cast<std::size_t>(num_colors), -1);
+    std::vector<int64_t> seen_vertex(static_cast<std::size_t>(num_colors), -1);
     for (std::size_t g = 0; g < ng; ++g) {
       const auto gi = static_cast<int64_t>(g);
       for (int64_t p = offsets[g]; p < offsets[g + 1]; ++p) {
-        const auto c = static_cast<std::size_t>(group_colors[static_cast<std::size_t>(p)]);
+        const int64_t v = group_vertices[static_cast<std::size_t>(p)];
+        const auto c = static_cast<std::size_t>(colors[static_cast<std::size_t>(v)]);
         if (seen_group[c] == gi) {
-          *out_valid = 0;
-          return PHX_COMPUTE_OK;
+          if (seen_vertex[c] != v) {
+            *out_valid = 0;
+            return PHX_COMPUTE_OK;
+          }
+        } else {
+          seen_group[c] = gi;
+          seen_vertex[c] = v;
         }
-        seen_group[c] = gi;
       }
     }
 
@@ -390,7 +412,7 @@ PHX_COMPUTE_API int32_t phx_compute_validate_symmetric_coloring(
           seen_stamp[cu] = gi;
           seen_count[cu] = 1;
           seen_vertex[cu] = v;
-        } else {
+        } else if (seen_vertex[cu] != v) {
           ++seen_count[cu];
         }
       }
@@ -727,17 +749,20 @@ PHX_COMPUTE_API int32_t phx_compute_color_symmetric_star(int64_t num_vertices, i
 
     std::vector<int64_t> row_color_stamp(static_cast<std::size_t>(num_colors), -1);
     std::vector<int64_t> row_color_count(static_cast<std::size_t>(num_colors), 0);
+    std::vector<int64_t> row_color_col(static_cast<std::size_t>(num_colors), -1);
     for (std::size_t r = 0; r < nv; ++r) {
       const auto ri = static_cast<int64_t>(r);
       const int64_t rb = row_offsets[r];
       const int64_t re = row_offsets[r + 1];
       for (int64_t p = rb; p < re; ++p) {
         const auto k = static_cast<std::size_t>(row_entries[static_cast<std::size_t>(p)]);
-        const auto cc = static_cast<std::size_t>(out_colors[static_cast<std::size_t>(cols[k])]);
+        const int64_t c = cols[k];
+        const auto cc = static_cast<std::size_t>(out_colors[static_cast<std::size_t>(c)]);
         if (row_color_stamp[cc] != ri) {
           row_color_stamp[cc] = ri;
           row_color_count[cc] = 1;
-        } else {
+          row_color_col[cc] = c;
+        } else if (row_color_col[cc] != c) {
           ++row_color_count[cc];
         }
       }

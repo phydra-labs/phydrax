@@ -197,6 +197,8 @@ int32_t phx_mc_metric2d_adapt(const phx_mc_metric_adapt2d_request* request,
           request->protected_edges == nullptr)) ||
         (request->topology_operations != 0 && request->topology_operations != 1) ||
         (request->relocation != 0 && request->relocation != 1) || request->max_passes < 0 ||
+        !std::isfinite(request->lower_length) || !std::isfinite(request->upper_length) ||
+        !(request->lower_length > 0.0) || !(request->lower_length < request->upper_length) ||
         !phx::mc::addressable(request->vertex_count, 4, sizeof(double)) ||
         !phx::mc::addressable(request->cell_count, 3, sizeof(int64_t)) ||
         !phx::mc::addressable(request->edge_count, 2, sizeof(int64_t))) {

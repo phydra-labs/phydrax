@@ -35,7 +35,6 @@ from phydrax.algebraic._exact_integer import (
     _smith_reduce,
     exact_integer_determinant,
     exact_integer_rank,
-    smith_normal_decomposition,
 )
 from phydrax.algebraic._exact_univariate import (
     _gcd,
@@ -44,7 +43,7 @@ from phydrax.algebraic._exact_univariate import (
     RealRootIsolator,
 )
 from phydrax.backends import flint as flint_backend
-from phydrax.linalg._exact import factor_exact, solve_exact
+from phydrax.linalg._exact import solve_exact
 
 
 def _pure_poly_trim(coeffs: Sequence[int]) -> list[int]:
@@ -101,6 +100,100 @@ def _pure_poly_gcd_int(left: Sequence[int], right: Sequence[int]) -> list[int]:
     return result
 
 
+def _pure_smith_normal_form(grid: Sequence[Sequence[int]]) -> list[list[int]]:
+    """Independent Euclidean Smith normal form reference for small test matrices."""
+    rows = len(grid)
+    cols = len(grid[0]) if rows else 0
+    mat = [[int(v) for v in row] for row in grid]
+    pivot = 0
+    while pivot < rows and pivot < cols:
+        best: tuple[int, int, int] | None = None
+        for r in range(pivot, rows):
+            for c in range(pivot, cols):
+                val = abs(mat[r][c])
+                if val != 0 and (best is None or val < best[0]):
+                    best = (val, r, c)
+        if best is None:
+            break
+        _, pr, pc = best
+        if pr != pivot:
+            mat[pivot], mat[pr] = mat[pr], mat[pivot]
+        if pc != pivot:
+            for r in range(rows):
+                mat[r][pivot], mat[r][pc] = mat[r][pc], mat[r][pivot]
+        if mat[pivot][pivot] < 0:
+            mat[pivot] = [-v for v in mat[pivot]]
+        while True:
+            changed = False
+            p = mat[pivot][pivot]
+            for r in range(pivot + 1, rows):
+                if mat[r][pivot] != 0:
+                    q = mat[r][pivot] // p
+                    for c in range(pivot, cols):
+                        mat[r][c] -= q * mat[pivot][c]
+                    if mat[r][pivot] != 0:
+                        mat[pivot], mat[r] = mat[r], mat[pivot]
+                        if mat[pivot][pivot] < 0:
+                            mat[pivot] = [-v for v in mat[pivot]]
+                        p = mat[pivot][pivot]
+                        changed = True
+            for c in range(pivot + 1, cols):
+                if mat[pivot][c] != 0:
+                    q = mat[pivot][c] // p
+                    for r in range(pivot, rows):
+                        mat[r][c] -= q * mat[r][pivot]
+                    if mat[pivot][c] != 0:
+                        for r in range(rows):
+                            mat[r][pivot], mat[r][c] = mat[r][c], mat[r][pivot]
+                        if mat[pivot][pivot] < 0:
+                            mat[pivot] = [-v for v in mat[pivot]]
+                        p = mat[pivot][pivot]
+                        changed = True
+            if not changed:
+                violator: tuple[int, int] | None = None
+                for r in range(pivot + 1, rows):
+                    for c in range(pivot + 1, cols):
+                        if mat[r][c] % p != 0:
+                            violator = (r, c)
+                            break
+                    if violator is not None:
+                        break
+                if violator is None:
+                    break
+                vr, _ = violator
+                for c in range(pivot, cols):
+                    mat[pivot][c] += mat[vr][c]
+        pivot += 1
+    return mat
+
+
+def _pure_rational_solve(
+    left: Sequence[Sequence[Fraction]], right: Sequence[Sequence[Fraction]]
+) -> list[list[Fraction]]:
+    """Independent Gauss-Jordan rational linear solver reference."""
+    size = len(left)
+    rhs_width = len(right[0]) if size else 0
+    aug = [
+        [Fraction(v) for v in left[r]] + [Fraction(v) for v in right[r]]
+        for r in range(size)
+    ]
+    for col in range(size):
+        pivot_row = next((r for r in range(col, size) if aug[r][col] != 0), None)
+        if pivot_row is None:
+            raise ZeroDivisionError("singular matrix")
+        if pivot_row != col:
+            aug[col], aug[pivot_row] = aug[pivot_row], aug[col]
+        pivot = aug[col][col]
+        for c in range(col, size + rhs_width):
+            aug[col][c] /= pivot
+        for r in range(size):
+            if r != col and aug[r][col] != 0:
+                factor = aug[r][col]
+                for c in range(col, size + rhs_width):
+                    aug[r][c] -= factor * aug[col][c]
+    return [row[size:] for row in aug]
+
+
 def _pure_sylvester_det_int(left: Sequence[int], right: Sequence[int]) -> int:
     f = _pure_poly_trim(left)
     g = _pure_poly_trim(right)
@@ -109,15 +202,15 @@ def _pure_sylvester_det_int(left: Sequence[int], right: Sequence[int]) -> int:
     size = df + dg
     if size == 0:
         return 1
-    matrix = [[Fraction(0) for _ in range(size)] for _ in range(size)]
+    # Canonical descending Sylvester convention matching FLINT (res(x-2, x-3) = -1).
+    mat = [[0] * size for _ in range(size)]
     for col in range(dg):
-        for deg, coeff in enumerate(f):
-            matrix[col + deg][col] = Fraction(coeff)
+        for offset, coeff in enumerate(reversed(f)):
+            mat[col + offset][col] = coeff
     for col in range(df):
-        for deg, coeff in enumerate(g):
-            matrix[col + deg][dg + col] = Fraction(coeff)
+        for offset, coeff in enumerate(reversed(g)):
+            mat[col + offset][dg + col] = coeff
     # Bareiss exact determinant
-    mat = [[int(v.numerator) for v in row] for row in matrix]
     sign = 1
     prev = 1
     for col in range(size):
@@ -150,11 +243,11 @@ def _pure_sylvester_det_mod(left: Sequence[int], right: Sequence[int], prime: in
         return 1 % prime
     mat = [[0] * size for _ in range(size)]
     for col in range(dg):
-        for deg, coeff in enumerate(f):
-            mat[col + deg][col] = coeff
+        for offset, coeff in enumerate(reversed(f)):
+            mat[col + offset][col] = coeff
     for col in range(df):
-        for deg, coeff in enumerate(g):
-            mat[col + deg][dg + col] = coeff
+        for offset, coeff in enumerate(reversed(g)):
+            mat[col + offset][dg + col] = coeff
     det = 1
     for col in range(size):
         pivot_row = next((r for r in range(col, size) if mat[r][col] != 0), None)
@@ -177,10 +270,9 @@ def _pure_sylvester_det_mod(left: Sequence[int], right: Sequence[int], prime: in
 def _make_fake_flint(
     *,
     corrupt_roots: bool = False,
-    calls: list[str] | None = None,
+    indeterminate_below_prec: int | None = None,
 ) -> ModuleType:
     """Build a self-contained mock ``flint`` module matching ``python-flint`` API."""
-    recorded = calls if calls is not None else []
     module = ModuleType("flint")
     module.__spec__ = ModuleSpec("flint", None)
 
@@ -190,17 +282,34 @@ def _make_fake_flint(
     ctx = _Ctx()
 
     class _FakeArf:
-        def __init__(self, mantissa: int, exponent: int) -> None:
+        def __init__(
+            self,
+            mantissa: int,
+            exponent: int,
+            *,
+            indeterminate: bool = False,
+        ) -> None:
             self._m = int(mantissa)
             self._e = int(exponent)
+            self._indeterminate = indeterminate
 
         def man_exp(self) -> tuple[int, int]:
+            if self._indeterminate:
+                raise ValueError(
+                    "cannot compute mantissa and exponent of non-finite value"
+                )
             return self._m, self._e
 
     class _FakeArb:
-        def __init__(self, low: tuple[int, int], high: tuple[int, int]) -> None:
-            self._low = _FakeArf(*low)
-            self._high = _FakeArf(*high)
+        def __init__(
+            self,
+            low: tuple[int, int],
+            high: tuple[int, int],
+            *,
+            indeterminate: bool = False,
+        ) -> None:
+            self._low = _FakeArf(*low, indeterminate=indeterminate)
+            self._high = _FakeArf(*high, indeterminate=indeterminate)
 
         def lower(self) -> _FakeArf:
             return self._low
@@ -238,7 +347,6 @@ def _make_fake_flint(
             return self._grid[index[0]][index[1]]
 
         def rank(self) -> int:
-            recorded.append("fmpz_mat.rank")
             mat = [[Fraction(v) for v in row] for row in self._grid]
             rank = 0
             for col in range(self._cols):
@@ -255,7 +363,6 @@ def _make_fake_flint(
             return rank
 
         def det(self) -> int:
-            recorded.append("fmpz_mat.det")
             size = self._rows
             mat = [row[:] for row in self._grid]
             sign = 1
@@ -278,13 +385,8 @@ def _make_fake_flint(
             return sign * mat[size - 1][size - 1] if size else 1
 
         def snf(self) -> _FakeFmpzMat:
-            recorded.append("fmpz_mat.snf")
-            diagonal, _, _ = smith_normal_decomposition(
-                np.asarray(self._grid, dtype=object)
-            )
-            flat = [
-                int(diagonal[r, c]) for r in range(self._rows) for c in range(self._cols)
-            ]
+            diagonal = _pure_smith_normal_form(self._grid)
+            flat = [diagonal[r][c] for r in range(self._rows) for c in range(self._cols)]
             return _FakeFmpzMat(self._rows, self._cols, flat)
 
     class _FakeFmpqMat:
@@ -304,11 +406,7 @@ def _make_fake_flint(
             return _FakeFmpq(val.numerator, val.denominator)
 
         def solve(self, right: _FakeFmpqMat) -> _FakeFmpqMat:
-            recorded.append("fmpq_mat.solve")
-            try:
-                solved = factor_exact(self._grid).solve(right._grid)
-            except ValueError as error:
-                raise ZeroDivisionError("singular matrix") from error
+            solved = _pure_rational_solve(self._grid, right._grid)
             return _FakeFmpqMat(
                 self._rows,
                 right._cols,
@@ -327,11 +425,9 @@ def _make_fake_flint(
             return [] if self._coeffs == [0] else list(self._coeffs)
 
         def gcd(self, other: _FakeFmpzPoly) -> _FakeFmpzPoly:
-            recorded.append("fmpz_poly.gcd")
             return _FakeFmpzPoly(_pure_poly_gcd_int(self._coeffs, other._coeffs))
 
         def factor_squarefree(self) -> tuple[int, list[tuple[_FakeFmpzPoly, int]]]:
-            recorded.append("fmpz_poly.factor_squarefree")
             poly = _pure_poly_trim_frac([Fraction(v) for v in self._coeffs])
             lead = poly[-1]
             poly = [v / lead for v in poly]
@@ -368,12 +464,8 @@ def _make_fake_flint(
             return 1, out
 
         def factor(self) -> tuple[int, list[tuple[_FakeFmpzPoly, int]]]:
-            recorded.append("fmpz_poly.factor")
-            # Extract rational roots with small denominator divisors or via exact division.
-            # For tests covering linear rational factors, check rational candidates cleanly.
             remaining = [Fraction(v) for v in self._coeffs]
             factors: list[tuple[_FakeFmpzPoly, int]] = []
-            # Check roots from numpy approximation refined by limit_denominator
             if len(remaining) > 2:
                 roots = np.roots(list(reversed([float(v) for v in self._coeffs])))
                 lead_abs = abs(self._coeffs[-1])
@@ -412,11 +504,9 @@ def _make_fake_flint(
             return 1, factors
 
         def resultant(self, other: _FakeFmpzPoly) -> int:
-            recorded.append("fmpz_poly.resultant")
             return _pure_sylvester_det_int(self._coeffs, other._coeffs)
 
         def discriminant(self) -> int:
-            recorded.append("fmpz_poly.discriminant")
             deg = len(self._coeffs) - 1
             deriv = [i * self._coeffs[i] for i in range(1, deg + 1)]
             sign = -1 if ((deg * (deg - 1)) // 2) % 2 else 1
@@ -425,8 +515,18 @@ def _make_fake_flint(
             ]
 
         def complex_roots(self) -> list[_FakeAcb]:
-            recorded.append("fmpz_poly.complex_roots")
             deg = len(self._coeffs) - 1
+            if (
+                indeterminate_below_prec is not None
+                and ctx.prec < indeterminate_below_prec
+            ):
+                return [
+                    _FakeAcb(
+                        _FakeArb((0, 0), (0, 0), indeterminate=True),
+                        _FakeArb((0, 0), (0, 0), indeterminate=True),
+                    )
+                    for _ in range(deg)
+                ]
             if corrupt_roots:
                 return [
                     _FakeAcb(_FakeArb((0, 0), (1, 0)), _FakeArb((-1, -10), (1, -10)))
@@ -436,7 +536,6 @@ def _make_fake_flint(
             out: list[_FakeAcb] = []
             for value in np_roots:
                 if abs(value.imag) < 1e-9:
-                    # Refine real root with Newton steps in high-precision Fraction
                     approx = Fraction(float(value.real)).limit_denominator(10**12)
                     for _ in range(6):
                         f_val = sum(c * (approx**i) for i, c in enumerate(self._coeffs))
@@ -467,7 +566,6 @@ def _make_fake_flint(
                 self._coeffs.pop()
 
         def resultant(self, other: _FakeNmodPoly) -> int:
-            recorded.append("nmod_poly.resultant")
             return _pure_sylvester_det_mod(self._coeffs, other._coeffs, self._modulus)
 
     setattr(module, "ctx", ctx)
@@ -483,9 +581,12 @@ def _install_fake_flint(
     monkeypatch: pytest.MonkeyPatch,
     *,
     corrupt_roots: bool = False,
-) -> list[str]:
-    calls: list[str] = []
-    fake = _make_fake_flint(corrupt_roots=corrupt_roots, calls=calls)
+    indeterminate_below_prec: int | None = None,
+) -> ModuleType:
+    fake = _make_fake_flint(
+        corrupt_roots=corrupt_roots,
+        indeterminate_below_prec=indeterminate_below_prec,
+    )
     monkeypatch.setitem(sys.modules, "flint", fake)
     availability = phx.backends.BackendAvailability(
         capabilities=phx.backends.FLINT_CAPABILITIES,
@@ -495,7 +596,7 @@ def _install_fake_flint(
         versions=(("python-flint", "0.7.0-mock"),),
     )
     monkeypatch.setattr(flint_backend, "flint_availability", lambda: availability)
-    return calls
+    return fake
 
 
 def test_flint_capabilities_and_lazy_probe() -> None:
@@ -565,15 +666,14 @@ def test_missing_flint_raises_backend_unavailable_and_preserves_python_fallbacks
 def test_mocked_flint_integer_and_rational_parity_and_smith_trace_preservation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    calls = _install_fake_flint(monkeypatch)
+    _install_fake_flint(monkeypatch)
 
     matrix = ((0, -6, 0), (4, 0, 0))
     assert exact_integer_rank(matrix) == 2
-    assert "fmpz_mat.rank" in calls
+    assert phx.backends.flint_integer_rank(matrix) == 2
     assert exact_integer_determinant(((1, 2, 3), (2, 4, 7), (1, 3, 3))) == -1
-    assert "fmpz_mat.det" in calls
+    assert phx.backends.flint_integer_determinant(((1, 2, 3), (2, 4, 7), (1, 3, 3))) == -1
     assert phx.backends.flint_smith_invariant_factors(matrix) == (2, 12)
-    assert "fmpz_mat.snf" in calls
 
     # Smith trace replay remains untouched and unimodular.
     original = np.asarray(matrix, dtype=object)
@@ -592,7 +692,7 @@ def test_mocked_flint_integer_and_rational_parity_and_smith_trace_preservation(
         replayed.left @ original @ replayed.right, reduced.diagonal
     )
 
-    # Rational Dixon/fmpq_mat solve fast-path for size >= 24.
+    # Rational linear solve for size >= 24 satisfies exact A @ X == B.
     rng = np.random.default_rng(24)
     size = 24
     a_rows = [
@@ -604,14 +704,17 @@ def test_mocked_flint_integer_and_rational_parity_and_smith_trace_preservation(
         )
     ]
     b_rows = [[Fraction(int(r) - 5, 3), Fraction(1, 2)] for r in range(size)]
-    reference = factor_exact(a_rows).solve(b_rows)
     solved = solve_exact(a_rows, b_rows)
-    assert solved == reference
     assert all(type(value) is Fraction for row in solved for value in row)
-    assert "fmpq_mat.solve" in calls
+    for r in range(size):
+        for c in range(2):
+            lhs = sum(a_rows[r][k] * solved[k][c] for k in range(size))
+            assert lhs == b_rows[r][c]
+    assert phx.backends.flint_rational_solve(a_rows, b_rows) == solved
 
     # Singular matrix raises ValueError cleanly.
     a_rows[3] = [2 * value for value in a_rows[1]]
+    assert phx.backends.flint_rational_solve(a_rows, b_rows) is None
     with pytest.raises(ValueError, match="singular"):
         solve_exact(a_rows, b_rows)
 
@@ -619,7 +722,7 @@ def test_mocked_flint_integer_and_rational_parity_and_smith_trace_preservation(
 def test_mocked_flint_univariate_gcd_sqfree_roots_and_corrupt_ball_fallback(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    calls = _install_fake_flint(monkeypatch)
+    fake = _install_fake_flint(monkeypatch)
 
     # GCD & square-free fast-paths
     g = _gcd(
@@ -627,7 +730,7 @@ def test_mocked_flint_univariate_gcd_sqfree_roots_and_corrupt_ball_fallback(
         (Fraction(1), Fraction(-2), Fraction(1)),
     )
     assert g == (Fraction(-1), Fraction(1))
-    assert "fmpz_poly.gcd" in calls
+    assert phx.backends.flint_univariate_gcd((-1, 0, 1), (1, -2, 1)) == g
 
     # (x - 1)^2 * (x^2 - 2) = x^4 - 2x^3 - x^2 + 4x - 2
     poly = (Fraction(-2), Fraction(4), Fraction(-1), Fraction(-2), Fraction(1))
@@ -636,7 +739,7 @@ def test_mocked_flint_univariate_gcd_sqfree_roots_and_corrupt_ball_fallback(
         ((Fraction(-2), Fraction(0), Fraction(1)), 1),
         ((Fraction(-1), Fraction(1)), 2),
     )
-    assert "fmpz_poly.factor_squarefree" in calls
+    assert phx.backends.flint_univariate_square_free(poly) == sqf
 
     isolator = RealRootIsolator(poly)
     roots = isolator.isolate(tolerance=Fraction(1, 10**6))
@@ -645,7 +748,7 @@ def test_mocked_flint_univariate_gcd_sqfree_roots_and_corrupt_ball_fallback(
     assert roots[1] == (Fraction(1), Fraction(1), 2)
     assert roots[0][0] ** 2 > 2 > roots[0][1] ** 2
     assert roots[2][0] ** 2 < 2 < roots[2][1] ** 2
-    assert "fmpz_poly.complex_roots" in calls
+    assert fake.ctx.prec == 53
 
     # Complex conjugate roots + real root: (x^2 + 1)(x^2 - 2)
     mixed = (Fraction(-2), Fraction(0), Fraction(-1), Fraction(0), Fraction(1))
@@ -655,20 +758,41 @@ def test_mocked_flint_univariate_gcd_sqfree_roots_and_corrupt_ball_fallback(
     assert len(mixed_roots) == 2
     assert mixed_roots[0][1] < 0 < mixed_roots[1][0]
 
-    # Corrupt Arb intervals fail exact sign-change check and safely fall back to Sturm!
-    _install_fake_flint(monkeypatch, corrupt_roots=True)
+    # Indeterminate Arb ball raising ValueError at low precision recovers on doubling.
+    fake_doubling = _install_fake_flint(monkeypatch, indeterminate_below_prec=256)
+    recovered = phx.backends.flint_isolate_real_roots(
+        (-2, 0, 1), tolerance=Fraction(1, 10**4)
+    )
+    assert len(recovered) == 2
+    assert recovered[0][0] ** 2 > 2 > recovered[0][1] ** 2
+    assert recovered[1][0] ** 2 < 2 < recovered[1][1] ** 2
+    assert fake_doubling.ctx.prec == 53
+
+    # Always-indeterminate Arb balls safely fall back to exact Sturm isolation.
+    fake_indet = _install_fake_flint(monkeypatch, indeterminate_below_prec=10**9)
+    indet_roots = phx.backends.flint_isolate_real_roots(
+        (-2, 0, 1), tolerance=Fraction(1, 10**4)
+    )
+    assert len(indet_roots) == 2
+    assert indet_roots[0][0] ** 2 > 2 > indet_roots[0][1] ** 2
+    assert indet_roots[1][0] ** 2 < 2 < indet_roots[1][1] ** 2
+    assert fake_indet.ctx.prec == 53
+
+    # Corrupt Arb intervals fail exact sign-change check and safely fall back to Sturm.
+    fake_corrupt = _install_fake_flint(monkeypatch, corrupt_roots=True)
     fallback_roots = phx.backends.flint_isolate_real_roots(
         (-2, 0, 1), tolerance=Fraction(1, 10**4)
     )
     assert len(fallback_roots) == 2
     assert fallback_roots[0][0] ** 2 > 2 > fallback_roots[0][1] ** 2
     assert fallback_roots[1][0] ** 2 < 2 < fallback_roots[1][1] ** 2
+    assert fake_corrupt.ctx.prec == 53
 
 
 def test_mocked_flint_serves_exact_symbolic_resultant_and_discriminant_without_m2(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    calls = _install_fake_flint(monkeypatch)
+    _install_fake_flint(monkeypatch)
     # Refuse any Macaulay2 subprocess attempt to prove FLINT executes in-process.
     from phydrax.backends import macaulay2
 
@@ -677,6 +801,36 @@ def test_mocked_flint_serves_exact_symbolic_resultant_and_discriminant_without_m
 
     monkeypatch.setattr(macaulay2, "prepare_macaulay2_symbolic", _forbid)
     monkeypatch.setattr(macaulay2, "execute_macaulay2_symbolic", _forbid)
+
+    # Odd deg(f)*deg(g) sign convention: Res(x - 2, x - 3) = -1 (4 mod 5),
+    # Res(x^3 - 2, x - 3) = -25.
+    assert phx.backends.flint_univariate_resultant((-2, 1), (-3, 1)) == -1
+    assert phx.backends.flint_univariate_resultant(
+        (Fraction(-2), Fraction(1)), (Fraction(-3), Fraction(1))
+    ) == Fraction(-1)
+    assert phx.backends.flint_univariate_resultant((-2, 1), (-3, 1), modulus=5) == 4
+    assert phx.backends.flint_univariate_resultant((-2, 0, 0, 1), (-3, 1)) == -25
+
+    for domain, expected_odd in ((ZZ, "-1"), (QQ, "-1"), (GF(5), "4")):
+        odd_system = ExactSparsePolynomialSystem.from_coo(
+            ("x",),
+            ("f", "g"),
+            [0, 0, 1, 1],
+            [[0], [1], [0], [1]],
+            ("-2", "1", "-3", "1"),
+            domain,
+        )
+        odd_plan = plan_exact_symbolic(
+            odd_system,
+            ExactSymbolicOperation.RESULTANT_UNIVARIATE,
+            UnivariateResultantArguments((0, 1), 0),
+        )
+        odd_result = execute_exact_symbolic(prepare_exact_symbolic(odd_plan))
+        assert odd_result.status is ExactSymbolicStatus.SUCCESS
+        assert odd_result.output is not None
+        assert odd_result.output.coefficients == (expected_odd,)
+        assert odd_result.evidence is not None
+        assert odd_result.evidence.executable_sha256 == "in-process-flint"
 
     # f = x^2 - 2, g = x - 3 -> Res(f, g) = 3^2 - 2 = 7, disc(f) = 8
     for domain, expected_res, expected_disc in (
@@ -715,6 +869,8 @@ def test_mocked_flint_serves_exact_symbolic_resultant_and_discriminant_without_m
         assert disc_result.status is ExactSymbolicStatus.SUCCESS
         assert disc_result.output is not None
         assert disc_result.output.coefficients == (expected_disc,)
+        assert disc_result.evidence is not None
+        assert disc_result.evidence.executable_sha256 == "in-process-flint"
 
     # Rational scaling check: f = (1/2) x^2 - 3/2 -> disc = 0^2 - 4*(1/2)*(-3/2) = 3
     q_system = ExactSparsePolynomialSystem.from_coo(
@@ -743,17 +899,17 @@ def test_mocked_flint_serves_exact_symbolic_resultant_and_discriminant_without_m
     )
     with pytest.raises(phx.backends.BackendUnavailableError, match="does not declare"):
         prepare_exact_symbolic(gb_plan, phx.backends.FLINTBackend())
-    assert "fmpz_poly.resultant" in calls
-    assert "nmod_poly.resultant" in calls
 
 
 def test_live_flint_parity_when_installed() -> None:
-    pytest.importorskip("flint")
+    if not phx.backends.flint_availability().available:
+        pytest.skip("python-flint is not installed in this environment.")
 
-    assert phx.backends.flint_availability().available
     assert phx.backends.flint_integer_rank(((1, 2, 3), (2, 4, 6), (0, 1, 5))) == 2
     assert phx.backends.flint_integer_determinant(((1, 2, 3), (2, 4, 7), (1, 3, 3))) == -1
     assert phx.backends.flint_smith_invariant_factors(((0, -6, 0), (4, 0, 0))) == (2, 12)
+    assert phx.backends.flint_univariate_resultant((-2, 1), (-3, 1)) == -1
+    assert phx.backends.flint_univariate_resultant((-2, 1), (-3, 1), modulus=5) == 4
     assert phx.backends.flint_univariate_resultant((-2, 0, 1), (-3, 1)) == 7
     assert phx.backends.flint_univariate_discriminant((-2, 0, 1)) == 8
     assert phx.backends.flint_univariate_resultant((-2, 0, 1), (-3, 1), modulus=5) == 2

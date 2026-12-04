@@ -109,6 +109,7 @@ def _make_fake_highspy(
         def __init__(self) -> None:
             self.simplex_iteration_count: int = 0
             self.ipm_iteration_count: int = 0
+            self.qp_iteration_count: int = 0
             self.mip_node_count: int = 0
             self.mip_dual_bound: float = -np.inf
             self.objective_function_value: float = 0.0
@@ -151,6 +152,7 @@ def _make_fake_highspy(
             info = HighsInfo()
             info.simplex_iteration_count = int(self._result.get("simplex_iters", 3))
             info.ipm_iteration_count = int(self._result.get("ipm_iters", 0))
+            info.qp_iteration_count = int(self._result.get("qp_iters", 0))
             info.mip_node_count = int(self._result.get("mip_nodes", 1))
             info.mip_dual_bound = float(self._result.get("mip_dual_bound", -np.inf))
             info.objective_function_value = float(self._result.get("objective", 0.0))
@@ -203,7 +205,7 @@ def _install_fake_highspy(
         available=True,
         requirement="install phydrax[highs]",
         reason="mocked highspy provider",
-        versions=(("highspy", "1.9.0-mock"),),
+        versions=(("highspy", "1.10.0-mock"),),
     )
     monkeypatch.setattr(highs_backend, "highs_availability", lambda: availability)
 
@@ -288,11 +290,13 @@ def test_mocked_highs_convex_lp_qp_and_conic_pass_independent_kkt_audit(
     assert options["threads"] == 1
     assert options["random_seed"] == 7
     assert options["time_limit"] == 5.0
+    assert options["qp_iteration_limit"] == policy.termination.maximum_steps
 
     # Convex QP: min 0.5 * (2 x0^2 + 2 x1^2) - 2 x0 - 4 x1 s.t. x0 + x1 = 2
     # Stationarity: 2x0 - 2 + y = 0, 2x1 - 4 + y = 0, x0 + x1 = 2 -> y=1, x0=0.5, x1=1.5
     # HiGHS row_dual = -y = -1.0.
     qp_models: list[Any] = []
+    qp_options: dict[str, Any] = {}
 
     def qp_provider(model: Any, statuses: Any) -> dict[str, Any]:
         return {
@@ -301,12 +305,14 @@ def test_mocked_highs_convex_lp_qp_and_conic_pass_independent_kkt_audit(
             "row_value": [2.0],
             "row_dual": [-1.0],
             "col_dual": [0.0, 0.0],
-            "simplex_iters": 4,
+            "simplex_iters": 0,
+            "qp_iters": 6,
         }
 
     _install_fake_highspy(
         monkeypatch,
         solution_provider=qp_provider,
+        recorded_options=qp_options,
         recorded_models=qp_models,
     )
     qp = phx.optim.QuadraticProgram(
@@ -316,11 +322,12 @@ def test_mocked_highs_convex_lp_qp_and_conic_pass_independent_kkt_audit(
         equality_rhs=jnp.asarray([2.0], dtype=jnp.float64),
         convexity_evidence="construction",
     )
-    qp_result = phx.optim.solve_convex_program(
-        qp, policy=phx.optim.ConvexSolvePolicy(phx.optim.HiGHSConvex())
-    ).result
+    qp_policy = phx.optim.ConvexSolvePolicy(phx.optim.HiGHSConvex())
+    qp_result = phx.optim.solve_convex_program(qp, policy=qp_policy).result
     assert qp_result.valid
     assert int(qp_result.status) == int(phx.optim.ConvexProgramStatus.OPTIMAL)
+    assert int(qp_result.iterations) == 6
+    assert qp_options["qp_iteration_limit"] == qp_policy.termination.maximum_steps
     np.testing.assert_allclose(qp_result.primal, [0.5, 1.5])
     # Verify lower-triangular Hessian was passed to HiGHS.
     passed_hessian = qp_models[-1].hessian_
@@ -507,8 +514,340 @@ def test_mocked_highs_mixed_integer_audit_barrier_and_option_forwarding(
     assert not failed.certificate.provider_solved
 
 
+def test_mocked_highs_presolve_retry_best_warm_start_and_mip_failure_statuses(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Convex kUnboundedOrInfeasible under presolve retries with presolve="off"
+    # and recovers the exact Farkas dual ray.
+    infeasible = phx.optim.ConicProgram(
+        None,
+        jnp.zeros(1, dtype=jnp.float64),
+        jnp.asarray([[1.0]], dtype=jnp.float64),
+        jnp.asarray([-1.0], dtype=jnp.float64),
+        phx.optim.NonnegativeCone(1),
+        bounds=phx.optim.Bounds(0.0, jnp.inf),
+    )
+    convex_opts: dict[str, Any] = {}
+    presolve_history: list[str] = []
+
+    def retry_infeasible_provider(model: Any, statuses: Any) -> dict[str, Any]:
+        presolve_history.append(str(convex_opts["presolve"]))
+        if convex_opts["presolve"] == "on":
+            return {"status": statuses.kUnboundedOrInfeasible, "simplex_iters": 1}
+        return {
+            "status": statuses.kInfeasible,
+            "dual_ray": [-1.0],
+            "simplex_iters": 2,
+        }
+
+    _install_fake_highspy(
+        monkeypatch,
+        solution_provider=retry_infeasible_provider,
+        recorded_options=convex_opts,
+    )
+    retried_inf = phx.optim.solve_conic_program(
+        infeasible,
+        policy=phx.optim.ConvexSolvePolicy(phx.optim.HiGHSConvex(presolve=True)),
+    )
+    assert presolve_history == ["on", "off"]
+    assert int(retried_inf.status) == int(phx.optim.ConvexProgramStatus.PRIMAL_INFEASIBLE)
+    assert bool(retried_inf.certificate.dual_ray_valid)
+    assert int(retried_inf.iterations) == 3
+
+    # Convex kUnboundedOrInfeasible under presolve retries and recovers primal ray.
+    unbounded = phx.optim.ConicProgram(
+        None,
+        jnp.asarray([-1.0], dtype=jnp.float64),
+        jnp.zeros((0, 1), dtype=jnp.float64),
+        jnp.zeros((0,), dtype=jnp.float64),
+        phx.optim.NonnegativeCone(0),
+        bounds=phx.optim.Bounds(0.0, jnp.inf),
+    )
+    unb_opts: dict[str, Any] = {}
+
+    def retry_unbounded_provider(model: Any, statuses: Any) -> dict[str, Any]:
+        if unb_opts["presolve"] == "on":
+            return {"status": statuses.kUnboundedOrInfeasible, "simplex_iters": 1}
+        return {
+            "status": statuses.kUnbounded,
+            "primal_ray": [1.0],
+            "simplex_iters": 4,
+        }
+
+    _install_fake_highspy(
+        monkeypatch,
+        solution_provider=retry_unbounded_provider,
+        recorded_options=unb_opts,
+    )
+    retried_unb = phx.optim.solve_conic_program(
+        unbounded,
+        policy=phx.optim.ConvexSolvePolicy(phx.optim.HiGHSConvex(presolve=True)),
+    )
+    assert int(retried_unb.status) == int(phx.optim.ConvexProgramStatus.DUAL_INFEASIBLE)
+    assert bool(retried_unb.certificate.primal_ray_valid)
+    assert int(retried_unb.iterations) == 5
+
+    # MILP: best warm-start selection (single call with lowest objective), -1 node clamp,
+    # and float32 scalar dtype preservation.
+    mip_f32 = phx.optim.MixedIntegerProgram(
+        phx.optim.LinearProgram(
+            jnp.asarray([-2.0, -1.0], dtype=jnp.float32),
+            inequality_matrix=jnp.asarray([[1.0, 1.0]], dtype=jnp.float32),
+            inequality_rhs=jnp.asarray([1.0], dtype=jnp.float32),
+            bounds=phx.optim.Bounds(0.0, 1.0),
+        ),
+        binary_indices=(0, 1),
+    )
+    starts: list[Any] = []
+    _install_fake_highspy(
+        monkeypatch,
+        solution_provider=lambda model, statuses: {
+            "status": statuses.kOptimal,
+            "value_valid": True,
+            "col_value": [1.0, 0.0],
+            "objective": -2.0,
+            "mip_dual_bound": -2.0,
+            "mip_nodes": -1,
+        },
+        recorded_starts=starts,
+    )
+    worse = phx.optim.MixedIntegerCandidate(
+        jnp.asarray([0.0, 1.0], dtype=jnp.float32), source_kind="caller"
+    )
+    better = phx.optim.MixedIntegerCandidate(
+        jnp.asarray([1.0, 0.0], dtype=jnp.float32), source_kind="caller"
+    )
+    infeasible_cand = phx.optim.MixedIntegerCandidate(
+        jnp.asarray([0.5, 0.5], dtype=jnp.float32), source_kind="caller"
+    )
+    f32_result = phx.optim.solve_mixed_integer_program(
+        mip_f32,
+        phx.optim.MixedIntegerSolvePolicy(phx.optim.HiGHSMixedInteger()),
+        candidates=(worse, better, infeasible_cand),
+    )
+    assert int(f32_result.status) == int(phx.optim.MixedIntegerStatus.OPTIMAL)
+    assert int(f32_result.explored_nodes) == 0
+    assert len(starts) == 1
+    np.testing.assert_allclose(starts[0].col_value, [1.0, 0.0])
+    assert int(f32_result.work.candidates_audited) == 4
+    assert int(f32_result.work.candidates_accepted) == 3
+    assert f32_result.primal.dtype == jnp.float32
+    assert f32_result.objective.dtype == jnp.float32
+    assert f32_result.global_lower_bound.dtype == jnp.float32
+    assert f32_result.absolute_gap.dtype == jnp.float32
+    assert f32_result.relative_gap.dtype == jnp.float32
+
+    # MILP failure statuses: INFEASIBLE, UNBOUNDED, WORK_LIMIT, presolve retry, and
+    # unresolved kUnboundedOrInfeasible -> BACKEND_FAILURE with search_complete=False.
+    mip_policy_presolve = phx.optim.MixedIntegerSolvePolicy(
+        phx.optim.HiGHSMixedInteger(presolve=True)
+    )
+    mip_policy_no_presolve = phx.optim.MixedIntegerSolvePolicy(
+        phx.optim.HiGHSMixedInteger(presolve=False)
+    )
+    for status_name, expected_status, expected_complete in (
+        ("kInfeasible", phx.optim.MixedIntegerStatus.INFEASIBLE, True),
+        ("kUnbounded", phx.optim.MixedIntegerStatus.UNBOUNDED, True),
+        ("kTimeLimit", phx.optim.MixedIntegerStatus.WORK_LIMIT, False),
+    ):
+        _install_fake_highspy(
+            monkeypatch,
+            solution_provider=lambda model, statuses, name=status_name: {
+                "status": statuses[name],
+                "value_valid": False,
+                "mip_nodes": -1,
+            },
+        )
+        res = phx.optim.solve_mixed_integer_program(mip_f32, mip_policy_no_presolve)
+        assert int(res.status) == int(expected_status)
+        assert bool(res.certificate.search_complete) is expected_complete
+        assert int(res.explored_nodes) == 0
+        assert not bool(res.feasible)
+
+    # Presolve retry on MILP kUnboundedOrInfeasible resolves to INFEASIBLE.
+    mip_retry_opts: dict[str, Any] = {}
+    mip_retry_history: list[str] = []
+
+    def mip_retry_provider(model: Any, statuses: Any) -> dict[str, Any]:
+        mip_retry_history.append(str(mip_retry_opts["presolve"]))
+        if mip_retry_opts["presolve"] == "on":
+            return {"status": statuses.kUnboundedOrInfeasible, "value_valid": False}
+        return {"status": statuses.kInfeasible, "value_valid": False, "mip_nodes": 0}
+
+    _install_fake_highspy(
+        monkeypatch,
+        solution_provider=mip_retry_provider,
+        recorded_options=mip_retry_opts,
+    )
+    resolved_mip = phx.optim.solve_mixed_integer_program(mip_f32, mip_policy_presolve)
+    assert mip_retry_history == ["on", "off"]
+    assert int(resolved_mip.status) == int(phx.optim.MixedIntegerStatus.INFEASIBLE)
+    assert bool(resolved_mip.certificate.search_complete)
+
+    # Unresolved kUnboundedOrInfeasible maps to BACKEND_FAILURE with search_complete=False.
+    _install_fake_highspy(
+        monkeypatch,
+        solution_provider=lambda model, statuses: {
+            "status": statuses.kUnboundedOrInfeasible,
+            "value_valid": False,
+            "mip_nodes": -1,
+        },
+    )
+    unresolved_mip = phx.optim.solve_mixed_integer_program(mip_f32, mip_policy_presolve)
+    assert int(unresolved_mip.status) == int(phx.optim.MixedIntegerStatus.BACKEND_FAILURE)
+    assert not bool(unresolved_mip.certificate.search_complete)
+    assert not bool(unresolved_mip.feasible)
+
+
+def test_mocked_highs_nonfinite_inputs_sparse_operators_and_batched_conic(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Non-finite convex input is refused before calling HiGHS.
+    nonfinite_models: list[Any] = []
+    _install_fake_highspy(
+        monkeypatch,
+        solution_provider=lambda model, statuses: {
+            "status": statuses.kOptimal,
+            "col_value": [0.0],
+        },
+        recorded_models=nonfinite_models,
+    )
+    bad_lp = phx.optim.ConicProgram(
+        None,
+        jnp.asarray([jnp.nan], dtype=jnp.float64),
+        jnp.asarray([[1.0]], dtype=jnp.float64),
+        jnp.asarray([1.0], dtype=jnp.float64),
+        phx.optim.NonnegativeCone(1),
+        bounds=phx.optim.Bounds(0.0, 1.0),
+    )
+    bad_result = phx.optim.solve_conic_program(
+        bad_lp, policy=phx.optim.ConvexSolvePolicy(phx.optim.HiGHSConvex())
+    )
+    assert nonfinite_models == []
+    assert not bool(bad_result.valid)
+    assert int(bad_result.status) == int(phx.optim.ConvexProgramStatus.NONFINITE_INPUT)
+
+    # Sparse operator constraints and quadratic Hessian pass exact CSC matrices.
+    variables = phx.linalg.ArraySpace((2,), dtype=jnp.float64, space_id="highs-sparse:x")
+    constraints = phx.linalg.ArraySpace(
+        (1,), dtype=jnp.float64, space_id="highs-sparse:c"
+    )
+    sparse_a = phx.sparse.SparseCoordinateOperator(
+        phx.sparse.EdgeRelation(
+            jnp.asarray([0, 1], dtype=jnp.int32),
+            jnp.asarray([0, 0], dtype=jnp.int32),
+            source_size=2,
+            target_size=1,
+        ),
+        jnp.asarray([1.0, 1.0], dtype=jnp.float64),
+        source=variables,
+        target=constraints,
+    )
+    sparse_q = phx.sparse.SparseCoordinateOperator(
+        phx.sparse.EdgeRelation(
+            jnp.asarray([0, 1], dtype=jnp.int32),
+            jnp.asarray([0, 1], dtype=jnp.int32),
+            source_size=2,
+            target_size=2,
+        ),
+        jnp.asarray([2.0, 2.0], dtype=jnp.float64),
+        source=variables,
+        target=variables,
+        properties=phx.linalg.OperatorProperties(
+            self_adjoint=True,
+            positive_semidefinite=True,
+            evidence={
+                "self_adjoint": "construction",
+                "positive_semidefinite": "construction",
+            },
+        ),
+    )
+    sparse_models: list[Any] = []
+    _install_fake_highspy(
+        monkeypatch,
+        solution_provider=lambda model, statuses: {
+            "status": statuses.kOptimal,
+            "col_value": [0.5, 1.5],
+            "row_value": [2.0],
+            "row_dual": [-1.0],
+            "col_dual": [0.0, 0.0],
+            "simplex_iters": 0,
+            "qp_iters": 3,
+        },
+        recorded_models=sparse_models,
+    )
+    sparse_program = phx.optim.ConicProgram(
+        sparse_q,
+        jnp.asarray([-2.0, -4.0], dtype=jnp.float64),
+        sparse_a,
+        jnp.asarray([2.0], dtype=jnp.float64),
+        phx.optim.ZeroCone(1),
+    )
+    sparse_result = phx.optim.solve_conic_program(
+        sparse_program, policy=phx.optim.ConvexSolvePolicy(phx.optim.HiGHSConvex())
+    )
+    assert bool(sparse_result.valid)
+    np.testing.assert_allclose(sparse_result.primal, [0.5, 1.5])
+    assert int(sparse_result.iterations) == 3
+    passed_a = sparse_models[-1].lp_.a_matrix_
+    np.testing.assert_allclose(
+        sp.csc_matrix(
+            (passed_a.value_, passed_a.index_, passed_a.start_), shape=(1, 2)
+        ).toarray(),
+        [[1.0, 1.0]],
+    )
+    passed_h = sparse_models[-1].hessian_
+    np.testing.assert_allclose(
+        sp.csc_matrix(
+            (passed_h.value_, passed_h.index_, passed_h.start_), shape=(2, 2)
+        ).toarray(),
+        [[2.0, 0.0], [0.0, 2.0]],
+    )
+
+    # Batched ConicProgram (batch_shape = (2,)) solves each case independently.
+    batch_program = phx.optim.ConicProgram(
+        None,
+        jnp.asarray([[-1.0, -2.0], [-3.0, -1.0]], dtype=jnp.float64),
+        jnp.asarray([[[1.0, 1.0]], [[1.0, 1.0]]], dtype=jnp.float64),
+        jnp.asarray([[2.0], [4.0]], dtype=jnp.float64),
+        phx.optim.NonnegativeCone(1),
+        bounds=phx.optim.Bounds(0.0, jnp.inf),
+    )
+
+    def batched_provider(model: Any, statuses: Any) -> dict[str, Any]:
+        rhs_val = float(model.lp_.row_upper_[0])
+        if rhs_val < 3.0:
+            return {
+                "status": statuses.kOptimal,
+                "col_value": [0.0, 2.0],
+                "row_value": [2.0],
+                "row_dual": [-2.0],
+                "col_dual": [1.0, 0.0],
+                "simplex_iters": 2,
+            }
+        return {
+            "status": statuses.kOptimal,
+            "col_value": [4.0, 0.0],
+            "row_value": [4.0],
+            "row_dual": [-3.0],
+            "col_dual": [0.0, 2.0],
+            "simplex_iters": 3,
+        }
+
+    _install_fake_highspy(monkeypatch, solution_provider=batched_provider)
+    batch_result = phx.optim.solve_conic_program(
+        batch_program, policy=phx.optim.ConvexSolvePolicy(phx.optim.HiGHSConvex())
+    )
+    assert batch_result.primal.shape == (2, 2)
+    assert np.all(np.asarray(batch_result.valid))
+    np.testing.assert_allclose(batch_result.primal, [[0.0, 2.0], [4.0, 0.0]])
+    np.testing.assert_allclose(batch_result.objective, [-4.0, -12.0])
+    np.testing.assert_array_equal(batch_result.iterations, [2, 3])
+
+
 def test_live_highs_lp_qp_and_milp_when_installed() -> None:
-    pytest.importorskip("highspy")
+    if not phx.backends.highs_availability().available:
+        pytest.skip("highspy is not installed in this environment.")
 
     lp = phx.optim.LinearProgram(
         jnp.asarray([-1.0, -2.0], dtype=jnp.float64),

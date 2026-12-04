@@ -297,6 +297,27 @@ void fill_internal_bg(uint8_t* table_ptr, uint64_t total, uint32_t grid_type,
   }
 }
 
+struct RawRootTile {
+  char raw[32];
+};
+static_assert(sizeof(RawRootTile) == 32 && alignof(RawRootTile) == 1);
+
+inline void read_grid_value(const char* ptr, uint32_t grid_type, double out_val[3]) noexcept {
+  if (grid_type == PHX_MC_NANOVDB_FLOAT32) {
+    out_val[0] = static_cast<double>(read_le<float>(ptr));
+    out_val[1] = 0.0;
+    out_val[2] = 0.0;
+  } else if (grid_type == PHX_MC_NANOVDB_FLOAT64) {
+    out_val[0] = read_le<double>(ptr);
+    out_val[1] = 0.0;
+    out_val[2] = 0.0;
+  } else {
+    out_val[0] = static_cast<double>(read_le<float>(ptr + 0U));
+    out_val[1] = static_cast<double>(read_le<float>(ptr + 4U));
+    out_val[2] = static_cast<double>(read_le<float>(ptr + 8U));
+  }
+}
+
 bool require_buffer_range_u64(uint64_t offset, uint64_t length, uint64_t lower, uint64_t upper,
                               const char* label, std::string& err) {
   uint64_t end = 0;
@@ -362,6 +383,34 @@ int32_t nanovdb_encode(const char* name, int64_t name_length, uint32_t grid_type
   for (std::size_t i = 0; i < leaf_perm.size(); ++i) {
     sorted_leaf_keys[i] = leaf_keys[leaf_perm[i]];
     sorted_leaf_voxels[i] = std::move(leaf_voxel_indices[leaf_perm[i]]);
+  }
+
+  // Deduplicate voxels within each leaf (last-write-wins) while preserving input order of
+  // surviving unique voxels so mVoxelCount and node statistics match the encoded values.
+  std::vector<uint8_t> keep_voxel(static_cast<std::size_t>(voxel_count), uint8_t{0});
+  std::array<int64_t, kLeafTotal> slot_last{};
+  std::vector<int64_t> dedup_leaf;
+  for (std::size_t lf_i = 0; lf_i < sorted_leaf_voxels.size(); ++lf_i) {
+    auto& vidxs = sorted_leaf_voxels[lf_i];
+    slot_last.fill(-1);
+    for (const int64_t idx : vidxs) {
+      const uint32_t fx = static_cast<uint32_t>(coords_i32[idx * 3 + 0] & (kLeafDim - 1));
+      const uint32_t fy = static_cast<uint32_t>(coords_i32[idx * 3 + 1] & (kLeafDim - 1));
+      const uint32_t fz = static_cast<uint32_t>(coords_i32[idx * 3 + 2] & (kLeafDim - 1));
+      slot_last[(fx << 6) | (fy << 3) | fz] = idx;
+    }
+    dedup_leaf.clear();
+    dedup_leaf.reserve(vidxs.size());
+    for (const int64_t idx : vidxs) {
+      const uint32_t fx = static_cast<uint32_t>(coords_i32[idx * 3 + 0] & (kLeafDim - 1));
+      const uint32_t fy = static_cast<uint32_t>(coords_i32[idx * 3 + 1] & (kLeafDim - 1));
+      const uint32_t fz = static_cast<uint32_t>(coords_i32[idx * 3 + 2] & (kLeafDim - 1));
+      if (slot_last[(fx << 6) | (fy << 3) | fz] == idx) {
+        dedup_leaf.push_back(idx);
+        keep_voxel[static_cast<std::size_t>(idx)] = 1;
+      }
+    }
+    vidxs.swap(dedup_leaf);
   }
 
   // 2. Group leaves into 16x16x16 Lower nodes (aligned to 128).
@@ -492,9 +541,14 @@ int32_t nanovdb_encode(const char* name, int64_t name_length, uint32_t grid_type
     w_min[a] = origin[a] + voxel_size[a] * static_cast<double>(idx_min[a]);
     w_max[a] = origin[a] + voxel_size[a] * static_cast<double>(idx_max[a]);
   }
-  std::vector<int64_t> all_indices(static_cast<std::size_t>(voxel_count));
-  for (int64_t i = 0; i < voxel_count; ++i)
-    all_indices[static_cast<std::size_t>(i)] = i;
+  std::vector<int64_t> all_indices;
+  all_indices.reserve(static_cast<std::size_t>(voxel_count));
+  for (int64_t i = 0; i < voxel_count; ++i) {
+    if (keep_voxel[static_cast<std::size_t>(i)] != 0) {
+      all_indices.push_back(i);
+    }
+  }
+  const uint64_t unique_voxel_count = static_cast<uint64_t>(all_indices.size());
   const NodeStats root_stats = compute_stats_for_indices(grid_type, values_raw, all_indices);
 
   // 6. Allocate exact zero-initialized output buffer.
@@ -512,7 +566,7 @@ int32_t nanovdb_encode(const char* name, int64_t name_length, uint32_t grid_type
   write_le(buf, off, grid_size);
   write_le(buf, off, grid_size);
   write_le(buf, off, fnv1a_64(name, name_length));
-  write_le(buf, off, static_cast<uint64_t>(voxel_count));
+  write_le(buf, off, unique_voxel_count);
   write_le(buf, off, grid_type);
   write_le(buf, off, grid_class);
   for (int a = 0; a < 3; ++a)
@@ -603,7 +657,7 @@ int32_t nanovdb_encode(const char* name, int64_t name_length, uint32_t grid_type
   write_le(tree_base, toff, uint32_t{0});
   write_le(tree_base, toff, uint32_t{0});
   write_le(tree_base, toff, uint32_t{0});
-  write_le(tree_base, toff, static_cast<uint64_t>(voxel_count));
+  write_le(tree_base, toff, unique_voxel_count);
 
   // 6f. RootData header + sorted RootTiles
   uint8_t* root_base = tree_base + root_rel;
@@ -1073,6 +1127,10 @@ int32_t nanovdb_sample_voxels(const char* data, int64_t length, int64_t query_co
   }
 
   const uint64_t tile_base = root_abs + layout.root_hdr_bytes;
+  const auto* root_tiles = reinterpret_cast<const RawRootTile*>(data + tile_base);
+  const auto* root_tiles_end = root_tiles + info.root_tile_count;
+  const std::size_t root_tile_val_off = (info.grid_type == PHX_MC_NANOVDB_FLOAT64) ? 24U : 20U;
+
   for (int64_t q = 0; q < query_count; ++q) {
     out_active[q] = 0;
     out_values_3[q * 3 + 0] = bg[0];
@@ -1085,37 +1143,49 @@ int32_t nanovdb_sample_voxels(const char* data, int64_t length, int64_t query_co
     const int32_t z = ijk_i32[q * 3 + 2];
     const uint64_t target_key = coord_to_root_key(x, y, z);
 
-    bool found_upper = false;
-    uint64_t upper_abs = 0;
-    for (uint32_t t = 0; t < info.root_tile_count; ++t) {
-      const char* tp = data + tile_base + static_cast<uint64_t>(t) * 32ULL;
-      const uint64_t t_key = read_le<uint64_t>(tp + 0);
-      const int64_t child_off = read_le<int64_t>(tp + 8);
-      if (t_key == target_key) {
-        if (child_off > 0) {
-          if (!checked_add_u64(root_abs, static_cast<uint64_t>(child_off), upper_abs) ||
-              !require_buffer_range_u64(upper_abs, layout.upper_node_size, data_lower, grid_end,
-                                        "UpperInternalNode", out_err)) {
-            return PHX_MC_INVALID_INPUT;
-          }
-          found_upper = true;
-        }
-        break;
-      }
+    const auto* tile_it = std::lower_bound(root_tiles, root_tiles_end, target_key,
+                                           [](const RawRootTile& tile, uint64_t key) noexcept {
+                                             return read_le<uint64_t>(tile.raw) < key;
+                                           });
+    if (tile_it == root_tiles_end || read_le<uint64_t>(tile_it->raw) != target_key) {
+      continue;
     }
-    if (!found_upper) continue;
+    const int64_t child_off = read_le<int64_t>(tile_it->raw + 8);
+    if (child_off == 0) {
+      // Constant tile at Root level (active if state != 0).
+      const uint32_t tile_state = read_le<uint32_t>(tile_it->raw + 16);
+      out_active[q] = (tile_state != 0U) ? uint8_t{1} : uint8_t{0};
+      read_grid_value(tile_it->raw + root_tile_val_off, info.grid_type, out_values_3 + q * 3);
+      continue;
+    }
+    uint64_t upper_abs = 0;
+    if (child_off < 0 || !checked_add_u64(root_abs, static_cast<uint64_t>(child_off), upper_abs) ||
+        !require_buffer_range_u64(upper_abs, layout.upper_node_size, data_lower, grid_end,
+                                  "UpperInternalNode", out_err)) {
+      if (out_err.empty()) out_err = "Corrupt NanoVDB UpperInternalNode child offset.";
+      return PHX_MC_INVALID_INPUT;
+    }
 
     // Upper lookup
     const uint32_t ux = static_cast<uint32_t>((x >> 7) & (kUpperDim - 1));
     const uint32_t uy = static_cast<uint32_t>((y >> 7) & (kUpperDim - 1));
     const uint32_t uz = static_cast<uint32_t>((z >> 7) & (kUpperDim - 1));
     const uint32_t u_slot = (ux << 10) | (uy << 5) | uz;
+    const uint64_t u_vmask = upper_abs + 32ULL;
     const uint64_t u_cmask = upper_abs + 32ULL + (kUpperTotal / 8ULL);
-    const uint64_t u_word =
-        read_le<uint64_t>(data + u_cmask + static_cast<uint64_t>(u_slot >> 6) * 8ULL);
-    if (((u_word >> (u_slot & 63U)) & 1ULL) == 0ULL) continue;
     const uint64_t u_table =
         upper_abs + 32ULL + 2ULL * (kUpperTotal / 8ULL) + layout.internal_stats_bytes;
+    const uint64_t u_cword =
+        read_le<uint64_t>(data + u_cmask + static_cast<uint64_t>(u_slot >> 6) * 8ULL);
+    if (((u_cword >> (u_slot & 63U)) & 1ULL) == 0ULL) {
+      // Constant tile at Upper level (check valueMask and read table entry value).
+      const uint64_t u_vword =
+          read_le<uint64_t>(data + u_vmask + static_cast<uint64_t>(u_slot >> 6) * 8ULL);
+      out_active[q] = static_cast<uint8_t>((u_vword >> (u_slot & 63U)) & 1ULL);
+      read_grid_value(data + u_table + static_cast<uint64_t>(u_slot) * layout.tile_stride,
+                      info.grid_type, out_values_3 + q * 3);
+      continue;
+    }
     const int64_t lo_rel =
         read_le<int64_t>(data + u_table + static_cast<uint64_t>(u_slot) * layout.tile_stride);
     uint64_t lower_abs = 0;
@@ -1131,12 +1201,21 @@ int32_t nanovdb_sample_voxels(const char* data, int64_t length, int64_t query_co
     const uint32_t ly = static_cast<uint32_t>((y >> 3) & (kLowerDim - 1));
     const uint32_t lz = static_cast<uint32_t>((z >> 3) & (kLowerDim - 1));
     const uint32_t lo_slot = (lx << 8) | (ly << 4) | lz;
+    const uint64_t lo_vmask = lower_abs + 32ULL;
     const uint64_t lo_cmask = lower_abs + 32ULL + (kLowerTotal / 8ULL);
-    const uint64_t lo_word =
-        read_le<uint64_t>(data + lo_cmask + static_cast<uint64_t>(lo_slot >> 6) * 8ULL);
-    if (((lo_word >> (lo_slot & 63U)) & 1ULL) == 0ULL) continue;
     const uint64_t lo_table =
         lower_abs + 32ULL + 2ULL * (kLowerTotal / 8ULL) + layout.internal_stats_bytes;
+    const uint64_t lo_cword =
+        read_le<uint64_t>(data + lo_cmask + static_cast<uint64_t>(lo_slot >> 6) * 8ULL);
+    if (((lo_cword >> (lo_slot & 63U)) & 1ULL) == 0ULL) {
+      // Constant tile at Lower level (check valueMask and read table entry value).
+      const uint64_t lo_vword =
+          read_le<uint64_t>(data + lo_vmask + static_cast<uint64_t>(lo_slot >> 6) * 8ULL);
+      out_active[q] = static_cast<uint8_t>((lo_vword >> (lo_slot & 63U)) & 1ULL);
+      read_grid_value(data + lo_table + static_cast<uint64_t>(lo_slot) * layout.tile_stride,
+                      info.grid_type, out_values_3 + q * 3);
+      continue;
+    }
     const int64_t lf_rel =
         read_le<int64_t>(data + lo_table + static_cast<uint64_t>(lo_slot) * layout.tile_stride);
     uint64_t leaf_abs = 0;
@@ -1158,15 +1237,7 @@ int32_t nanovdb_sample_voxels(const char* data, int64_t length, int64_t query_co
     const uint64_t vals_off = leaf_abs + 16ULL + (kLeafTotal / 8ULL) + layout.leaf_stats_bytes;
     const uint64_t entry_off =
         vals_off + static_cast<uint64_t>(f_slot) * layout.scalar_bytes * layout.channels;
-    if (info.grid_type == PHX_MC_NANOVDB_FLOAT32) {
-      out_values_3[q * 3 + 0] = static_cast<double>(read_le<float>(data + entry_off));
-    } else if (info.grid_type == PHX_MC_NANOVDB_FLOAT64) {
-      out_values_3[q * 3 + 0] = read_le<double>(data + entry_off);
-    } else {
-      out_values_3[q * 3 + 0] = static_cast<double>(read_le<float>(data + entry_off + 0U));
-      out_values_3[q * 3 + 1] = static_cast<double>(read_le<float>(data + entry_off + 4U));
-      out_values_3[q * 3 + 2] = static_cast<double>(read_le<float>(data + entry_off + 8U));
-    }
+    read_grid_value(data + entry_off, info.grid_type, out_values_3 + q * 3);
   }
   return PHX_MC_OK;
 }

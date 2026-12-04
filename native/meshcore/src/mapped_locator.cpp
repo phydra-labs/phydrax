@@ -250,7 +250,7 @@ Interval reference_margin_bounds(int32_t cell_kind, int32_t ref_dim, const doubl
       consider(remesh::subtract({1.0, 1.0}, {lo[d], hi[d]}));
     }
     if (cell_kind == PHX_MC_MAPPED_PYRAMID) {
-      const Interval half_z = {0.5 * lo[2], 0.5 * hi[2]};
+      const Interval half_z = remesh::multiply({0.5, 0.5}, {lo[2], hi[2]});
       for (int32_t d = 0; d < 2; ++d) {
         const Interval xd = {lo[d], hi[d]};
         consider(remesh::subtract(xd, half_z));
@@ -945,8 +945,9 @@ int32_t locate_polynomial(const phx_mc_mapped_locate_request& req,
     return PHX_MC_OK;
   }
   std::vector<std::vector<PairRecord>> per_query(static_cast<std::size_t>(req.query_count));
-  const std::size_t chunk = static_cast<std::size_t>(
-      std::max<int64_t>(1, (req.query_count + req.parallelism * 4 - 1) / (req.parallelism * 4)));
+  const int64_t chunks_target = static_cast<int64_t>(req.parallelism) * 4;
+  const std::size_t chunk =
+      static_cast<std::size_t>(std::max<int64_t>(1, (req.query_count - 1) / chunks_target + 1));
   const int32_t status =
       parallel_for(static_cast<std::size_t>(req.query_count),
                    ParallelRequest{chunk, static_cast<uint32_t>(req.parallelism)},

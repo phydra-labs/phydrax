@@ -1161,41 +1161,70 @@ int32_t edge_wedges(int64_t vertex_count, int64_t face_count, int64_t edge_count
       if (std::fabs(nrm.z) > best) {
         drop_axis = 2;
       }
-      const int ax0 = kProjAxes[static_cast<std::size_t>(drop_axis)][0];
-      const int ax1 = kProjAxes[static_cast<std::size_t>(drop_axis)][1];
-      const std::array<double, 2> base2 = {p0[ax0], p0[ax1]};
-      const std::array<double, 2> tip2 = {p1[ax0], p1[ax1]};
-      const std::array<double, 2> r0_2 = {points[3 * opp[0] + ax0], points[3 * opp[0] + ax1]};
-      const int side0 = orient2d_filtered(base2.data(), tip2.data(), r0_2.data());
-
-      group.resize(w);
-      for (std::size_t k = 0; k < w; ++k) {
-        const int ref = sigma[k];  // sigma[0 * w + k]
-        if (ref > 0) {
-          group[k] = 1;
-        } else if (ref < 0) {
-          group[k] = 3;
-        } else {
-          const std::array<double, 2> rk_2 = {points[3 * opp[k] + ax0], points[3 * opp[k] + ax1]};
-          const int side_k = orient2d_filtered(base2.data(), tip2.data(), rk_2.data());
-          group[k] = (side_k == side0) ? 0 : 2;
-        }
-      }
-
-      key.resize(w);
-      for (std::size_t k = 0; k < w; ++k) {
-        int rank = 0;
-        for (std::size_t a = 0; a < w; ++a) {
-          if (group[a] == group[k] && sigma[a * w + k] > 0) ++rank;
-        }
-        key[k] = group[k] * static_cast<int>(w) + rank;
-      }
-      std::stable_sort(order.begin(), order.end(),
-                       [&](std::size_t a, std::size_t b) { return key[a] < key[b]; });
-      for (std::size_t k = 0; k + 1 < w; ++k) {
-        if (key[order[k]] == key[order[k + 1]]) {
-          certain = false;
+      // Try the largest-normal-component projection first, then fall back to the
+      // remaining coordinate projections in case floating-point cross3 canceled.
+      int ax0 = 0;
+      int ax1 = 0;
+      int side0 = 0;
+      for (int attempt = 0; attempt < 3; ++attempt) {
+        const int cand = (drop_axis + attempt) % 3;
+        const int c0 = kProjAxes[static_cast<std::size_t>(cand)][0];
+        const int c1 = kProjAxes[static_cast<std::size_t>(cand)][1];
+        const std::array<double, 2> b2 = {p0[c0], p0[c1]};
+        const std::array<double, 2> t2 = {p1[c0], p1[c1]};
+        const std::array<double, 2> r2 = {points[3 * opp[0] + c0], points[3 * opp[0] + c1]};
+        const int s = orient2d_filtered(b2.data(), t2.data(), r2.data());
+        if (s != 0) {
+          ax0 = c0;
+          ax1 = c1;
+          side0 = s;
           break;
+        }
+      }
+
+      if (side0 == 0) {
+        // Reference face 0 is collinear with the edge (degenerate): cyclic order is undefined.
+        certain = false;
+      } else {
+        const std::array<double, 2> base2 = {p0[ax0], p0[ax1]};
+        const std::array<double, 2> tip2 = {p1[ax0], p1[ax1]};
+        group.resize(w);
+        for (std::size_t k = 0; k < w; ++k) {
+          const int ref = sigma[k];  // sigma[0 * w + k]
+          if (ref > 0) {
+            group[k] = 1;
+          } else if (ref < 0) {
+            group[k] = 3;
+          } else {
+            const std::array<double, 2> rk_2 = {points[3 * opp[k] + ax0], points[3 * opp[k] + ax1]};
+            const int side_k = orient2d_filtered(base2.data(), tip2.data(), rk_2.data());
+            if (side_k == 0) {
+              // Face k is collinear with the edge (degenerate).
+              certain = false;
+              group[k] = 0;
+            } else {
+              group[k] = (side_k == side0) ? 0 : 2;
+            }
+          }
+        }
+
+        key.resize(w);
+        for (std::size_t k = 0; k < w; ++k) {
+          int rank = 0;
+          for (std::size_t a = 0; a < w; ++a) {
+            if (group[a] == group[k] && sigma[a * w + k] > 0) ++rank;
+          }
+          key[k] = group[k] * static_cast<int>(w) + rank;
+        }
+        std::stable_sort(order.begin(), order.end(),
+                         [&](std::size_t a, std::size_t b) { return key[a] < key[b]; });
+        if (certain) {
+          for (std::size_t k = 0; k + 1 < w; ++k) {
+            if (key[order[k]] == key[order[k + 1]]) {
+              certain = false;
+              break;
+            }
+          }
         }
       }
     }
@@ -1315,6 +1344,7 @@ int32_t vertex_stars(int64_t vertex_count, int64_t face_count, int64_t edge_coun
     for (int64_t k = 0; k < edge_width; ++k) {
       const int64_t f = edge_faces[e * edge_width + k];
       if (f < 0) break;
+      if (f >= face_count) return PHX_MC_INVALID_ARGUMENT;
       if (val == 0) f0 = f;
       if (val == 1) f1 = f;
       ++val;
@@ -1465,14 +1495,28 @@ int32_t shell_nesting(int64_t vertex_count, int64_t face_count, int64_t edge_cou
   for (int64_t i = 0; i < vertex_count * 3; ++i) {
     if (!std::isfinite(points[i])) return PHX_MC_NONFINITE_INPUT;
   }
+  for (int64_t f = 0; f < face_count; ++f) {
+    for (int c = 0; c < 3; ++c) {
+      const int64_t v = faces[3 * f + c];
+      if (v < 0 || v >= vertex_count) return PHX_MC_INVALID_ARGUMENT;
+    }
+    const int64_t l0 = labels[2 * f];
+    const int64_t l1 = labels[2 * f + 1];
+    if (l0 < 0 || l0 >= region_count || l1 < 0 || l1 >= region_count) {
+      return PHX_MC_INVALID_ARGUMENT;
+    }
+  }
+  const int64_t total_sides = 2 * face_count;
   int64_t max_comp = -1;
-  for (int64_t s = 0; s < 2 * face_count; ++s) {
-    if (face_side_components[s] < 0) return PHX_MC_INVALID_ARGUMENT;
+  for (int64_t s = 0; s < total_sides; ++s) {
+    if (face_side_components[s] < 0 || face_side_components[s] >= total_sides) {
+      return PHX_MC_INVALID_ARGUMENT;
+    }
     max_comp = std::max(max_comp, face_side_components[s]);
   }
   const int64_t comp_count = max_comp + 1;
   std::vector<int64_t> first_side(static_cast<std::size_t>(comp_count), -1);
-  for (int64_t s = 0; s < 2 * face_count; ++s) {
+  for (int64_t s = 0; s < total_sides; ++s) {
     const std::size_t cid = static_cast<std::size_t>(face_side_components[s]);
     if (first_side[cid] < 0) first_side[cid] = s;
   }
@@ -2256,6 +2300,32 @@ int32_t restore_volumes(int64_t point_count, int64_t new_face_count, int64_t reg
   if (!std::isfinite(volume_scale) || volume_scale <= 0.0 || !std::isfinite(tolerance) ||
       tolerance < 0.0) {
     return PHX_MC_INVALID_ARGUMENT;
+  }
+  if (!std::isfinite(reference[0]) || !std::isfinite(reference[1]) ||
+      !std::isfinite(reference[2])) {
+    return PHX_MC_NONFINITE_INPUT;
+  }
+  for (int64_t f = 0; f < new_face_count; ++f) {
+    for (int c = 0; c < 3; ++c) {
+      const int64_t v = new_faces[3 * f + c];
+      if (v < 0 || v >= point_count) return PHX_MC_INVALID_ARGUMENT;
+    }
+    const int64_t l0 = new_labels[2 * f];
+    const int64_t l1 = new_labels[2 * f + 1];
+    if (l0 < 0 || l0 >= region_count || l1 < 0 || l1 >= region_count) {
+      return PHX_MC_INVALID_ARGUMENT;
+    }
+  }
+  for (int64_t i = 0; i < active_region_count; ++i) {
+    if (active_regions[i] < 0 || active_regions[i] >= region_count) {
+      return PHX_MC_INVALID_ARGUMENT;
+    }
+  }
+  for (int64_t i = 0; i < core_count; ++i) {
+    if (core_free[i] < 0 || core_free[i] >= point_count) return PHX_MC_INVALID_ARGUMENT;
+  }
+  for (int64_t i = 0; i < ring_count; ++i) {
+    if (ring_free[i] < 0 || ring_free[i] >= point_count) return PHX_MC_INVALID_ARGUMENT;
   }
 
   const Vec3 ref = {reference[0], reference[1], reference[2]};

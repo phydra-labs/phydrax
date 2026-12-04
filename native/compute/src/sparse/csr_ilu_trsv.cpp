@@ -226,6 +226,13 @@ int32_t csr_elim_typed(int64_t batch_count, int64_t size, int64_t factor_nnz, in
     int32_t rejected = 0;
     int32_t dropped = 0;
     Real minimum_pivot = std::numeric_limits<Real>::infinity();
+    bool seen_nonfinite = false;
+    for (int64_t p = 0; p < input_nnz; ++p) {
+      if (!Ops::is_finite(in_vals[p])) {
+        seen_nonfinite = true;
+        break;
+      }
+    }
 
     for (int64_t k = 0; k < size; ++k) {
       const int64_t dpos = diagonal_positions[k];
@@ -238,12 +245,15 @@ int32_t csr_elim_typed(int64_t batch_count, int64_t size, int64_t factor_nnz, in
         Real row_scale = Real{0};
         bool row_has_nan = false;
         for (int64_t p = r_start; p < r_stop; ++p) {
+          if (!Ops::is_finite(values[p])) {
+            seen_nonfinite = true;
+          }
           const Real mag = Ops::abs(values[p]);
           if (std::isnan(mag)) {
             row_has_nan = true;
-            break;
+          } else if (!row_has_nan && mag > row_scale) {
+            row_scale = mag;
           }
-          if (mag > row_scale) row_scale = mag;
         }
         const Real threshold =
             row_has_nan ? std::numeric_limits<Real>::quiet_NaN() : (drop_tol_r * row_scale);
@@ -379,8 +389,9 @@ int32_t csr_elim_typed(int64_t batch_count, int64_t size, int64_t factor_nnz, in
       }
     }
 
-    // Final finiteness check across full factor values.
-    bool all_finite = (status != PHX_SPARSE_FACTOR_NONFINITE);
+    // Final finiteness check across full factor values (never allow pruning to
+    // erase input or intermediate non-finite entries into SUCCESS).
+    bool all_finite = !seen_nonfinite && (status != PHX_SPARSE_FACTOR_NONFINITE);
     if (all_finite) {
       for (int64_t p = 0; p < factor_nnz; ++p) {
         if (!Ops::is_finite(values[p])) {
@@ -408,15 +419,34 @@ void sparse_csr_trsv_split_batch(int64_t batch_count, int64_t size, int64_t nnz,
                                  const T* off_values_all, int64_t off_stride,
                                  const T* safe_diagonal_all, int64_t diag_stride, const T* rhs_all,
                                  int64_t rhs_stride, bool is_upper, T* out_solution_all) {
-  if (batch_count == 0 || size == 0 || nrhs == 0) return;
-  (void)nnz;
+  if (batch_count <= 0 || size <= 0 || nrhs <= 0 || nnz < 0) return;
+  if (size > std::numeric_limits<int64_t>::max() / nrhs) return;
+  const int64_t rhs_elems = size * nrhs;
+  if ((off_stride != 0 && off_stride != nnz) || (diag_stride != 0 && diag_stride != size) ||
+      (rhs_stride != 0 && rhs_stride != rhs_elems)) {
+    return;
+  }
+  if (indptr == nullptr || safe_diagonal_all == nullptr || rhs_all == nullptr ||
+      out_solution_all == nullptr) {
+    return;
+  }
+  if (indptr[0] < 0 || indptr[size] > nnz) return;
+  for (int64_t r = 0; r < size; ++r) {
+    if (indptr[r + 1] < indptr[r]) return;
+  }
+  if (nnz > 0) {
+    if (indices == nullptr || off_values_all == nullptr) return;
+    for (int64_t p = 0; p < nnz; ++p) {
+      if (indices[p] < 0 || indices[p] >= size) return;
+    }
+  }
   std::vector<T> acc(nrhs > 1 ? static_cast<std::size_t>(nrhs) : 0);
 
   for (int64_t b = 0; b < batch_count; ++b) {
     const T* off_values = off_values_all + b * off_stride;
     const T* safe_diag = safe_diagonal_all + b * diag_stride;
     const T* rhs = rhs_all + b * rhs_stride;
-    T* sol = out_solution_all + b * size * nrhs;
+    T* sol = out_solution_all + b * rhs_elems;
 
     if (nrhs == 1) {
       if (!is_upper) {
@@ -510,6 +540,16 @@ int32_t sparse_csr_trsv_impl(int32_t dtype_code, int64_t batch_count, int64_t si
     if (nrhs > 0 && (rhs == nullptr || out_solution == nullptr)) {
       return PHX_COMPUTE_INVALID_ARGUMENT;
     }
+    if (indptr[0] != 0 || indptr[size] > nnz) return PHX_COMPUTE_INVALID_ARGUMENT;
+    for (int64_t r = 0; r < size; ++r) {
+      if (indptr[r + 1] < indptr[r]) return PHX_COMPUTE_INVALID_ARGUMENT;
+      if (!unit_diagonal && (diagonal_positions[r] < -1 || diagonal_positions[r] >= nnz)) {
+        return PHX_COMPUTE_INVALID_ARGUMENT;
+      }
+    }
+    for (int64_t p = 0; p < nnz; ++p) {
+      if (indices[p] < 0 || indices[p] >= size) return PHX_COMPUTE_INVALID_ARGUMENT;
+    }
   }
   switch (dtype_code) {
     case PHX_SPARSE_F32:
@@ -574,6 +614,33 @@ int32_t sparse_csr_elim_impl(
   }
   if (input_nnz > 0 && input_values == nullptr) return PHX_COMPUTE_INVALID_ARGUMENT;
   if (strictly_lower_nnz > 0 && column_positions == nullptr) return PHX_COMPUTE_INVALID_ARGUMENT;
+  if (size > 0) {
+    if (factor_indptr[0] < 0 || factor_indptr[size] > factor_nnz) {
+      return PHX_COMPUTE_INVALID_ARGUMENT;
+    }
+    if (column_offsets[0] < 0 || column_offsets[size] > strictly_lower_nnz) {
+      return PHX_COMPUTE_INVALID_ARGUMENT;
+    }
+    for (int64_t r = 0; r < size; ++r) {
+      if (factor_indptr[r + 1] < factor_indptr[r] || column_offsets[r + 1] < column_offsets[r]) {
+        return PHX_COMPUTE_INVALID_ARGUMENT;
+      }
+      if (diagonal_positions[r] < 0 || diagonal_positions[r] >= factor_nnz) {
+        return PHX_COMPUTE_INVALID_ARGUMENT;
+      }
+    }
+    for (int64_t p = 0; p < factor_nnz; ++p) {
+      if (factor_indices[p] < 0 || factor_indices[p] >= size || factor_rows[p] < 0 ||
+          factor_rows[p] >= size || input_positions[p] < -1 || input_positions[p] >= input_nnz) {
+        return PHX_COMPUTE_INVALID_ARGUMENT;
+      }
+    }
+    for (int64_t ci = 0; ci < strictly_lower_nnz; ++ci) {
+      if (column_positions[ci] < 0 || column_positions[ci] >= factor_nnz) {
+        return PHX_COMPUTE_INVALID_ARGUMENT;
+      }
+    }
+  }
 
   switch (dtype_code) {
     case PHX_SPARSE_F32:

@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 #include "bspline_extract.hpp"
@@ -199,11 +200,81 @@ void test_bernstein_products_and_overflow() {
                                               on.data(), od.data()) == PHX_MC_RANGE_ERROR);
 }
 
+void test_unclamped_many_span_and_validation() {
+  // Unclamped cubic B-spline with 40 spans: f(t) = t (Greville abscissae for uniform knots 0..45)
+  // For uniform knots t_i = i (i = 0..46), control_count = 43, degree = 3,
+  // active domain is [3, 43] (40 spans). Greville abscissa g_i = (t_{i+1}+t_{i+2}+t_{i+3})/3 = i+2.
+  // Setting P_i = i + 2 reproduces f(t) = t identically on every span [s+3, s+4],
+  // so Bernstein controls on [a, a+1] must be [a, a + 1/3, a + 2/3, a + 1]!
+  const int64_t control_count = 43;
+  const int32_t degree = 3;
+  std::vector<double> knots(static_cast<std::size_t>(control_count + degree + 1));
+  for (std::size_t i = 0; i < knots.size(); ++i)
+    knots[i] = static_cast<double>(i);
+  std::vector<double> controls(static_cast<std::size_t>(control_count));
+  for (int64_t i = 0; i < control_count; ++i)
+    controls[static_cast<std::size_t>(i)] = static_cast<double>(i + 2);
+
+  int64_t span_count = 0;
+  PHX_CHECK(phx_mc_bspline_bezier_extract_f64(control_count, 1, degree, knots.data(),
+                                              controls.data(), 0, &span_count, nullptr,
+                                              nullptr) == PHX_MC_CAPACITY_EXCEEDED);
+  PHX_CHECK(span_count == 40);
+
+  std::vector<double> pieces(static_cast<std::size_t>(span_count * (degree + 1)));
+  std::vector<double> bounds(static_cast<std::size_t>(span_count * 2));
+  PHX_CHECK(phx_mc_bspline_bezier_extract_f64(control_count, 1, degree, knots.data(),
+                                              controls.data(), span_count, &span_count,
+                                              pieces.data(), bounds.data()) == PHX_MC_OK);
+  std::vector<double> lo_pieces(pieces.size());
+  std::vector<double> hi_pieces(pieces.size());
+  std::vector<double> iv_bounds(bounds.size());
+  int64_t iv_spans = 0;
+  PHX_CHECK(phx_mc_bspline_bezier_extract_interval(control_count, 1, degree, knots.data(),
+                                                   controls.data(), controls.data(), span_count,
+                                                   &iv_spans, lo_pieces.data(), hi_pieces.data(),
+                                                   iv_bounds.data()) == PHX_MC_OK);
+  PHX_CHECK(iv_spans == 40);
+  for (int64_t s = 0; s < span_count; ++s) {
+    const double a = static_cast<double>(s + 3);
+    PHX_CHECK(bounds[static_cast<std::size_t>(2 * s)] == a);
+    PHX_CHECK(bounds[static_cast<std::size_t>(2 * s + 1)] == a + 1.0);
+    for (int32_t j = 0; j <= degree; ++j) {
+      const double expected = a + static_cast<double>(j) / 3.0;
+      const std::size_t idx = static_cast<std::size_t>(s * (degree + 1) + j);
+      PHX_CHECK(std::fabs(pieces[idx] - expected) < 1e-12);
+      PHX_CHECK(lo_pieces[idx] <= expected + 1e-15);
+      PHX_CHECK(hi_pieces[idx] >= expected - 1e-15);
+    }
+  }
+
+  // Non-finite control point must be rejected in bezier_extract_f64.
+  std::vector<double> bad_controls = controls;
+  bad_controls[5] = std::numeric_limits<double>::quiet_NaN();
+  PHX_CHECK(phx_mc_bspline_bezier_extract_f64(
+                control_count, 1, degree, knots.data(), bad_controls.data(), span_count,
+                &span_count, pieces.data(), bounds.data()) == PHX_MC_NONFINITE_INPUT);
+
+  // Non-monotonic knots must be rejected in basis_extract_exact.
+  const std::vector<std::pair<int64_t, int64_t>> bad_knots = {
+      {0, 1}, {1, 1}, {3, 1}, {2, 1}, {4, 1}, {5, 1},
+  };
+  std::vector<uint8_t> bk_n, bk_d, lo_n, lo_d, hi_n, hi_d;
+  pack_rats<4>(bad_knots, bk_n, bk_d);
+  pack_rats<4>({{1, 1}}, lo_n, lo_d);
+  pack_rats<4>({{2, 1}}, hi_n, hi_d);
+  std::vector<uint8_t> b_n(3 * 32, 0), b_d(3 * 32, 0);
+  PHX_CHECK(phx_mc_bspline_basis_extract_exact(6, 2, 1, 4, bk_n.data(), bk_d.data(), lo_n.data(),
+                                               lo_d.data(), hi_n.data(), hi_d.data(), b_n.data(),
+                                               b_d.data()) == PHX_MC_INVALID_INPUT);
+}
+
 }  // namespace
 
 int main() {
   test_bezier_extract_f64_and_interval();
   test_span_and_basis_extract_exact();
   test_bernstein_products_and_overflow();
+  test_unclamped_many_span_and_validation();
   return 0;
 }

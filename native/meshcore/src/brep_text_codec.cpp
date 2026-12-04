@@ -226,12 +226,9 @@ class BrepScanner {
       }
     }
     double val = 0.0;
-    if (!detail::parse_double_strict_ascii(data_ + tok_start, data_ + p, val)) {
-      pos_ = p;
-      return fail_malformed(label_ + ".number must be finite");
-    }
-    if (!std::isfinite(val)) {
-      pos_ = p;
+    if (!detail::parse_double_strict_ascii(data_ + tok_start, data_ + p, val) ||
+        !std::isfinite(val)) {
+      pos_ = tok_start;
       return fail_malformed(label_ + ".number must be finite");
     }
     pos_ = p;
@@ -1167,10 +1164,15 @@ int32_t serialize_brep_text(const phx_mc_brep_text_serialize_request& req, std::
     return PHX_MC_INVALID_ARGUMENT;
   }
   if (req.record_child_offsets[0] != 0) return PHX_MC_INVALID_INPUT;
+  for (int64_t i = 0; i < req.record_count; ++i) {
+    if (req.record_child_offsets[i + 1] < req.record_child_offsets[i]) {
+      return PHX_MC_INVALID_INPUT;
+    }
+  }
   const int64_t total_children = req.record_child_offsets[req.record_count];
-  if (total_children < 0 || (total_children > 0 && (req.child_orientations == nullptr ||
-                                                    req.child_record_indices == nullptr ||
-                                                    req.child_locations == nullptr))) {
+  if (total_children > 0 &&
+      (req.child_orientations == nullptr || req.child_record_indices == nullptr ||
+       req.child_locations == nullptr)) {
     return PHX_MC_INVALID_ARGUMENT;
   }
 

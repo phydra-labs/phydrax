@@ -21,6 +21,7 @@ from ._runtime import (
     compute_available,
     ComputeLibrary,
     ComputeStatus,
+    ComputeUnavailableError,
     register_signatures,
 )
 
@@ -208,29 +209,14 @@ _TDA_SIGNATURES: dict[str, tuple[Any, tuple[Any, ...]]] = {
 register_signatures(_TDA_SIGNATURES)
 
 
-def _fn(library: ComputeLibrary, name: str, /) -> Any:
-    """Resolve a TDA C ABI symbol, lazily binding if the library predated import."""
-    functions: Any = library._functions
-    existing = functions.get(name)
-    if existing is not None:
-        return existing
-    restype, argtypes = _TDA_SIGNATURES[name]
-    function: Any = library._library[name]
-    function.restype = restype
-    function.argtypes = argtypes
-    functions[name] = function
-    return function
-
-
 def tda_compute_available() -> bool:
     """Whether the native compute library is loaded and exports the TDA ABI."""
     if not compute_available():
         return False
     library = _load_library()
-    # ctypes reports an unresolved C symbol only as AttributeError.
     try:
-        _fn(library, "phx_compute_tda_reduce_columns")
-    except AttributeError:
+        _ = library["phx_compute_tda_reduce_columns"]
+    except ComputeUnavailableError:
         return False
     return True
 
@@ -260,6 +246,98 @@ class TdaReductionOutput(NamedTuple):
     zero_cols: npt.NDArray[np.int32] | None
 
 
+def _empty_tda_reduction_output(
+    status: ComputeStatus,
+    stats: _TdaReductionStats,
+    *,
+    exceeded_limit: int,
+) -> TdaReductionOutput:
+    return TdaReductionOutput(
+        status=status,
+        operations=stats.operations,
+        peak_entries=stats.peak_entries,
+        representative_entries=stats.representative_entries,
+        exceeded_limit=exceeded_limit,
+        pivot_count=stats.pivot_count,
+        zero_count=stats.zero_count,
+        reduced_offsets=None,
+        reduced_rows=None,
+        reduced_vals=None,
+        transform_offsets=None,
+        transform_rows=None,
+        transform_vals=None,
+        pivot_rows=None,
+        pivot_cols=None,
+        zero_cols=None,
+    )
+
+
+def _copy_tda_reduction_result(
+    library: ComputeLibrary,
+    handle: _P,
+    num_cols: int,
+    stats: _TdaReductionStats,
+    *,
+    track_transformations: bool,
+) -> TdaReductionOutput:
+    try:
+        r_offsets = np.empty((num_cols + 1,), dtype=np.int64)
+        r_rows = np.empty((stats.reduced_nnz,), dtype=np.int32)
+        r_vals = np.empty((stats.reduced_nnz,), dtype=np.int64)
+        t_offsets = (
+            np.empty((num_cols + 1,), dtype=np.int64) if track_transformations else None
+        )
+        t_rows = (
+            np.empty((stats.transform_nnz,), dtype=np.int32)
+            if track_transformations
+            else None
+        )
+        t_vals = (
+            np.empty((stats.transform_nnz,), dtype=np.int64)
+            if track_transformations
+            else None
+        )
+        p_rows = np.empty((stats.pivot_count,), dtype=np.int32)
+        p_cols = np.empty((stats.pivot_count,), dtype=np.int32)
+        z_cols = np.empty((stats.zero_count,), dtype=np.int32)
+
+        copy_status = library["phx_compute_tda_reduction_copy"](
+            handle,
+            r_offsets.ctypes.data,
+            _ptr(r_rows),
+            _ptr(r_vals),
+            0 if t_offsets is None else t_offsets.ctypes.data,
+            0 if t_rows is None else _ptr(t_rows),
+            0 if t_vals is None else _ptr(t_vals),
+            _ptr(p_rows),
+            _ptr(p_cols),
+            _ptr(z_cols),
+        )
+        _raise_for_call(copy_status, "tda_reduction_copy")
+    finally:
+        if handle.value:
+            library["phx_compute_tda_reduction_free"](handle)
+
+    return TdaReductionOutput(
+        status=ComputeStatus.OK,
+        operations=stats.operations,
+        peak_entries=stats.peak_entries,
+        representative_entries=stats.representative_entries,
+        exceeded_limit=0,
+        pivot_count=stats.pivot_count,
+        zero_count=stats.zero_count,
+        reduced_offsets=r_offsets,
+        reduced_rows=r_rows,
+        reduced_vals=r_vals,
+        transform_offsets=t_offsets,
+        transform_rows=t_rows,
+        transform_vals=t_vals,
+        pivot_rows=p_rows,
+        pivot_cols=p_cols,
+        zero_cols=z_cols,
+    )
+
+
 def tda_reduce_columns(
     num_rows: int,
     num_cols: int,
@@ -285,16 +363,14 @@ def tda_reduce_columns(
     rows_c = np.ascontiguousarray(row_indices, dtype=np.int32)
     vals_c = np.ascontiguousarray(values, dtype=np.int64)
     deg_c = (
-        None
-        if col_degrees is None
-        else np.ascontiguousarray(col_degrees, dtype=np.int32)
+        None if col_degrees is None else np.ascontiguousarray(col_degrees, dtype=np.int32)
     )
 
     stats = _TdaReductionStats()
     handle = _P(0)
     handle_arg = None if rank_only else ctypes.byref(handle)
 
-    raw_status = _fn(library, "phx_compute_tda_reduce_columns")(
+    raw_status = library["phx_compute_tda_reduce_columns"](
         num_rows,
         num_cols,
         offsets_c.ctypes.data,
@@ -316,105 +392,22 @@ def tda_reduce_columns(
     status = ComputeStatus(raw_status)
     if status is ComputeStatus.CAPACITY_EXCEEDED:
         if handle.value:
-            _fn(library, "phx_compute_tda_reduction_free")(handle)
-        return TdaReductionOutput(
-            status=status,
-            operations=stats.operations,
-            peak_entries=stats.peak_entries,
-            representative_entries=stats.representative_entries,
-            exceeded_limit=stats.exceeded_limit,
-            pivot_count=stats.pivot_count,
-            zero_count=stats.zero_count,
-            reduced_offsets=None,
-            reduced_rows=None,
-            reduced_vals=None,
-            transform_offsets=None,
-            transform_rows=None,
-            transform_vals=None,
-            pivot_rows=None,
-            pivot_cols=None,
-            zero_cols=None,
+            library["phx_compute_tda_reduction_free"](handle)
+        return _empty_tda_reduction_output(
+            status, stats, exceeded_limit=stats.exceeded_limit
         )
     if status is not ComputeStatus.OK:
         if handle.value:
-            _fn(library, "phx_compute_tda_reduction_free")(handle)
+            library["phx_compute_tda_reduction_free"](handle)
         _raise_for_call(raw_status, "tda_reduce_columns")
-
     if rank_only:
-        return TdaReductionOutput(
-            status=status,
-            operations=stats.operations,
-            peak_entries=stats.peak_entries,
-            representative_entries=stats.representative_entries,
-            exceeded_limit=0,
-            pivot_count=stats.pivot_count,
-            zero_count=stats.zero_count,
-            reduced_offsets=None,
-            reduced_rows=None,
-            reduced_vals=None,
-            transform_offsets=None,
-            transform_rows=None,
-            transform_vals=None,
-            pivot_rows=None,
-            pivot_cols=None,
-            zero_cols=None,
-        )
-
-    try:
-        r_offsets = np.empty((num_cols + 1,), dtype=np.int64)
-        r_rows = np.empty((stats.reduced_nnz,), dtype=np.int32)
-        r_vals = np.empty((stats.reduced_nnz,), dtype=np.int64)
-        t_offsets = (
-            np.empty((num_cols + 1,), dtype=np.int64) if track_transformations else None
-        )
-        t_rows = (
-            np.empty((stats.transform_nnz,), dtype=np.int32)
-            if track_transformations
-            else None
-        )
-        t_vals = (
-            np.empty((stats.transform_nnz,), dtype=np.int64)
-            if track_transformations
-            else None
-        )
-        p_rows = np.empty((stats.pivot_count,), dtype=np.int32)
-        p_cols = np.empty((stats.pivot_count,), dtype=np.int32)
-        z_cols = np.empty((stats.zero_count,), dtype=np.int32)
-
-        copy_status = _fn(library, "phx_compute_tda_reduction_copy")(
-            handle,
-            r_offsets.ctypes.data,
-            _ptr(r_rows),
-            _ptr(r_vals),
-            0 if t_offsets is None else t_offsets.ctypes.data,
-            0 if t_rows is None else _ptr(t_rows),
-            0 if t_vals is None else _ptr(t_vals),
-            _ptr(p_rows),
-            _ptr(p_cols),
-            _ptr(z_cols),
-        )
-        _raise_for_call(copy_status, "tda_reduction_copy")
-    finally:
-        if handle.value:
-            _fn(library, "phx_compute_tda_reduction_free")(handle)
-
-    return TdaReductionOutput(
-        status=status,
-        operations=stats.operations,
-        peak_entries=stats.peak_entries,
-        representative_entries=stats.representative_entries,
-        exceeded_limit=0,
-        pivot_count=stats.pivot_count,
-        zero_count=stats.zero_count,
-        reduced_offsets=r_offsets,
-        reduced_rows=r_rows,
-        reduced_vals=r_vals,
-        transform_offsets=t_offsets,
-        transform_rows=t_rows,
-        transform_vals=t_vals,
-        pivot_rows=p_rows,
-        pivot_cols=p_cols,
-        zero_cols=z_cols,
+        return _empty_tda_reduction_output(status, stats, exceeded_limit=0)
+    return _copy_tda_reduction_result(
+        library,
+        handle,
+        num_cols,
+        stats,
+        track_transformations=track_transformations,
     )
 
 
@@ -457,7 +450,7 @@ def tda_h0_union_find(
     finite_u8 = np.empty((nv,), dtype=np.uint8)
     out_count = _I64(0)
 
-    status = _fn(library, "phx_compute_tda_h0_union_find")(
+    status = library["phx_compute_tda_h0_union_find"](
         nv,
         inv_c.shape[0],
         ev_c.shape[0],
@@ -516,7 +509,7 @@ def tda_morse_cancel_unit(
     out_nnz = _I64(0)
     handle = _P(0)
 
-    raw_status = _fn(library, "phx_compute_tda_morse_cancel_unit")(
+    raw_status = library["phx_compute_tda_morse_cancel_unit"](
         num_rows,
         num_cols,
         rows_c.shape[0],
@@ -539,11 +532,11 @@ def tda_morse_cancel_unit(
         ComputeStatus.CAPACITY_EXCEEDED,
     ):
         if handle.value:
-            _fn(library, "phx_compute_tda_morse_free")(handle)
+            library["phx_compute_tda_morse_free"](handle)
         return status, 0, empty_i32, empty_i32, empty_i64
     if status is not ComputeStatus.OK:
         if handle.value:
-            _fn(library, "phx_compute_tda_morse_free")(handle)
+            library["phx_compute_tda_morse_free"](handle)
         _raise_for_call(raw_status, "tda_morse_cancel_unit")
 
     try:
@@ -551,13 +544,13 @@ def tda_morse_cancel_unit(
         out_r = np.empty((nnz,), dtype=np.int32)
         out_c = np.empty((nnz,), dtype=np.int32)
         out_v = np.empty((nnz,), dtype=np.int64)
-        copy_status = _fn(library, "phx_compute_tda_morse_copy")(
+        copy_status = library["phx_compute_tda_morse_copy"](
             handle, _ptr(out_r), _ptr(out_c), _ptr(out_v)
         )
         _raise_for_call(copy_status, "tda_morse_copy")
     finally:
         if handle.value:
-            _fn(library, "phx_compute_tda_morse_free")(handle)
+            library["phx_compute_tda_morse_free"](handle)
     return status, pivot.value, out_r, out_c, out_v
 
 
@@ -573,7 +566,7 @@ def tda_fp_matmul(
     m, k = a.shape
     _, n = b.shape
     out = np.empty((m, n), dtype=np.int64)
-    status = _fn(library, "phx_compute_tda_fp_matmul_inv")(
+    status = library["phx_compute_tda_fp_matmul_inv"](
         0, m, k, n, _ptr(a), _ptr(b), modulus, _ptr(out)
     )
     _raise_for_call(status, "tda_fp_matmul")
@@ -589,7 +582,7 @@ def tda_fp_inverse(
     a = np.ascontiguousarray(matrix, dtype=np.int64)
     n = a.shape[0]
     out = np.empty((n, n), dtype=np.int64)
-    raw_status = _fn(library, "phx_compute_tda_fp_matmul_inv")(
+    raw_status = library["phx_compute_tda_fp_matmul_inv"](
         1, n, n, n, _ptr(a), 0, modulus, _ptr(out)
     )
     status = ComputeStatus(raw_status)
@@ -612,7 +605,7 @@ def tda_fp_rank(
     out_rank = _I64(0)
     rref = np.empty((rows, cols), dtype=np.int64) if return_rref else None
     pivots = np.empty((min(rows, cols),), dtype=np.int32) if return_rref else None
-    status = _fn(library, "phx_compute_tda_fp_rank")(
+    status = library["phx_compute_tda_fp_rank"](
         rows,
         cols,
         _ptr(a),
@@ -638,7 +631,7 @@ def _tda_complex_call(
     cloud = np.ascontiguousarray(points, dtype=np.float64)
     summary = _TdaComplexSummary()
     handle = _P(0)
-    raw_status = _fn(library, symbol)(
+    raw_status = library[symbol](
         cloud.shape[0],
         cloud.shape[1],
         _ptr(cloud),
@@ -658,11 +651,11 @@ def _tda_complex_call(
         ComputeStatus.INVALID_INPUT,
     ):
         if handle.value:
-            _fn(library, "phx_compute_tda_complex_free")(handle)
+            library["phx_compute_tda_complex_free"](handle)
         return status, (), empty_margins
     if status is not ComputeStatus.OK:
         if handle.value:
-            _fn(library, "phx_compute_tda_complex_free")(handle)
+            library["phx_compute_tda_complex_free"](handle)
         _raise_for_call(raw_status, symbol)
 
     try:
@@ -672,13 +665,13 @@ def _tda_complex_call(
         counts = np.empty((nlevels,), dtype=np.int64)
         packed = np.empty((summary.total_vertices_packed,), dtype=np.int32)
         margins = np.empty((summary.total_simplices,), dtype=np.float64)
-        copy_status = _fn(library, "phx_compute_tda_complex_copy")(
+        copy_status = library["phx_compute_tda_complex_copy"](
             handle, _ptr(counts), _ptr(packed), _ptr(margins)
         )
         _raise_for_call(copy_status, "tda_complex_copy")
     finally:
         if handle.value:
-            _fn(library, "phx_compute_tda_complex_free")(handle)
+            library["phx_compute_tda_complex_free"](handle)
 
     levels: list[npt.NDArray[np.int32]] = []
     offset = 0
@@ -752,7 +745,7 @@ def tda_bottleneck_distance(
     assignment = np.empty((total,), dtype=np.int32)
     out_dist = _F64(0.0)
     out_valid = _U8(0)
-    status = _fn(library, "phx_compute_tda_bottleneck_distance")(
+    status = library["phx_compute_tda_bottleneck_distance"](
         sd.shape[0],
         _ptr(sd),
         _ptr(sb),
@@ -799,7 +792,7 @@ def tda_wasserstein_distance(
     assignment = np.empty((total,), dtype=np.int32)
     out_dist = _F64(0.0)
     out_valid = _U8(0)
-    status = _fn(library, "phx_compute_tda_wasserstein_distance")(
+    status = library["phx_compute_tda_wasserstein_distance"](
         sd.shape[0],
         _ptr(sd),
         _ptr(sb),

@@ -43,7 +43,6 @@ struct phx_pgm_elim_result {
 namespace {
 
 using phx::compute::addressable;
-using phx::compute::checked_mul_size;
 using phx::compute::flat_hash_combine;
 using phx::compute::flat_hash_mix64;
 using phx::compute::FlatHash;
@@ -536,24 +535,37 @@ int32_t ein_greedy_ssa_impl(int64_t num_inputs, int64_t num_labels, const int64_
                      [&](std::size_t dim) { dim_to_kids[dim].erase(kid2); });
 
     ssa_path.emplace_back(id1, id2);
-    int64_t fp12 = 0;
-    const int32_t kid12 = intern_key(k12, fp12);
-    if (kid12 < 0) return PHX_COMPUTE_RANGE_ERROR;
-    const auto new_id = static_cast<int32_t>(ssa_to_key_id.size());
-    ssa_to_key_id.push_back(kid12);
+    int64_t fp_active = 0;
+    int32_t active_kid = intern_key(k12, fp_active);
+    if (active_kid < 0) return PHX_COMPUTE_RANGE_ERROR;
+    int32_t active_id = static_cast<int32_t>(ssa_to_key_id.size());
+    ssa_to_key_id.push_back(active_kid);
+    Key active_key = k12;
 
-    const int32_t existing_id = key_ssa_id[static_cast<std::size_t>(kid12)];
-    int32_t active_id = new_id;
-    if (existing_id >= 0) {
-      ssa_path.emplace_back(std::min(existing_id, new_id), std::max(existing_id, new_id));
+    while (key_ssa_id[static_cast<std::size_t>(active_kid)] >= 0) {
+      const int32_t existing_id = key_ssa_id[static_cast<std::size_t>(active_kid)];
+      key_ssa_id[static_cast<std::size_t>(active_kid)] = -1;
+      ops.for_each_bit(ops.bit_andnot(active_key, effective_output),
+                       [&](std::size_t dim) { dim_to_kids[dim].erase(active_kid); });
+      ssa_path.emplace_back(std::min(existing_id, active_id), std::max(existing_id, active_id));
+
+      // Strip contracted indices that no longer appear in any other remaining tensor.
+      Key folded = ops.bit_and(active_key, effective_output);
+      ops.for_each_bit(ops.bit_andnot(active_key, effective_output), [&](std::size_t dim) {
+        if (!dim_to_kids[dim].empty()) {
+          ops.set_bit(folded, dim);
+        }
+      });
+      active_key = folded;
+      active_kid = intern_key(active_key, fp_active);
+      if (active_kid < 0) return PHX_COMPUTE_RANGE_ERROR;
       active_id = static_cast<int32_t>(ssa_to_key_id.size());
-      ssa_to_key_id.push_back(kid12);
-      key_ssa_id[static_cast<std::size_t>(kid12)] = active_id;
-    } else {
-      key_ssa_id[static_cast<std::size_t>(kid12)] = active_id;
-      ops.for_each_bit(ops.bit_andnot(k12, effective_output),
-                       [&](std::size_t dim) { dim_to_kids[dim].insert(kid12); });
+      ssa_to_key_id.push_back(active_kid);
     }
+
+    key_ssa_id[static_cast<std::size_t>(active_kid)] = active_id;
+    ops.for_each_bit(ops.bit_andnot(active_key, effective_output),
+                     [&](std::size_t dim) { dim_to_kids[dim].insert(active_kid); });
 
     // Update ref2 / ref3 for all non-output dimensions touched by k1 | k2.
     ops.for_each_bit(ops.bit_andnot(either, effective_output), [&](std::size_t dim) {
@@ -570,7 +582,7 @@ int32_t ein_greedy_ssa_impl(int64_t num_inputs, int64_t num_labels, const int64_
       }
     });
 
-    const int32_t st = push_best_neighbor(kid12, active_id, -1);
+    const int32_t st = push_best_neighbor(active_kid, active_id, -1);
     if (st != PHX_COMPUTE_OK) return st;
   }
 
@@ -745,12 +757,15 @@ int32_t ein_optimal_dp_u64(int64_t num_inputs, int64_t num_labels, const int64_t
 
   // Check if all label sizes multiply within int64 without overflow (enables branchless byte LUT).
   bool fast_lut = true;
+  uint64_t zero_mask = 0ULL;
   int64_t full_prod = 1;
   for (int64_t l = 0; l < num_labels; ++l) {
-    if (label_sizes[l] == 0) continue;
+    if (label_sizes[l] == 0) {
+      zero_mask |= (1ULL << static_cast<unsigned>(l));
+      continue;
+    }
     if (!checked_mul_i64(full_prod, label_sizes[l], full_prod)) {
       fast_lut = false;
-      break;
     }
   }
   int64_t byte_lut[8][256];
@@ -767,6 +782,10 @@ int32_t ein_optimal_dp_u64(int64_t num_inputs, int64_t num_labels, const int64_t
   }
 
   auto size_of_mask = [&](uint64_t mask, int64_t& sz) noexcept -> bool {
+    if ((mask & zero_mask) != 0ULL) {
+      sz = 0;
+      return true;
+    }
     if (fast_lut) {
       int64_t prod = byte_lut[0][mask & 0xFFU];
       uint64_t rem = mask >> 8U;
@@ -860,10 +879,10 @@ int32_t ein_optimal_dp_u64(int64_t num_inputs, int64_t num_labels, const int64_t
           const uint64_t either = l1 | n2.legs;
           const uint64_t merged_legs = legs_of(merged);
           int64_t sz = 0;
-          if (!size_of_mask(either, sz)) return PHX_COMPUTE_RANGE_ERROR;
+          if (!size_of_mask(either, sz)) continue;
           int64_t step_flops = sz;
           if (either != merged_legs) {
-            if (!checked_mul_i64(sz, 2LL, step_flops)) return PHX_COMPUTE_RANGE_ERROR;
+            if (!checked_mul_i64(sz, 2LL, step_flops)) continue;
           }
           int64_t total_cost = 0;
           if (!checked_add_i64(base_cost, step_flops, total_cost)) continue;
@@ -936,8 +955,20 @@ struct BinaryTreeNode {
   int32_t leaf_input = -1;
 };
 
+inline double log2_add(double a, double b) noexcept {
+  constexpr double kNegInf = -std::numeric_limits<double>::infinity();
+  constexpr double kInvLn2 = 1.44269504088896340735992468100189214;
+  if (a == kNegInf) return b;
+  if (b == kNegInf) return a;
+  if (std::isinf(a) || std::isinf(b)) return std::numeric_limits<double>::infinity();
+  if (a < b) std::swap(a, b);
+  const double diff = b - a;
+  if (diff < -60.0) return a;
+  return a + std::log1p(std::exp2(diff)) * kInvLn2;
+}
+
 struct TreeMetrics {
-  double total_flops = 0.0;
+  double total_log2_flops = -std::numeric_limits<double>::infinity();
   double max_log2_size = 0.0;
 };
 
@@ -952,10 +983,12 @@ struct HyperNet {
 
 void compute_tree_legs_and_metrics(const HyperNet& net, const std::vector<BinaryTreeNode>& nodes,
                                    int32_t root, std::vector<std::vector<int32_t>>& node_legs,
-                                   std::vector<double>& node_step_flops, TreeMetrics& metrics) {
+                                   std::vector<double>& node_step_log2_flops,
+                                   TreeMetrics& metrics) {
+  constexpr double kNegInf = -std::numeric_limits<double>::infinity();
   node_legs.assign(nodes.size(), {});
-  node_step_flops.assign(nodes.size(), 0.0);
-  metrics.total_flops = 0.0;
+  node_step_log2_flops.assign(nodes.size(), kNegInf);
+  metrics.total_log2_flops = kNegInf;
   metrics.max_log2_size = 0.0;
 
   // Count how many leaves in each subtree contain each label? Simpler: track remaining occurrences
@@ -1033,9 +1066,9 @@ void compute_tree_legs_and_metrics(const HyperNet& net, const std::vector<Binary
       }
     }
     const bool removed = out_legs.size() < either.size();
-    const double step_f = std::exp2(either_log2) * (removed ? 2.0 : 1.0);
-    node_step_flops[static_cast<std::size_t>(u)] = step_f;
-    metrics.total_flops += step_f;
+    const double step_log2_f = either_log2 + (removed ? 1.0 : 0.0);
+    node_step_log2_flops[static_cast<std::size_t>(u)] = step_log2_f;
+    metrics.total_log2_flops = log2_add(metrics.total_log2_flops, step_log2_f);
     metrics.max_log2_size = std::max(metrics.max_log2_size, out_log2);
 
     // Free child count tables early to keep peak memory small.
@@ -1111,11 +1144,12 @@ int32_t optimal_small_subtree(const std::vector<int32_t>& leaf_nodes,
     }
   }
 
+  constexpr double kNegInf = -std::numeric_limits<double>::infinity();
   std::vector<double> dp_cost(total_masks, std::numeric_limits<double>::infinity());
   std::vector<uint32_t> dp_left(total_masks, 0U);
   std::vector<uint32_t> dp_right(total_masks, 0U);
   for (int32_t i = 0; i < k; ++i) {
-    dp_cost[1U << static_cast<unsigned>(i)] = 0.0;
+    dp_cost[1U << static_cast<unsigned>(i)] = kNegInf;
   }
 
   for (uint32_t s = 1; s < total_masks; ++s) {
@@ -1135,9 +1169,9 @@ int32_t optimal_small_subtree(const std::vector<int32_t>& leaf_nodes,
           tmp &= (tmp - 1ULL);
         }
       }
-      const double step_f = std::exp2(either_l2) * (removed ? 2.0 : 1.0);
-      const double cand = dp_cost[s1] + dp_cost[s2] + step_f;
-      if (cand < dp_cost[s]) {
+      const double step_log2_f = either_l2 + (removed ? 1.0 : 0.0);
+      const double cand = log2_add(log2_add(dp_cost[s1], dp_cost[s2]), step_log2_f);
+      if (dp_left[s] == 0U || cand < dp_cost[s]) {
         dp_cost[s] = cand;
         dp_left[s] = s1;
         dp_right[s] = s2;
@@ -1616,11 +1650,11 @@ void reconfigure_tree(const HyperNet& net, std::vector<BinaryTreeNode>& nodes, i
                                        nodes[static_cast<std::size_t>(u)].right};
       while (frontier.size() < limit) {
         std::size_t best_pos = frontier.size();
-        double best_f = -1.0;
+        double best_f = -std::numeric_limits<double>::infinity();
         for (std::size_t i = 0; i < frontier.size(); ++i) {
           const int32_t f = frontier[i];
           if (nodes[static_cast<std::size_t>(f)].left >= 0 &&
-              node_flops[static_cast<std::size_t>(f)] > best_f) {
+              (best_pos == frontier.size() || node_flops[static_cast<std::size_t>(f)] > best_f)) {
             best_f = node_flops[static_cast<std::size_t>(f)];
             best_pos = i;
           }
@@ -1662,7 +1696,7 @@ void reconfigure_tree(const HyperNet& net, std::vector<BinaryTreeNode>& nodes, i
       TreeMetrics new_metrics;
       compute_tree_legs_and_metrics(net, nodes, root, new_legs, new_flops, new_metrics);
 
-      if (new_metrics.total_flops < metrics.total_flops * (1.0 - 1e-12)) {
+      if (new_metrics.total_log2_flops < metrics.total_log2_flops - 1e-12) {
         metrics = new_metrics;
         node_legs.swap(new_legs);
         node_flops.swap(new_flops);
@@ -1748,6 +1782,20 @@ int32_t build_junction_tree_from_scopes(int64_t num_vars,
   }
 
   const std::size_t ccount = cliques.size();
+  if (ccount > static_cast<std::size_t>(std::numeric_limits<int32_t>::max())) {
+    return PHX_COMPUTE_INDEX_RANGE_ERROR;
+  }
+
+  // Build variable-to-cliques inverted index once; reused for positive-intersection
+  // edge enumeration and running-intersection verification.
+  std::vector<std::vector<int32_t>> var_cliques(static_cast<std::size_t>(num_vars));
+  for (std::size_t ci = 0; ci < ccount; ++ci) {
+    for (const int32_t v : cliques[ci]) {
+      if (v < 0 || static_cast<int64_t>(v) >= num_vars) return PHX_COMPUTE_RANGE_ERROR;
+      var_cliques[static_cast<std::size_t>(v)].push_back(static_cast<int32_t>(ci));
+    }
+  }
+
   struct WeightedEdge {
     int32_t neg_weight;
     int32_t left;
@@ -1755,29 +1803,34 @@ int32_t build_junction_tree_from_scopes(int64_t num_vars,
   };
   std::vector<WeightedEdge> edges;
   if (ccount >= 2) {
-    std::size_t pair_cnt = 0;
-    if (!checked_mul_size(ccount, ccount - 1, pair_cnt)) return PHX_COMPUTE_INDEX_RANGE_ERROR;
-    edges.reserve(pair_cnt / 2);
+    std::vector<std::size_t> var_cursor(static_cast<std::size_t>(num_vars), 0);
+    std::vector<int32_t> stamp(ccount, -1);
+    std::vector<int32_t> inter_cnt(ccount, 0);
+    std::vector<int32_t> touched;
     for (std::size_t i = 0; i < ccount; ++i) {
-      const auto& ci = cliques[i];
-      for (std::size_t j = i + 1; j < ccount; ++j) {
-        const auto& cj = cliques[j];
-        // Count intersection of two sorted vectors.
-        std::size_t a = 0;
-        std::size_t b = 0;
-        int32_t inter = 0;
-        while (a < ci.size() && b < cj.size()) {
-          if (ci[a] < cj[b]) {
-            ++a;
-          } else if (cj[b] < ci[a]) {
-            ++b;
+      const auto ii = static_cast<int32_t>(i);
+      touched.clear();
+      for (const int32_t v : cliques[i]) {
+        const auto uv = static_cast<std::size_t>(v);
+        const auto& vc = var_cliques[uv];
+        std::size_t& pos = var_cursor[uv];
+        while (pos < vc.size() && vc[pos] <= ii) {
+          ++pos;
+        }
+        for (std::size_t p = pos; p < vc.size(); ++p) {
+          const int32_t j = vc[p];
+          const auto uj = static_cast<std::size_t>(j);
+          if (stamp[uj] != ii) {
+            stamp[uj] = ii;
+            inter_cnt[uj] = 1;
+            touched.push_back(j);
           } else {
-            ++inter;
-            ++a;
-            ++b;
+            ++inter_cnt[uj];
           }
         }
-        edges.push_back(WeightedEdge{-inter, static_cast<int32_t>(i), static_cast<int32_t>(j)});
+      }
+      for (const int32_t j : touched) {
+        edges.push_back(WeightedEdge{-inter_cnt[static_cast<std::size_t>(j)], ii, j});
       }
     }
     std::sort(edges.begin(), edges.end(), [](const WeightedEdge& x, const WeightedEdge& y) {
@@ -1810,6 +1863,19 @@ int32_t build_junction_tree_from_scopes(int64_t num_vars,
     adj[static_cast<std::size_t>(e.right)].push_back(e.left);
     if (++selected + 1 == ccount) break;
   }
+  // Connect remaining disconnected components with zero-weight edges (0, j) in
+  // ascending j order, matching lexicographic Kruskal tie-breaking in O(C).
+  if (selected + 1 < ccount) {
+    for (std::size_t j = 1; j < ccount && selected + 1 < ccount; ++j) {
+      const int32_t r0 = find_uf(0);
+      const int32_t rj = find_uf(static_cast<int32_t>(j));
+      if (r0 == rj) continue;
+      uf[static_cast<std::size_t>(rj)] = r0;
+      adj[0].push_back(static_cast<int32_t>(j));
+      adj[j].push_back(0);
+      ++selected;
+    }
+  }
 
   std::vector<int32_t> parents(ccount, -2);
   std::vector<std::vector<int32_t>> separators(ccount);
@@ -1835,13 +1901,6 @@ int32_t build_junction_tree_from_scopes(int64_t num_vars,
   }
 
   // Verify running-intersection property for every variable.
-  std::vector<std::vector<int32_t>> var_cliques(static_cast<std::size_t>(num_vars));
-  for (std::size_t ci = 0; ci < ccount; ++ci) {
-    for (const int32_t v : cliques[ci]) {
-      if (v < 0 || static_cast<int64_t>(v) >= num_vars) return PHX_COMPUTE_RANGE_ERROR;
-      var_cliques[static_cast<std::size_t>(v)].push_back(static_cast<int32_t>(ci));
-    }
-  }
   std::vector<uint32_t> in_var(ccount, 0);
   std::vector<uint32_t> vis_var(ccount, 0);
   uint32_t stamp = 0;
@@ -2384,9 +2443,17 @@ PHX_COMPUTE_API int32_t phx_compute_tn_hypergraph_path(
 
     if (num_inputs == 1) {
       double l2 = 0.0;
-      for (const int32_t l : net.input_labels[0])
+      bool removed = false;
+      for (const int32_t l : net.input_labels[0]) {
         l2 += net.log2_dims[static_cast<std::size_t>(l)];
-      if (out_log10_flops != nullptr) *out_log10_flops = std::log10(std::max(1.0, std::exp2(l2)));
+        if (net.is_output[static_cast<std::size_t>(l)] == 0) {
+          removed = true;
+        }
+      }
+      const double total_log2_flops = l2 + (removed ? 1.0 : 0.0);
+      if (out_log10_flops != nullptr) {
+        *out_log10_flops = std::max(0.0, total_log2_flops) * std::log10(2.0);
+      }
       if (out_log2_peak_size != nullptr) *out_log2_peak_size = l2;
       return PHX_COMPUTE_OK;
     }
@@ -2400,7 +2467,7 @@ PHX_COMPUTE_API int32_t phx_compute_tn_hypergraph_path(
       TreeMetrics m;
       compute_tree_legs_and_metrics(net, nodes, 2, legs, sf, m);
       if (out_log10_flops != nullptr) {
-        *out_log10_flops = std::log10(std::max(1.0, m.total_flops));
+        *out_log10_flops = std::max(0.0, m.total_log2_flops) * std::log10(2.0);
       }
       if (out_log2_peak_size != nullptr) *out_log2_peak_size = m.max_log2_size;
       return PHX_COMPUTE_OK;
@@ -2416,8 +2483,8 @@ PHX_COMPUTE_API int32_t phx_compute_tn_hypergraph_path(
       std::vector<double> sf;
       TreeMetrics m;
       compute_tree_legs_and_metrics(net, cand_nodes, cand_root, legs, sf, m);
-      if (m.total_flops < best_metrics.total_flops ||
-          (m.total_flops == best_metrics.total_flops &&
+      if (m.total_log2_flops < best_metrics.total_log2_flops ||
+          (m.total_log2_flops == best_metrics.total_log2_flops &&
            m.max_log2_size < best_metrics.max_log2_size)) {
         best_metrics = m;
         best_nodes.swap(cand_nodes);
@@ -2474,7 +2541,7 @@ PHX_COMPUTE_API int32_t phx_compute_tn_hypergraph_path(
     tree_to_ssa(best_nodes, best_root, static_cast<int32_t>(num_inputs), out_ssa_left,
                 out_ssa_right);
     if (out_log10_flops != nullptr) {
-      *out_log10_flops = std::log10(std::max(1.0, best_metrics.total_flops));
+      *out_log10_flops = std::max(0.0, best_metrics.total_log2_flops) * std::log10(2.0);
     }
     if (out_log2_peak_size != nullptr) {
       *out_log2_peak_size = best_metrics.max_log2_size;
@@ -2536,6 +2603,7 @@ PHX_COMPUTE_API int32_t phx_compute_tn_auto_slice(
     steps.reserve(n > 1 ? n - 1 : 0);
     std::vector<uint8_t> in_any_intermediate(nl, 0);
 
+    std::vector<uint8_t> consumed(2 * n, 0);
     for (std::size_t s = 0; s + 1 < n; ++s) {
       const int32_t a = ssa_left[s];
       const int32_t b = ssa_right[s];
@@ -2543,6 +2611,12 @@ PHX_COMPUTE_API int32_t phx_compute_tn_auto_slice(
           static_cast<std::size_t>(b) >= ssa_legs.size()) {
         return PHX_COMPUTE_RANGE_ERROR;
       }
+      if (consumed[static_cast<std::size_t>(a)] != 0 ||
+          consumed[static_cast<std::size_t>(b)] != 0) {
+        return PHX_COMPUTE_INVALID_INPUT;
+      }
+      consumed[static_cast<std::size_t>(a)] = 1;
+      consumed[static_cast<std::size_t>(b)] = 1;
       const auto& la = ssa_legs[static_cast<std::size_t>(a)];
       const auto& lb = ssa_legs[static_cast<std::size_t>(b)];
       for (const int32_t l : la)
@@ -2575,10 +2649,10 @@ PHX_COMPUTE_API int32_t phx_compute_tn_auto_slice(
 
     std::vector<uint8_t> sliced(nl, 0);
     auto evaluate_state = [&](int32_t extra_slice, double& out_max_l2, int64_t& out_max_i64,
-                              double& out_flops, int32_t& out_over_count) {
+                              double& out_log2_flops, int32_t& out_over_count) {
       out_max_l2 = 0.0;
       out_max_i64 = 1;
-      out_flops = 0.0;
+      out_log2_flops = -std::numeric_limits<double>::infinity();
       out_over_count = 0;
       for (const StepInfo& st : steps) {
         double out_l2 = 0.0;
@@ -2601,16 +2675,16 @@ PHX_COMPUTE_API int32_t phx_compute_tn_auto_slice(
           if (sliced[static_cast<std::size_t>(l)] != 0 || l == extra_slice) continue;
           either_l2 += log2_dims[static_cast<std::size_t>(l)];
         }
-        out_flops += std::exp2(either_l2) * (st.removed ? 2.0 : 1.0);
+        out_log2_flops = log2_add(out_log2_flops, either_l2 + (st.removed ? 1.0 : 0.0));
       }
     };
 
     double cur_max_l2 = 0.0;
     int64_t cur_max_i64 = 1;
-    double orig_flops = 0.0;
+    double orig_log2_flops = -std::numeric_limits<double>::infinity();
     int32_t cur_over = 0;
-    evaluate_state(-1, cur_max_l2, cur_max_i64, orig_flops, cur_over);
-    double cur_flops = orig_flops;
+    evaluate_state(-1, cur_max_l2, cur_max_i64, orig_log2_flops, cur_over);
+    double cur_log2_flops = orig_log2_flops;
 
     int64_t total_slices = 1;
     std::vector<int32_t> chosen;
@@ -2619,10 +2693,10 @@ PHX_COMPUTE_API int32_t phx_compute_tn_auto_slice(
     while (cur_max_i64 > target_max_elements &&
            static_cast<int32_t>(chosen.size()) < max_sliced_labels) {
       int32_t best_label = -1;
-      double best_cost_per_bit = std::numeric_limits<double>::infinity();
+      double best_log2_score = std::numeric_limits<double>::infinity();
       double best_new_l2 = cur_max_l2;
       int64_t best_new_i64 = cur_max_i64;
-      double best_new_flops = cur_flops;
+      double best_new_log2_flops = cur_log2_flops;
       int32_t best_new_over = cur_over;
 
       for (std::size_t l = 0; l < nl; ++l) {
@@ -2634,23 +2708,22 @@ PHX_COMPUTE_API int32_t phx_compute_tn_auto_slice(
 
         double cand_l2 = 0.0;
         int64_t cand_i64 = 1;
-        double cand_flops = 0.0;
+        double cand_log2_flops = -std::numeric_limits<double>::infinity();
         int32_t cand_over = 0;
-        evaluate_state(static_cast<int32_t>(l), cand_l2, cand_i64, cand_flops, cand_over);
+        evaluate_state(static_cast<int32_t>(l), cand_l2, cand_i64, cand_log2_flops, cand_over);
         const double l2_saved = cur_max_l2 - cand_l2;
         if (l2_saved <= 1e-12 && cand_over >= cur_over) continue;
 
-        const double total_sliced_flops = static_cast<double>(cand_slices) * cand_flops;
         const double reduction_metric = l2_saved > 1e-12 ? l2_saved : 1e-6;
-        const double score = total_sliced_flops / reduction_metric;
+        const double log2_score = std::log2(static_cast<double>(cand_slices)) + cand_log2_flops -
+                                  std::log2(reduction_metric);
 
         bool better = false;
         if (best_label < 0) {
           better = true;
-        } else if (score < best_cost_per_bit * (1.0 - 1e-12)) {
+        } else if (log2_score < best_log2_score - 1e-12) {
           better = true;
-        } else if (std::abs(score - best_cost_per_bit) <=
-                   1e-12 * std::max(1.0, best_cost_per_bit)) {
+        } else if (std::abs(log2_score - best_log2_score) <= 1e-12) {
           if (cand_l2 < best_new_l2 - 1e-12) {
             better = true;
           } else if (std::abs(cand_l2 - best_new_l2) <= 1e-12 && dim < label_sizes[best_label]) {
@@ -2659,10 +2732,10 @@ PHX_COMPUTE_API int32_t phx_compute_tn_auto_slice(
         }
         if (better) {
           best_label = static_cast<int32_t>(l);
-          best_cost_per_bit = score;
+          best_log2_score = log2_score;
           best_new_l2 = cand_l2;
           best_new_i64 = cand_i64;
-          best_new_flops = cand_flops;
+          best_new_log2_flops = cand_log2_flops;
           best_new_over = cand_over;
         }
       }
@@ -2673,7 +2746,7 @@ PHX_COMPUTE_API int32_t phx_compute_tn_auto_slice(
       total_slices *= label_sizes[best_label];
       cur_max_l2 = best_new_l2;
       cur_max_i64 = best_new_i64;
-      cur_flops = best_new_flops;
+      cur_log2_flops = best_new_log2_flops;
       cur_over = best_new_over;
     }
 
@@ -2684,8 +2757,10 @@ PHX_COMPUTE_API int32_t phx_compute_tn_auto_slice(
     if (out_residual_max_elements != nullptr) *out_residual_max_elements = cur_max_i64;
     if (out_total_slices != nullptr) *out_total_slices = total_slices;
     if (out_overhead_ratio != nullptr) {
-      *out_overhead_ratio =
-          orig_flops > 0.0 ? (static_cast<double>(total_slices) * cur_flops / orig_flops) : 1.0;
+      *out_overhead_ratio = std::isfinite(orig_log2_flops)
+                                ? std::exp2(std::log2(static_cast<double>(total_slices)) +
+                                            cur_log2_flops - orig_log2_flops)
+                                : 1.0;
     }
     return PHX_COMPUTE_OK;
   });

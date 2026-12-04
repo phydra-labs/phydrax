@@ -55,7 +55,12 @@ class IntervalExtensionError(ValueError):
 
 
 def _as_interval(value: object, /) -> Interval:
-    array = np.asarray(value, dtype=np.float64)
+    raw = np.asarray(value)
+    if raw.dtype == jax.dtypes.float0:
+        # JAX zero-tangent placeholders carry no numerical degrees of freedom.
+        zeros = np.zeros(raw.shape, dtype=np.float64)
+        return zeros, zeros
+    array = np.asarray(raw, dtype=np.float64)
     return array, array
 
 

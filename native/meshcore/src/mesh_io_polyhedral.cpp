@@ -121,16 +121,16 @@ inline int32_t validate_polyhedra_inputs(int64_t point_count, const double* coor
   if (face_vertex_offsets[0] != 0) {
     return PHX_MC_INVALID_INPUT;
   }
-  const int64_t total_verts = face_vertex_offsets[face_count];
-  if (total_verts < 0 || (total_verts > 0 && face_vertices == nullptr)) {
-    return PHX_MC_INVALID_ARGUMENT;
-  }
   for (int64_t f = 0; f < face_count; ++f) {
     const int64_t a = face_vertex_offsets[f];
     const int64_t b = face_vertex_offsets[f + 1];
     if (b < a || b - a < 3) {
       return PHX_MC_INVALID_INPUT;
     }
+  }
+  const int64_t total_verts = face_vertex_offsets[face_count];
+  if (total_verts > 0 && face_vertices == nullptr) {
+    return PHX_MC_INVALID_ARGUMENT;
   }
   for (int64_t i = 0; i < total_verts; ++i) {
     const int32_t v = face_vertices[i];
@@ -362,17 +362,16 @@ int32_t facet_lookup_match(int32_t mode, int64_t haystack_count, const int64_t* 
   if (haystack_offsets[0] != 0 || query_offsets[0] != 0) {
     return PHX_MC_INVALID_INPUT;
   }
-  const int64_t h_total = haystack_offsets[haystack_count];
-  const int64_t q_total = query_offsets[query_count];
-  if (h_total < 0 || q_total < 0 || (h_total > 0 && haystack_vertices == nullptr) ||
-      (q_total > 0 && query_vertices == nullptr)) {
-    return PHX_MC_INVALID_ARGUMENT;
-  }
   for (int64_t i = 0; i < haystack_count; ++i) {
     if (haystack_offsets[i + 1] < haystack_offsets[i]) return PHX_MC_INVALID_INPUT;
   }
   for (int64_t i = 0; i < query_count; ++i) {
     if (query_offsets[i + 1] < query_offsets[i]) return PHX_MC_INVALID_INPUT;
+  }
+  const int64_t h_total = haystack_offsets[haystack_count];
+  const int64_t q_total = query_offsets[query_count];
+  if ((h_total > 0 && haystack_vertices == nullptr) || (q_total > 0 && query_vertices == nullptr)) {
+    return PHX_MC_INVALID_ARGUMENT;
   }
   if (query_count == 0) return PHX_MC_OK;
 

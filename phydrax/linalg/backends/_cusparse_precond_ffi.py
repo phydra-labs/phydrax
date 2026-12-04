@@ -333,7 +333,7 @@ def _triangular_pivot_guard(
     return safe_values, zero_pivot
 
 
-@lru_cache(maxsize=None)
+@lru_cache(maxsize=256)
 def _make_analyze(config: Config) -> Analyze:
     @custom_vmap
     def analyze_id(values: Array, offsets: Array, columns: Array) -> tuple[Array, Array]:
@@ -374,7 +374,7 @@ def _make_analyze(config: Config) -> Analyze:
     return analyze_id
 
 
-@lru_cache(maxsize=None)
+@lru_cache(maxsize=256)
 def _make_factor(config: Config) -> Factor:
     @custom_vmap
     def factor_id(
@@ -420,7 +420,7 @@ def _make_factor(config: Config) -> Factor:
         )
         offsets, columns, _ = _expand_structure(offsets, columns, axis_size)
         out_id, factor_values, status, rebuilt = factor_id(
-            token_id[0], offsets, columns, values.reshape(-1)
+            token_id.reshape(-1), offsets, columns, values.reshape(-1)
         )
         return (
             jnp.broadcast_to(out_id, (axis_size,) + out_id.shape),
@@ -432,7 +432,7 @@ def _make_factor(config: Config) -> Factor:
     return factor_id
 
 
-@lru_cache(maxsize=None)
+@lru_cache(maxsize=256)
 def _make_solve(config: Config, op_code: int) -> Solve:
     @custom_vmap
     def solve_id(
@@ -483,7 +483,7 @@ def _make_solve(config: Config, op_code: int) -> Solve:
         )
         moved = jnp.moveaxis(rhs, 0, -2)
         value, status, rebuilt = solve_id(
-            token_id[0],
+            token_id.reshape(-1),
             offsets,
             columns,
             values.reshape(-1),
@@ -498,7 +498,7 @@ def _make_solve(config: Config, op_code: int) -> Solve:
     return solve_id
 
 
-@lru_cache(maxsize=None)
+@lru_cache(maxsize=256)
 def _make_analyze_ad(
     config: Config,
     mode: CusparsePrecondMode,
@@ -585,6 +585,35 @@ def analyze(
         raise ValueError(
             "cuSPARSE precond ILU(0)/IC(0) require triangle='lower' and unit_diagonal=False."
         )
+    if values.ndim < 1 or offsets.ndim < 1 or columns.ndim < 1:
+        raise ValueError(
+            "cuSPARSE precond values, offsets, and columns must be at least 1D."
+        )
+    if not jnp.issubdtype(offsets.dtype, jnp.integer) or not jnp.issubdtype(
+        columns.dtype, jnp.integer
+    ):
+        raise ValueError("cuSPARSE precond offsets and columns must have integer dtype.")
+    if offsets.shape[-1] < 2:
+        raise ValueError(
+            "cuSPARSE precond offsets must have trailing length >= 2 (n >= 1)."
+        )
+    if values.shape[-1] != columns.shape[-1]:
+        raise ValueError(
+            "cuSPARSE precond values and columns must agree on trailing nnz length."
+        )
+    batch_shape = values.shape[:-1]
+    if (offsets.ndim > 1 and offsets.shape[:-1] != batch_shape) or (
+        columns.ndim > 1 and columns.shape[:-1] != batch_shape
+    ):
+        raise ValueError(
+            "cuSPARSE precond offsets and columns batch shapes must be empty or match values."
+        )
+    n = offsets.shape[-1] - 1
+    nnz = columns.shape[-1]
+    batch_size = prod(batch_shape) if batch_shape else 1
+    max_i32 = np.iinfo(np.int32).max
+    if batch_size < 1 or n * batch_size > max_i32 or nnz * batch_size > max_i32:
+        raise ValueError("cuSPARSE precond expanded CSR dimensions overflow int32.")
     _suffix(values.dtype)
     load_cuda_component("cusparse_precond")
     config: Config = (
@@ -624,7 +653,7 @@ def _zero_pivot_status(mode: CusparsePrecondMode, /) -> int:
             assert_never(unreachable)
 
 
-@lru_cache(maxsize=None)
+@lru_cache(maxsize=256)
 def _make_factor_ad(
     mode: CusparsePrecondMode, pivot_tolerance: float
 ) -> Callable[[CusparsePrecondToken, Array], CusparsePrecondToken]:
@@ -649,7 +678,7 @@ def _make_factor_ad(
                 safe_flat = flat_values
                 tri_zero = jnp.asarray(False, dtype=jnp.bool_)
             token_id, factor_flat, raw_status, rebuilt = factor_fn(
-                token.id.reshape(-1)[:1], offsets, columns, safe_flat
+                token.id.reshape(-1), offsets, columns, safe_flat
             )
             token_id = jnp.broadcast_to(token_id, token.id.shape)
             factor_values = factor_flat.reshape(values.shape)
@@ -668,13 +697,23 @@ def _make_factor_ad(
             token_id, factor_values, raw_status, rebuilt = factor_fn(
                 token.id, token.offsets, token.columns, safe_values
             )
-        finite = jnp.all(jnp.isfinite(values)) & jnp.all(jnp.isfinite(factor_values))
+        input_finite = jnp.all(jnp.isfinite(values))
+        output_finite = jnp.all(jnp.isfinite(factor_values))
         nonfinite_code = jnp.asarray(_nonfinite_status(mode), dtype=jnp.int32)
         zero_code = jnp.asarray(_zero_pivot_status(mode), dtype=jnp.int32)
+        zero = jnp.int32(0)
         status = jnp.where(
-            ~finite,
+            ~input_finite,
             nonfinite_code,
-            jnp.where(tri_zero, zero_code, raw_status),
+            jnp.where(
+                raw_status != zero,
+                raw_status,
+                jnp.where(
+                    tri_zero,
+                    zero_code,
+                    jnp.where(~output_finite, nonfinite_code, zero),
+                ),
+            ),
         ).astype(jnp.int32)
         return dataclasses.replace(
             token,
@@ -714,7 +753,14 @@ def factorize(
     *,
     pivot_tolerance: float = 0.0,
 ) -> CusparsePrecondToken:
-    """Compute numeric ILU(0)/IC(0) factors or bind triangular values."""
+    """Compute numeric ILU(0)/IC(0) factors or bind triangular values.
+
+    In ``"triangular"`` mode, tangents propagate through the bound matrix
+    values. In ``"ilu0"`` and ``"ic0"`` modes, the computed incomplete factors
+    are treated as fixed preconditioner constants (zero factor tangent /
+    ``stop_gradient`` semantics) rather than differentiating the incomplete
+    factorization itself.
+    """
     if not isinstance(token, CusparsePrecondToken):
         raise TypeError("token must be a CusparsePrecondToken.")
     tolerance = float(pivot_tolerance)
@@ -926,7 +972,7 @@ def _solve_raw(
         else:
             safe_values = flat_values
         value, status, rebuilt = solve_id(
-            token.id.reshape(-1)[:1],
+            token.id.reshape(-1),
             offsets,
             columns,
             safe_values,
@@ -1024,6 +1070,11 @@ def solve(
 
     Uses ``jax.lax.custom_linear_solve`` so forward-mode and reverse-mode
     derivatives reuse the cuSPARSE triangular solves without refactoring.
+    In ``"triangular"`` mode, derivatives are exact with respect to both the
+    matrix values and ``rhs``. In ``"ilu0"`` and ``"ic0"`` modes, derivatives
+    are exact with respect to ``rhs`` while treating the incomplete factors as
+    fixed preconditioner constants (``stop_gradient`` on the factor values
+    rather than differentiating the incomplete factorization itself).
     Returns ``(solution, status, native_rebuilds)``.
     """
     if not isinstance(token, CusparsePrecondToken):
@@ -1085,20 +1136,27 @@ def solve(
     else:
         tri_zero = jnp.asarray(False, dtype=jnp.bool_)
 
-    finite = (
-        jnp.all(jnp.isfinite(token.values))
-        & jnp.all(jnp.isfinite(token.factor_values))
-        & jnp.all(jnp.isfinite(rhs))
-        & jnp.all(jnp.isfinite(solution))
+    input_finite = jnp.all(jnp.isfinite(token.values)) & jnp.all(jnp.isfinite(rhs))
+    output_finite = jnp.all(jnp.isfinite(token.factor_values)) & jnp.all(
+        jnp.isfinite(solution)
     )
     nonfinite_code = jnp.asarray(_nonfinite_status(token.mode), dtype=jnp.int32)
     zero_code = jnp.asarray(_zero_pivot_status(token.mode), dtype=jnp.int32)
+    zero = jnp.int32(0)
     token_status = token.status.reshape(-1)[:1]
-    prior_status = jnp.where(token_status != jnp.int32(0), token_status, raw_status)
+    prior_status = jnp.where(token_status != zero, token_status, raw_status)
     status = jnp.where(
-        ~finite,
+        ~input_finite,
         nonfinite_code,
-        jnp.where(tri_zero, zero_code, prior_status),
+        jnp.where(
+            prior_status != zero,
+            prior_status,
+            jnp.where(
+                tri_zero,
+                zero_code,
+                jnp.where(~output_finite, nonfinite_code, zero),
+            ),
+        ),
     ).astype(jnp.int32)
     return solution, status, rebuilt
 

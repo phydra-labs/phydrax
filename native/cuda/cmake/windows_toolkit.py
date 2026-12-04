@@ -81,9 +81,9 @@ def wheel_inventory(root: Path) -> dict[str, Any]:
     libraries: dict[str, str] = {}
     records: list[dict[str, str]] = []
     for distribution in sorted(
-        metadata.distributions(), key=lambda item: item.metadata["Name"]
+        metadata.distributions(), key=lambda item: item.metadata["Name"] or ""
     ):
-        name = distribution.metadata["Name"].lower().replace("_", "-")
+        name = (distribution.metadata["Name"] or "").lower().replace("_", "-")
         if not (name.startswith("nvidia-") or name == "cutensor-cu13"):
             continue
         major = re.search(r"-cu(\d+)$", name)
@@ -99,7 +99,7 @@ def wheel_inventory(root: Path) -> dict[str, Any]:
             relative = record_relative(parts)
             if relative is None:
                 continue
-            source = Path(distribution.locate_file(record)).resolve()
+            source = Path(str(distribution.locate_file(record))).resolve()
             if (
                 not source.is_file()
                 or record.hash is None
@@ -256,7 +256,7 @@ def prepare_link_libraries(
     spec = importlib.util.spec_from_file_location("_phx_build_pe", parser_path)
     if spec is None or spec.loader is None:
         raise RuntimeError(f"Cannot import canonical PE inspector: {parser_path}")
-    pe = importlib.util.module_from_spec(spec)
+    pe: Any = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = pe
     spec.loader.exec_module(pe)
     families = {"cudart"}
@@ -285,7 +285,7 @@ def prepare_link_libraries(
         image = pe.inspect_pe(dll)
         library = root / "lib" / "x64" / f"{family}.lib"
         if not library.exists():
-            exports = []
+            exports: list[str] = []
             for item in image.exports:
                 if not item.rva:
                     continue

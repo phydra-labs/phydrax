@@ -125,9 +125,12 @@ int32_t phx_mc_prism_layers_extended(const phx_mc_prism_layers_ext_request* requ
         request->smoothing_iterations < 0 || request->collision_policy < 0 ||
         request->collision_policy > 2 || request->corner_policy < 0 || request->corner_policy > 1 ||
         request->obstacle_vertex_count < 0 || request->obstacle_tri_count < 0 ||
+        (request->obstacle_vertex_count > 0 &&
+         (request->obstacle_vertices == nullptr ||
+          !phx::mc::addressable(request->obstacle_vertex_count, 3, sizeof(double)))) ||
         (request->obstacle_tri_count > 0 &&
-         (request->obstacle_vertex_count < 3 || request->obstacle_vertices == nullptr ||
-          request->obstacle_triangles == nullptr)) ||
+         (request->obstacle_vertex_count < 3 || request->obstacle_triangles == nullptr ||
+          !phx::mc::addressable(request->obstacle_tri_count, 3, sizeof(int32_t)))) ||
         !phx::mc::addressable(request->vertex_count, 3, sizeof(double)) ||
         !phx::mc::addressable(request->face_count, 4, sizeof(int32_t))) {
       return PHX_MC_INVALID_ARGUMENT;

@@ -177,12 +177,13 @@ class NativeVolumeSchedule(StrictModule, NonTrainableState):
             "radius_edge_bound": radius_edge,
             "minimum_dihedral_degrees": dihedral,
             "minimum_relative_determinant": self.minimum_relative_determinant,
-            "max_ring_workspace_bytes": max_ring_workspace_bytes,
         }
         if not _shape_targets_gated(self):
             identity["shape_strength"] = strength.value
         if plc_search_budget != PLC_SEARCH_BUDGET:
             identity["plc_search_budget"] = list(plc_search_budget)
+        if max_ring_workspace_bytes != DEFAULT_RING_WORKSPACE_BYTES:
+            identity["max_ring_workspace_bytes"] = max_ring_workspace_bytes
         self.schedule_id = canonical_fingerprint(identity)
 
 

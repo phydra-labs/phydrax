@@ -85,9 +85,9 @@ approximate points or enumerate other roots.
 - **Checked `wide_integer` Smith normal form (`phydrax[meshcore]`):** Exact
   integer matrix Smith normal form reductions attempt native multi-limb
   (`wide_integer`) elimination in `phydrax-meshcore` while metering every
-  `ExactProofResources` bit-length, workspace-entry, and operation bound;
-  overflow or budget exhaustion falls back or raises `ExactProofResourceError`
-  under the same exact contract.
+  `phydrax.linalg.ExactProofResources` bit-length, workspace-entry, and
+  operation bound; overflow or budget exhaustion falls back or raises
+  `phydrax.linalg.ExactProofResourceError` under the same exact contract.
 - **Optional runtime-only FLINT (`phydrax[flint]`):** Installing
   `python-flint` (LGPL-3.0, runtime-only, never bundled in Phydrax wheels)
   accelerates exact integer rank/determinant/Smith invariant factors, exact

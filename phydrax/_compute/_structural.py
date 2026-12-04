@@ -22,6 +22,7 @@ from ._runtime import (
     compute_available,
     ComputeLibrary,
     ComputeStatus,
+    ComputeUnavailableError,
     register_signatures,
 )
 
@@ -150,28 +151,14 @@ _STRUCTURAL_SIGNATURES: dict[str, tuple[Any, tuple[Any, ...]]] = {
 register_signatures(_STRUCTURAL_SIGNATURES)
 
 
-def _fn(library: ComputeLibrary, name: str, /) -> Any:
-    """Resolve a structural DependencyMap C ABI symbol lazily."""
-    functions: Any = library._functions
-    existing = functions.get(name)
-    if existing is not None:
-        return existing
-    restype, argtypes = _STRUCTURAL_SIGNATURES[name]
-    function: Any = library._library[name]
-    function.restype = restype
-    function.argtypes = argtypes
-    functions[name] = function
-    return function
-
-
 def structural_compute_available() -> bool:
     """Whether the native compute library exports the DependencyMap C ABI."""
     if not compute_available():
         return False
     library = _load_library()
     try:
-        _fn(library, "phx_compute_dep_store_create")
-    except AttributeError:
+        _ = library["phx_compute_dep_store_create"]
+    except ComputeUnavailableError:
         return False
     return True
 
@@ -186,20 +173,21 @@ class NativeDependencyStore:
     __slots__ = ("_handle", "_library")
 
     def __init__(self) -> None:
+        self._handle: int = 0
         self._library: ComputeLibrary = _load_library()
         handle = _P(0)
         status = ComputeStatus(
-            _fn(self._library, "phx_compute_dep_store_create")(ctypes.byref(handle))
+            self._library["phx_compute_dep_store_create"](ctypes.byref(handle))
         )
         if status is not ComputeStatus.OK:
             _raise_for_call(status, "phx_compute_dep_store_create")
-        self._handle: _P = handle
+        self._handle = 0 if handle.value is None else handle.value
 
     def close(self) -> None:
         """Destroy the underlying native store immediately."""
-        if self._handle.value:
-            _fn(self._library, "phx_compute_dep_store_destroy")(self._handle)
-            self._handle = _P(0)
+        if self._handle:
+            self._library["phx_compute_dep_store_destroy"](self._handle)
+            self._handle = 0
 
     def __enter__(self) -> NativeDependencyStore:
         return self
@@ -224,7 +212,7 @@ class NativeDependencyStore:
         out_id = _I32(0)
         self._check(
             "phx_compute_dep_empty",
-            _fn(self._library, "phx_compute_dep_empty")(
+            self._library["phx_compute_dep_empty"](
                 self._handle, size, ctypes.byref(out_id)
             ),
         )
@@ -234,7 +222,7 @@ class NativeDependencyStore:
         out_id = _I32(0)
         self._check(
             "phx_compute_dep_identity",
-            _fn(self._library, "phx_compute_dep_identity")(
+            self._library["phx_compute_dep_identity"](
                 self._handle, size, ctypes.byref(out_id)
             ),
         )
@@ -251,7 +239,7 @@ class NativeDependencyStore:
         out_id = _I32(0)
         self._check(
             "phx_compute_dep_from_csr",
-            _fn(self._library, "phx_compute_dep_from_csr")(
+            self._library["phx_compute_dep_from_csr"](
                 self._handle,
                 size,
                 _ptr(offsets_c),
@@ -281,7 +269,7 @@ class NativeDependencyStore:
         out_nnz = _I64(0)
         self._check(
             "phx_compute_dep_to_csr_sizes",
-            _fn(self._library, "phx_compute_dep_to_csr_sizes")(
+            self._library["phx_compute_dep_to_csr_sizes"](
                 self._handle,
                 array_id,
                 ctypes.byref(out_size),
@@ -292,7 +280,7 @@ class NativeDependencyStore:
         indices = np.empty((out_nnz.value,), dtype=np.int32)
         self._check(
             "phx_compute_dep_to_csr_data",
-            _fn(self._library, "phx_compute_dep_to_csr_data")(
+            self._library["phx_compute_dep_to_csr_data"](
                 self._handle,
                 array_id,
                 _ptr(offsets),
@@ -307,8 +295,7 @@ class NativeDependencyStore:
         indices_list = indices.tolist()
         offsets_list = offsets.tolist()
         return [
-            set(indices_list[offsets_list[i] : offsets_list[i + 1]])
-            for i in range(size)
+            set(indices_list[offsets_list[i] : offsets_list[i + 1]]) for i in range(size)
         ]
 
     def to_coo(
@@ -320,7 +307,7 @@ class NativeDependencyStore:
         out_nnz = _I64(0)
         self._check(
             "phx_compute_dep_to_coo_size",
-            _fn(self._library, "phx_compute_dep_to_coo_size")(
+            self._library["phx_compute_dep_to_coo_size"](
                 self._handle,
                 ids_c.size,
                 _ptr(ids_c),
@@ -334,7 +321,7 @@ class NativeDependencyStore:
         if nnz > 0:
             self._check(
                 "phx_compute_dep_to_coo_data",
-                _fn(self._library, "phx_compute_dep_to_coo_data")(
+                self._library["phx_compute_dep_to_coo_data"](
                     self._handle,
                     ids_c.size,
                     _ptr(ids_c),
@@ -348,7 +335,7 @@ class NativeDependencyStore:
         out_flag = _I32(0)
         self._check(
             "phx_compute_dep_any_nonempty",
-            _fn(self._library, "phx_compute_dep_any_nonempty")(
+            self._library["phx_compute_dep_any_nonempty"](
                 self._handle, array_id, ctypes.byref(out_flag)
             ),
         )
@@ -358,7 +345,7 @@ class NativeDependencyStore:
         out_eq = _I32(0)
         self._check(
             "phx_compute_dep_equal",
-            _fn(self._library, "phx_compute_dep_equal")(
+            self._library["phx_compute_dep_equal"](
                 self._handle, id1, id2, ctypes.byref(out_eq)
             ),
         )
@@ -373,7 +360,7 @@ class NativeDependencyStore:
         out_id = _I32(0)
         self._check(
             "phx_compute_dep_clear_mask",
-            _fn(self._library, "phx_compute_dep_clear_mask")(
+            self._library["phx_compute_dep_clear_mask"](
                 self._handle,
                 array_id,
                 mask_c.size,
@@ -388,7 +375,7 @@ class NativeDependencyStore:
         out_id = _I32(0)
         self._check(
             "phx_compute_dep_conservative",
-            _fn(self._library, "phx_compute_dep_conservative")(
+            self._library["phx_compute_dep_conservative"](
                 self._handle,
                 ids_c.size,
                 _ptr(ids_c),
@@ -415,7 +402,7 @@ class NativeDependencyStore:
         out_id = _I32(0)
         self._check(
             "phx_compute_dep_elementwise_binary",
-            _fn(self._library, "phx_compute_dep_elementwise_binary")(
+            self._library["phx_compute_dep_elementwise_binary"](
                 self._handle,
                 id1,
                 id2,
@@ -437,7 +424,7 @@ class NativeDependencyStore:
         out_id = _I32(0)
         self._check(
             "phx_compute_dep_elementwise_nary",
-            _fn(self._library, "phx_compute_dep_elementwise_nary")(
+            self._library["phx_compute_dep_elementwise_nary"](
                 self._handle,
                 ids_c.size,
                 _ptr(ids_c),
@@ -460,7 +447,7 @@ class NativeDependencyStore:
         out_id = _I32(0)
         self._check(
             "phx_compute_dep_broadcast",
-            _fn(self._library, "phx_compute_dep_broadcast")(
+            self._library["phx_compute_dep_broadcast"](
                 self._handle,
                 in_id,
                 len(in_shape),
@@ -484,7 +471,7 @@ class NativeDependencyStore:
         out_id = _I32(0)
         self._check(
             "phx_compute_dep_transpose",
-            _fn(self._library, "phx_compute_dep_transpose")(
+            self._library["phx_compute_dep_transpose"](
                 self._handle,
                 in_id,
                 len(in_shape),
@@ -510,7 +497,7 @@ class NativeDependencyStore:
         out_id = _I32(0)
         self._check(
             "phx_compute_dep_slice",
-            _fn(self._library, "phx_compute_dep_slice")(
+            self._library["phx_compute_dep_slice"](
                 self._handle,
                 in_id,
                 len(in_shape),
@@ -534,7 +521,7 @@ class NativeDependencyStore:
         out_id = _I32(0)
         self._check(
             "phx_compute_dep_reduce",
-            _fn(self._library, "phx_compute_dep_reduce")(
+            self._library["phx_compute_dep_reduce"](
                 self._handle,
                 in_id,
                 len(in_shape),
@@ -578,7 +565,7 @@ class NativeDependencyStore:
         out_id = _I32(0)
         self._check(
             "phx_compute_dep_dot_general",
-            _fn(self._library, "phx_compute_dep_dot_general")(
+            self._library["phx_compute_dep_dot_general"](
                 self._handle,
                 lhs_id,
                 rhs_id,
@@ -630,7 +617,7 @@ class NativeDependencyStore:
         out_id = _I32(0)
         self._check(
             "phx_compute_dep_conv",
-            _fn(self._library, "phx_compute_dep_conv")(
+            self._library["phx_compute_dep_conv"](
                 self._handle,
                 lhs_id,
                 len(lhs_shape),
@@ -663,7 +650,7 @@ class NativeDependencyStore:
         out_id = _I32(0)
         self._check(
             "phx_compute_dep_gather",
-            _fn(self._library, "phx_compute_dep_gather")(
+            self._library["phx_compute_dep_gather"](
                 self._handle,
                 in_id,
                 map_c.size,
@@ -685,7 +672,7 @@ class NativeDependencyStore:
         out_id = _I32(0)
         self._check(
             "phx_compute_dep_scatter",
-            _fn(self._library, "phx_compute_dep_scatter")(
+            self._library["phx_compute_dep_scatter"](
                 self._handle,
                 operand_id,
                 updates_id,
@@ -701,7 +688,7 @@ class NativeDependencyStore:
         out_id = _I32(0)
         self._check(
             "phx_compute_dep_union_pair",
-            _fn(self._library, "phx_compute_dep_union_pair")(
+            self._library["phx_compute_dep_union_pair"](
                 self._handle, id1, id2, ctypes.byref(out_id)
             ),
         )
@@ -717,7 +704,7 @@ class NativeDependencyStore:
         out_id = _I32(0)
         self._check(
             "phx_compute_dep_select_const",
-            _fn(self._library, "phx_compute_dep_select_const")(
+            self._library["phx_compute_dep_select_const"](
                 self._handle,
                 ids_c.size,
                 _ptr(ids_c),
@@ -738,7 +725,7 @@ class NativeDependencyStore:
         out_id = _I32(0)
         self._check(
             "phx_compute_dep_concat_pool",
-            _fn(self._library, "phx_compute_dep_concat_pool")(
+            self._library["phx_compute_dep_concat_pool"](
                 self._handle,
                 ids_c.size,
                 _ptr(ids_c),

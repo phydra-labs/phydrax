@@ -665,11 +665,15 @@ def truncate_su2_multiplets(
     for idx, spin in enumerate(spins):
         spin_to_idx.setdefault(spin, idx)
     checks = tuple(
-        jnp.any(masks[spin_to_idx[spin]]) if spin in spin_to_idx else jnp.asarray(False)
+        jnp.any(masks[spin_to_idx[spin]])
+        if spin in spin_to_idx
+        else jnp.asarray(False, dtype=jnp.bool_)
         for spin in protected
     )
     protected_ok = (
-        jnp.all(jnp.stack(checks)) & (used <= maximum) if checks else jnp.asarray(True)
+        jnp.all(jnp.stack(checks)) & (used <= maximum)
+        if checks
+        else jnp.asarray(True, dtype=jnp.bool_)
     )
     discarded = jnp.sum(jnp.where(selected, 0.0, costs * jnp.abs(flat) ** 2))
     evidence = SU2MultipletTruncationEvidence(

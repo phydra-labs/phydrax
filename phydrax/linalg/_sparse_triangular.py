@@ -4,16 +4,22 @@
 
 from __future__ import annotations
 
+import dataclasses
 from enum import IntEnum
+from functools import partial
 from hashlib import sha256
-from math import isfinite
-from typing import Literal, TypeAlias
+from math import isfinite, prod
+from typing import Any, Literal, TypeAlias
 
 import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
 from jax import Array, core as jax_core
+from jax._src import dispatch
+from jax._src.core import ShapedArray
+from jax.extend import core as jex_core
+from jax.interpreters import batching, mlir
 from jax.typing import ArrayLike, DTypeLike
 
 from .._compute._sparse import (
@@ -515,17 +521,6 @@ def _is_cpu_target(*arrays: Array) -> bool:
     return jax.default_backend() == "cpu"
 
 
-def _is_cuda_target(*arrays: Array) -> bool:
-    """Whether the current solve targets a CUDA JAX device."""
-    for array in arrays:
-        if isinstance(array, jax_core.Tracer):
-            continue
-        devices = array.devices()
-        if devices:
-            return all(device.platform in ("cuda", "gpu") for device in devices)
-    return jax.default_backend() in ("cuda", "gpu")
-
-
 def _cusparse_precond_available() -> bool:
     """Whether the native CUDA cuSPARSE preconditioner component is available."""
     from .._cuda_native import cuda_component_status
@@ -534,58 +529,312 @@ def _cusparse_precond_available() -> bool:
     return available
 
 
-def _substitute_triangular_cuda_ffi(
-    analysis: SparseTriangularAnalysis,
-    raw_values: Array,
-    rhs_accum: Array,
-    accum_dtype: np.dtype,
+def _sparse_trsv_abstract(
+    indptr: ShapedArray,
+    indices: ShapedArray,
+    off_values: ShapedArray,
+    safe_diagonal: ShapedArray,
+    diag_positions: ShapedArray,
+    schedule: ShapedArray,
+    rhs: ShapedArray,
     /,
     *,
-    pivot_tolerance: float,
-    transpose: bool,
-    adjoint: bool,
+    size: int,
+    is_upper: bool,
+    unit_diagonal: bool,
+    row_width: int,
+) -> ShapedArray:
+    del (
+        indptr,
+        indices,
+        off_values,
+        safe_diagonal,
+        diag_positions,
+        schedule,
+        size,
+        is_upper,
+        unit_diagonal,
+        row_width,
+    )
+    return ShapedArray(rhs.shape, rhs.dtype)
+
+
+def _trsv_jax_body(
+    indptr: Array,
+    indices: Array,
+    off_values: Array,
+    safe_diagonal: Array,
+    diag_positions: Array,
+    schedule: Array,
+    rhs: Array,
+    /,
+    *,
+    size: int,
+    is_upper: bool,
+    unit_diagonal: bool,
+    row_width: int,
 ) -> Array:
-    """Unpadded CSR triangular solve via CUDA cuSPARSE SpSV FFI."""
-    from .._cuda_native import cuda_partition_key
-    from .backends import _cusparse_precond_ffi as cusparse_ffi
-
-    if analysis.shape[0] == 0 or rhs_accum.shape[1] == 0:
-        return jnp.zeros_like(rhs_accum)
-    values_accum = raw_values.astype(accum_dtype)
-    token = cusparse_ffi.analyze(
-        values_accum,
-        analysis.indptr,
-        analysis.indices,
-        partition=cuda_partition_key("cusparse_precond_trsv"),
-        capacity=64,
-        mode="triangular",
-        triangle=analysis.triangle,
-        unit_diagonal=analysis.unit_diagonal,
-    )
-    factored = cusparse_ffi.factorize(
-        token, values_accum, pivot_tolerance=pivot_tolerance
-    )
-    op: cusparse_ffi.CusparseSolveOp = (
-        "conjugate_transpose"
-        if adjoint
-        else ("transpose" if transpose else "non_transpose")
-    )
-    if rhs_accum.shape[1] == 1:
-        sol, _, _ = cusparse_ffi.solve(
-            factored, rhs_accum[:, 0], op=op, pivot_tolerance=pivot_tolerance
+    del diag_positions, is_upper, unit_diagonal
+    if size == 0 or rhs.shape[-1] == 0:
+        return jnp.zeros_like(rhs)
+    if rhs.ndim == 2:
+        return _substitute_triangular_levels(
+            indices,
+            indptr,
+            off_values,
+            safe_diagonal,
+            schedule,
+            row_width,
+            rhs,
+            rhs.dtype,
         )
-        return sol[:, None]
-    sol_cols = jax.vmap(
-        lambda col: cusparse_ffi.solve(
-            factored, col, op=op, pivot_tolerance=pivot_tolerance
-        )[0],
-        in_axes=1,
-        out_axes=1,
-    )(rhs_accum)
-    return sol_cols
+    batch_shape = rhs.shape[:-2]
+    batch_count = prod(batch_shape)
+    if batch_count == 0:
+        return jnp.zeros_like(rhs)
+    nnz = off_values.shape[-1]
+    flat_off = jnp.broadcast_to(off_values, batch_shape + (nnz,)).reshape(
+        (batch_count, nnz)
+    )
+    flat_diag = jnp.broadcast_to(safe_diagonal, batch_shape + (size,)).reshape(
+        (batch_count, size)
+    )
+    flat_rhs = rhs.reshape((batch_count, size, rhs.shape[-1]))
+    sol = jax.vmap(
+        lambda off, diag, b: _substitute_triangular_levels(
+            indices, indptr, off, diag, schedule, row_width, b, b.dtype
+        )
+    )(flat_off, flat_diag, flat_rhs)
+    return sol.reshape(rhs.shape)
 
 
-def _substitute_triangular_cpu_ffi(
+def _trsv_cpu_body(
+    indptr: Array,
+    indices: Array,
+    off_values: Array,
+    safe_diagonal: Array,
+    diag_positions: Array,
+    schedule: Array,
+    rhs: Array,
+    /,
+    *,
+    size: int,
+    is_upper: bool,
+    unit_diagonal: bool,
+    row_width: int,
+) -> Array:
+    if size == 0 or rhs.shape[-1] == 0:
+        return jnp.zeros_like(rhs)
+    if sparse_cpu_ffi_available() and np.dtype(rhs.dtype) in _NATIVE_TRSV_DTYPES:
+        return ffi_sparse_trsv(
+            size=size,
+            is_upper=is_upper,
+            indptr=indptr,
+            indices=indices,
+            off_values=off_values,
+            safe_diagonal=safe_diagonal,
+            rhs=rhs,
+        )
+    return _trsv_jax_body(
+        indptr,
+        indices,
+        off_values,
+        safe_diagonal,
+        diag_positions,
+        schedule,
+        rhs,
+        size=size,
+        is_upper=is_upper,
+        unit_diagonal=unit_diagonal,
+        row_width=row_width,
+    )
+
+
+def _trsv_cuda_body(
+    indptr: Array,
+    indices: Array,
+    off_values: Array,
+    safe_diagonal: Array,
+    diag_positions: Array,
+    schedule: Array,
+    rhs: Array,
+    /,
+    *,
+    size: int,
+    is_upper: bool,
+    unit_diagonal: bool,
+    row_width: int,
+) -> Array:
+    if size == 0 or rhs.shape[-1] == 0:
+        return jnp.zeros_like(rhs)
+    batch_shape = rhs.shape[:-2]
+    batch_count = prod(batch_shape) if batch_shape else 1
+    if batch_count == 0:
+        return jnp.zeros_like(rhs)
+    nnz = indices.shape[0]
+    max_i32 = np.iinfo(np.int32).max
+    if (
+        _cusparse_precond_available()
+        and np.dtype(rhs.dtype) in _NATIVE_TRSV_DTYPES
+        and indptr.dtype == jnp.dtype(jnp.int32)
+        and indices.dtype == jnp.dtype(jnp.int32)
+        and size * batch_count <= max_i32
+        and nnz * batch_count <= max_i32
+    ):
+        from .._cuda_native import cuda_partition_key
+        from .backends import _cusparse_precond_ffi as cusparse_ffi
+
+        if batch_count == 1:
+            off_1d = off_values.reshape((nnz,))
+            csr_values = (
+                off_1d
+                if unit_diagonal
+                else off_1d.at[diag_positions].set(safe_diagonal.reshape((size,)))
+            )
+            rhs_in = rhs.reshape((size, rhs.shape[-1])).T
+        else:
+            off_2d = jnp.broadcast_to(off_values, batch_shape + (nnz,)).reshape(
+                (batch_count, nnz)
+            )
+            if unit_diagonal:
+                csr_values = off_2d
+            else:
+                diag_2d = jnp.broadcast_to(safe_diagonal, batch_shape + (size,)).reshape(
+                    (batch_count, size)
+                )
+                csr_values = off_2d.at[:, diag_positions].set(diag_2d)
+            rhs_in = jnp.moveaxis(rhs.reshape((batch_count, size, rhs.shape[-1])), -1, 0)
+        triangle: SparseTriangle = "upper" if is_upper else "lower"
+        token = cusparse_ffi.analyze(
+            csr_values,
+            indptr,
+            indices,
+            partition=cuda_partition_key("cusparse_precond_trsv"),
+            capacity=64,
+            mode="triangular",
+            triangle=triangle,
+            unit_diagonal=unit_diagonal,
+        )
+        factored = cusparse_ffi.factorize(token, csr_values, pivot_tolerance=0.0)
+        sol_t, _, _ = cusparse_ffi.solve(
+            factored, rhs_in, op="non_transpose", pivot_tolerance=0.0
+        )
+        sol_t, id_after = jax.lax.optimization_barrier((sol_t, factored.id))
+        cusparse_ffi.release(dataclasses.replace(factored, id=id_after))
+        if batch_count == 1:
+            return sol_t.T.reshape(rhs.shape)
+        return jnp.moveaxis(sol_t, 0, -1).reshape(rhs.shape)
+    return _trsv_jax_body(
+        indptr,
+        indices,
+        off_values,
+        safe_diagonal,
+        diag_positions,
+        schedule,
+        rhs,
+        size=size,
+        is_upper=is_upper,
+        unit_diagonal=unit_diagonal,
+        row_width=row_width,
+    )
+
+
+_sparse_trsv_p = jex_core.Primitive("phydrax_sparse_trsv")
+_sparse_trsv_p.def_impl(partial(dispatch.apply_primitive, _sparse_trsv_p))
+_sparse_trsv_p.def_abstract_eval(_sparse_trsv_abstract)
+mlir.register_lowering(
+    _sparse_trsv_p,
+    mlir.lower_fun(_trsv_jax_body, multiple_results=False),
+)
+mlir.register_lowering(
+    _sparse_trsv_p,
+    mlir.lower_fun(_trsv_cpu_body, multiple_results=False),
+    platform="cpu",
+)
+mlir.register_lowering(
+    _sparse_trsv_p,
+    mlir.lower_fun(_trsv_cuda_body, multiple_results=False),
+    platform="cuda",
+)
+
+
+def _sparse_trsv_batch(
+    operands: tuple[Array, ...],
+    axes: tuple[int | None, ...],
+    **params: Any,
+) -> tuple[Array, int | None]:
+    indptr, indices, off_values, safe_diagonal, diag_positions, schedule, rhs = operands
+    b_indptr, b_indices, b_off, b_diag, b_dpos, b_sched, b_rhs = axes
+    if all(axis is None for axis in axes):
+        return _sparse_trsv_p.bind(*operands, **params), None
+    if (
+        b_indptr is not None
+        or b_indices is not None
+        or b_dpos is not None
+        or b_sched is not None
+    ):
+        out = jax.vmap(
+            lambda *xs: _trsv_jax_body(*xs, **params),
+            in_axes=axes,
+        )(*operands)
+        return out, 0
+    if b_off is None and b_diag is None and b_rhs is not None:
+        moved_rhs = jnp.moveaxis(rhs, b_rhs, -1)
+        folded_rhs = moved_rhs.reshape(
+            moved_rhs.shape[:-2] + (moved_rhs.shape[-2] * moved_rhs.shape[-1],)
+        )
+        out_folded = _sparse_trsv_p.bind(
+            indptr,
+            indices,
+            off_values,
+            safe_diagonal,
+            diag_positions,
+            schedule,
+            folded_rhs,
+            **params,
+        )
+        return jnp.moveaxis(out_folded.reshape(moved_rhs.shape), -1, 0), 0
+    axis_size = next(
+        operand.shape[axis]
+        for operand, axis in (
+            (off_values, b_off),
+            (safe_diagonal, b_diag),
+            (rhs, b_rhs),
+        )
+        if axis is not None
+    )
+    off_b = (
+        jnp.moveaxis(off_values, b_off, 0)
+        if b_off is not None
+        else jnp.broadcast_to(off_values[None], (axis_size, *off_values.shape))
+    )
+    diag_b = (
+        jnp.moveaxis(safe_diagonal, b_diag, 0)
+        if b_diag is not None
+        else jnp.broadcast_to(safe_diagonal[None], (axis_size, *safe_diagonal.shape))
+    )
+    rhs_b = (
+        jnp.moveaxis(rhs, b_rhs, 0)
+        if b_rhs is not None
+        else jnp.broadcast_to(rhs[None], (axis_size, *rhs.shape))
+    )
+    out = _sparse_trsv_p.bind(
+        indptr,
+        indices,
+        off_b,
+        diag_b,
+        diag_positions,
+        schedule,
+        rhs_b,
+        **params,
+    )
+    return out, 0
+
+
+batching.primitive_batchers[_sparse_trsv_p] = _sparse_trsv_batch
+
+
+def _substitute_triangular_dispatched(
     analysis: SparseTriangularAnalysis,
     raw_values: Array,
     safe_diagonal: Array,
@@ -596,7 +845,7 @@ def _substitute_triangular_cpu_ffi(
     transpose: bool,
     adjoint: bool,
 ) -> Array:
-    """Unpadded CSR triangular solve via CPU XLA FFI with arbitrary-order AD."""
+    """Platform-dispatched CSR triangular solve (CPU/CUDA/JAX) with arbitrary-order AD."""
     size = analysis.shape[0]
     if size == 0 or rhs_accum.shape[1] == 0:
         return jnp.zeros_like(rhs_accum)
@@ -611,20 +860,32 @@ def _substitute_triangular_cpu_ffi(
         fwd_indices = analysis.transpose_indices
         fwd_rows = analysis.transpose_row_indices
         fwd_off = trans_off
+        fwd_diag_pos = analysis.transpose_diagonal_positions
+        fwd_schedule = analysis.transpose_level_schedule
+        fwd_row_width = analysis.transpose_row_width
         fwd_upper = analysis.triangle == "lower"
         tr_indptr = analysis.indptr
         tr_indices = analysis.indices
         tr_off = raw_off
+        tr_diag_pos = analysis.diagonal_positions
+        tr_schedule = analysis.level_schedule
+        tr_row_width = analysis.row_width
         tr_upper = analysis.triangle == "upper"
     else:
         fwd_indptr = analysis.indptr
         fwd_indices = analysis.indices
         fwd_rows = analysis.row_indices
         fwd_off = raw_off
+        fwd_diag_pos = analysis.diagonal_positions
+        fwd_schedule = analysis.level_schedule
+        fwd_row_width = analysis.row_width
         fwd_upper = analysis.triangle == "upper"
         tr_indptr = analysis.transpose_indptr
         tr_indices = analysis.transpose_indices
         tr_off = trans_off
+        tr_diag_pos = analysis.transpose_diagonal_positions
+        tr_schedule = analysis.transpose_level_schedule
+        tr_row_width = analysis.transpose_row_width
         tr_upper = analysis.triangle == "lower"
 
     def matvec(x: Array) -> Array:
@@ -637,25 +898,33 @@ def _substitute_triangular_cpu_ffi(
         return diag_term + off_term
 
     def solve_fwd(_matvec: object, b: Array) -> Array:
-        return ffi_sparse_trsv(
+        return _sparse_trsv_p.bind(
+            fwd_indptr,
+            fwd_indices,
+            fwd_off,
+            safe_diagonal,
+            fwd_diag_pos,
+            fwd_schedule,
+            b,
             size=size,
             is_upper=fwd_upper,
-            indptr=fwd_indptr,
-            indices=fwd_indices,
-            off_values=fwd_off,
-            safe_diagonal=safe_diagonal,
-            rhs=b,
+            unit_diagonal=analysis.unit_diagonal,
+            row_width=fwd_row_width,
         )
 
     def solve_t(_matvec: object, b: Array) -> Array:
-        return ffi_sparse_trsv(
+        return _sparse_trsv_p.bind(
+            tr_indptr,
+            tr_indices,
+            tr_off,
+            safe_diagonal,
+            tr_diag_pos,
+            tr_schedule,
+            b,
             size=size,
             is_upper=tr_upper,
-            indptr=tr_indptr,
-            indices=tr_indices,
-            off_values=tr_off,
-            safe_diagonal=safe_diagonal,
-            rhs=b,
+            unit_diagonal=analysis.unit_diagonal,
+            row_width=tr_row_width,
         )
 
     return jax.lax.custom_linear_solve(
@@ -767,34 +1036,15 @@ def solve_sparse_triangular(
         jnp.ones((analysis.shape[0],), dtype=accum_dtype),
     )
     rhs_accum = rhs.astype(accum_dtype)
-    if (
-        accum_dtype in _NATIVE_TRSV_DTYPES
-        and sparse_cpu_ffi_available()
-        and _is_cpu_target(raw_values, rhs)
+    if accum_dtype in _NATIVE_TRSV_DTYPES and (
+        sparse_cpu_ffi_available() or _cusparse_precond_available()
     ):
-        solution_accum = _substitute_triangular_cpu_ffi(
+        solution_accum = _substitute_triangular_dispatched(
             analysis,
             raw_values,
             safe_diagonal,
             rhs_accum,
             accum_dtype,
-            transpose=transpose,
-            adjoint=adjoint,
-        )
-    elif (
-        accum_dtype in _NATIVE_TRSV_DTYPES
-        and analysis.shape[0] > 0
-        and analysis.indices.dtype == jnp.dtype(jnp.int32)
-        and analysis.indptr.dtype == jnp.dtype(jnp.int32)
-        and _is_cuda_target(raw_values, rhs)
-        and _cusparse_precond_available()
-    ):
-        solution_accum = _substitute_triangular_cuda_ffi(
-            analysis,
-            raw_values,
-            rhs_accum,
-            accum_dtype,
-            pivot_tolerance=tolerance,
             transpose=transpose,
             adjoint=adjoint,
         )

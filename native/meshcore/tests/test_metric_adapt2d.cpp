@@ -4,6 +4,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 #include "check.hpp"
@@ -184,6 +185,22 @@ void test_anisotropic_adapt2d() {
   }
   PHX_CHECK(std::fabs(total_area - 1.0) < 1e-11);
   PHX_CHECK(seen0 && seen1);
+
+  // Invalid lower_length / upper_length bounds must be refused.
+  phx_mc_metric_adapt2d_result bad_out{};
+  phx_mc_metric_adapt2d_request bad_req = req;
+  bad_req.lower_length = 0.0;
+  PHX_CHECK(phx_mc_metric2d_adapt(&bad_req, &bad_out) == PHX_MC_INVALID_ARGUMENT);
+  bad_req = req;
+  bad_req.lower_length = 2.0;
+  bad_req.upper_length = 1.0;
+  PHX_CHECK(phx_mc_metric2d_adapt(&bad_req, &bad_out) == PHX_MC_INVALID_ARGUMENT);
+  bad_req = req;
+  bad_req.upper_length = std::numeric_limits<double>::quiet_NaN();
+  PHX_CHECK(phx_mc_metric2d_adapt(&bad_req, &bad_out) == PHX_MC_INVALID_ARGUMENT);
+  bad_req = req;
+  bad_req.upper_length = std::numeric_limits<double>::infinity();
+  PHX_CHECK(phx_mc_metric2d_adapt(&bad_req, &bad_out) == PHX_MC_INVALID_ARGUMENT);
 }
 
 void test_mixed_template_closure() {

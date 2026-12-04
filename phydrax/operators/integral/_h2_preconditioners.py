@@ -334,7 +334,7 @@ def _add_dense_block(
     keep = block != 0
     if drop_tol > 0.0:
         is_diag = row_indices[:, None] == col_indices[None, :]
-        keep = keep & ((np.abs(block) >= drop_tol) | is_diag)
+        keep = keep & (~(np.abs(block) < drop_tol) | is_diag)
     nz_i, nz_j = np.nonzero(keep)
     if nz_i.size == 0:
         return

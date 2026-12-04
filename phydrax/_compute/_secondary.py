@@ -246,6 +246,11 @@ def _ptr(array: np.ndarray, /) -> int:
     return array.ctypes.data if array.size else 0
 
 
+def _require_real(array: np.ndarray, name: str, /) -> None:
+    if np.iscomplexobj(array):
+        raise TypeError(f"{name} must be a real-valued array, not complex.")
+
+
 def _bytes_view(payload: bytes, /) -> npt.NDArray[np.uint8]:
     return np.frombuffer(payload, dtype=np.uint8)
 
@@ -338,6 +343,12 @@ def common_info_stage_eval(
 ) -> NativeCommonInfoStageOutput:
     """Evaluate backward Q-values and candidate pure prescription equilibria."""
     library = _load_library()
+    _require_real(belief, "belief")
+    _require_real(next_beliefs, "next_beliefs")
+    _require_real(stage_cost_slice, "stage_cost_slice")
+    _require_real(next_values, "next_values")
+    _require_real(type_trans_slice, "type_trans_slice")
+    _require_real(obs_trans_slice, "obs_trans_slice")
     tc_c = np.ascontiguousarray(type_counts, dtype=np.int32)
     ac_c = np.ascontiguousarray(action_counts, dtype=np.int32)
     jt_c = np.ascontiguousarray(joint_types, dtype=np.int32)
@@ -351,13 +362,67 @@ def common_info_stage_eval(
     po_c = np.ascontiguousarray(prescription_offsets, dtype=np.int32)
     pa_c = np.ascontiguousarray(profile_actions, dtype=np.int32)
 
+    if tc_c.ndim != 1 or ac_c.ndim != 1 or tc_c.shape != ac_c.shape or tc_c.size == 0:
+        raise ValueError(
+            "type_counts and action_counts must be non-empty 1D arrays of equal length."
+        )
     num_players = tc_c.size
-    num_common_states = nv_c.shape[0]
+    if jt_c.ndim != 2 or jt_c.shape[1] != num_players or jt_c.shape[0] == 0:
+        raise ValueError("joint_types must have shape (num_joint_types, num_players).")
     num_joint_types = jt_c.shape[0]
+    if (
+        nv_c.ndim != 3
+        or nv_c.shape[1:] != (num_joint_types, num_players)
+        or nv_c.shape[0] == 0
+    ):
+        raise ValueError(
+            "next_values must have shape (num_common_states, num_joint_types, num_players)."
+        )
+    num_common_states = nv_c.shape[0]
+    if (
+        sc_c.ndim != 3
+        or sc_c.shape[0] != num_joint_types
+        or sc_c.shape[2] != num_players
+        or sc_c.shape[1] == 0
+    ):
+        raise ValueError(
+            "stage_cost_slice must have shape (num_joint_types, num_joint_actions, num_players)."
+        )
     num_joint_actions = sc_c.shape[1]
+    if pa_c.ndim != 2 or pa_c.shape[1] != num_joint_types or pa_c.shape[0] == 0:
+        raise ValueError(
+            "profile_actions must have shape (candidate_count, num_joint_types)."
+        )
     candidate_count = pa_c.shape[0]
-    total_types = int(np.sum(tc_c))
-    total_type_actions = int(np.sum(tc_c * ac_c))
+    if b_c.shape != (num_joint_types,):
+        raise ValueError("belief must have shape (num_joint_types,).")
+    if nb_c.shape != (num_common_states, num_joint_types):
+        raise ValueError(
+            "next_beliefs must have shape (num_common_states, num_joint_types)."
+        )
+    if tt_c.shape != (num_joint_types, num_joint_actions, num_joint_types):
+        raise ValueError(
+            "type_trans_slice must have shape (num_joint_types, num_joint_actions, num_joint_types)."
+        )
+    if ot_c.shape != (
+        num_joint_types,
+        num_joint_actions,
+        num_joint_types,
+        num_common_states,
+    ):
+        raise ValueError(
+            "obs_trans_slice must have shape (num_joint_types, num_joint_actions, num_joint_types, num_common_states)."
+        )
+    if po_c.shape != (num_players + 1,) or fp_c.ndim != 1:
+        raise ValueError(
+            "prescription_offsets must have shape (num_players + 1,) and flat_prescriptions must be 1D."
+        )
+    if np.any(tc_c <= 0) or np.any(ac_c <= 0):
+        raise ValueError("type_counts and action_counts must be strictly positive.")
+    total_types = int(np.sum(tc_c, dtype=np.int64))
+    total_type_actions = int(np.sum(tc_c.astype(np.int64) * ac_c.astype(np.int64)))
+    if int(po_c[0]) < 0 or int(po_c[-1]) > fp_c.size:
+        raise ValueError("prescription_offsets exceeds flat_prescriptions length.")
 
     out_q = np.empty((num_joint_types, num_joint_actions, num_players), dtype=np.float64)
     out_exp = np.empty((candidate_count, num_players), dtype=np.float64)
@@ -428,12 +493,35 @@ def master_eq_solve(
 ) -> NativeMasterEquationOutput:
     """Solve finite-state finite-population multinomial master equation backward."""
     library = _load_library()
+    _require_real(terminal_values, "terminal_values")
+    _require_real(running_costs, "running_costs")
+    _require_real(physical_transitions, "physical_transitions")
     lc_c = np.ascontiguousarray(lattice_counts, dtype=np.int32)
     tv_c = np.ascontiguousarray(terminal_values, dtype=np.float64)
     rc_c = np.ascontiguousarray(running_costs, dtype=np.float64)
     pt_c = np.ascontiguousarray(physical_transitions, dtype=np.float64)
+    if lc_c.ndim != 2 or lc_c.shape[0] == 0 or lc_c.shape[1] == 0:
+        raise ValueError("lattice_counts must have shape (num_laws, num_states).")
     num_laws, num_states = lc_c.shape
+    if tv_c.shape != (num_states, num_laws):
+        raise ValueError("terminal_values must have shape (num_states, num_laws).")
+    if horizon < 0 or population_size <= 0:
+        raise ValueError(
+            "horizon must be non-negative and population_size must be positive."
+        )
+    if (
+        rc_c.ndim != 4
+        or rc_c.shape[:3] != (horizon, num_laws, num_states)
+        or rc_c.shape[3] == 0
+    ):
+        raise ValueError(
+            "running_costs must have shape (horizon, num_laws, num_states, num_actions)."
+        )
     num_actions = rc_c.shape[3]
+    if pt_c.shape != (horizon, num_laws, num_states, num_actions, num_states):
+        raise ValueError(
+            "physical_transitions must have shape (horizon, num_laws, num_states, num_actions, num_states)."
+        )
 
     out_values = np.full((horizon + 1, num_states, num_laws), np.nan, dtype=np.float64)
     out_av = np.full(
@@ -485,17 +573,39 @@ def chaos_rqa(
     theiler_window: int,
     min_diag_len: int,
     min_vert_len: int,
+    return_matrices: bool = True,
 ) -> NativeChaosRqaOutput:
     """Compute tiled Recurrence Quantification Analysis (RQA) across cases."""
     library = _load_library()
+    _require_real(states, "states")
+    _require_real(radii, "radii")
+    if metric not in CHAOS_METRIC_CODES:
+        raise ValueError(f"Unsupported chaos metric: {metric!r}.")
     st_c = np.ascontiguousarray(states, dtype=np.float64)
     sv_c = np.ascontiguousarray(sample_valid, dtype=np.uint8)
     rad_c = np.ascontiguousarray(radii, dtype=np.float64)
+    if st_c.ndim != 3:
+        raise ValueError("states must have shape (case_count, n_samples, state_dim).")
     case_count, n_samples, state_dim = st_c.shape
+    if sv_c.shape != (case_count, n_samples):
+        raise ValueError("sample_valid must have shape (case_count, n_samples).")
+    if rad_c.shape != (case_count,):
+        raise ValueError("radii must have shape (case_count,).")
 
-    rec_u8 = np.empty((case_count, n_samples, n_samples), dtype=np.uint8)
-    elg_u8 = np.empty((case_count, n_samples, n_samples), dtype=np.uint8)
-    dists = np.empty((case_count, n_samples, n_samples), dtype=np.float64)
+    if return_matrices:
+        rec_u8 = np.empty((case_count, n_samples, n_samples), dtype=np.uint8)
+        elg_u8 = np.empty((case_count, n_samples, n_samples), dtype=np.uint8)
+        dists = np.empty((case_count, n_samples, n_samples), dtype=np.float64)
+        rec_ptr = _ptr(rec_u8)
+        elg_ptr = _ptr(elg_u8)
+        dists_ptr = _ptr(dists)
+    else:
+        rec_u8 = np.empty((0, 0, 0), dtype=np.uint8)
+        elg_u8 = np.empty((0, 0, 0), dtype=np.uint8)
+        dists = np.empty((0, 0, 0), dtype=np.float64)
+        rec_ptr = 0
+        elg_ptr = 0
+        dists_ptr = 0
     scalars = np.empty((case_count, 10), dtype=np.float64)
     dhist = np.empty((case_count, n_samples + 1), dtype=np.int32)
     vhist = np.empty((case_count, n_samples + 1), dtype=np.int32)
@@ -514,9 +624,9 @@ def chaos_rqa(
             _ptr(st_c),
             _ptr(sv_c),
             _ptr(rad_c),
-            _ptr(rec_u8),
-            _ptr(elg_u8),
-            _ptr(dists),
+            rec_ptr,
+            elg_ptr,
+            dists_ptr,
             _ptr(scalars),
             _ptr(dhist),
             _ptr(vhist),
@@ -548,10 +658,20 @@ def chaos_corr_sum(
 ) -> tuple[npt.NDArray[np.int64], npt.NDArray[np.float64]]:
     """Compute tiled O(1)-RAM Grassberger-Procaccia correlation sums across cases."""
     library = _load_library()
+    _require_real(states, "states")
+    _require_real(radii, "radii")
+    if metric not in CHAOS_METRIC_CODES:
+        raise ValueError(f"Unsupported chaos metric: {metric!r}.")
     st_c = np.ascontiguousarray(states, dtype=np.float64)
     sv_c = np.ascontiguousarray(sample_valid, dtype=np.uint8)
     rad_c = np.ascontiguousarray(radii, dtype=np.float64)
+    if st_c.ndim != 3:
+        raise ValueError("states must have shape (case_count, n_samples, state_dim).")
     case_count, n_samples, state_dim = st_c.shape
+    if sv_c.shape != (case_count, n_samples):
+        raise ValueError("sample_valid must have shape (case_count, n_samples).")
+    if rad_c.ndim != 1:
+        raise ValueError("radii must be a 1D array.")
     n_radii = rad_c.size
 
     pair_counts = np.empty((case_count,), dtype=np.int64)
@@ -676,7 +796,15 @@ def parse_wannier90_mmn_body(
     src_c = np.ascontiguousarray(edge_sources, dtype=np.int32)
     dst_c = np.ascontiguousarray(edge_targets, dtype=np.int32)
     sh_c = np.ascontiguousarray(edge_shifts, dtype=np.int32)
+    if src_c.ndim != 1 or dst_c.shape != src_c.shape:
+        raise ValueError(
+            "edge_sources and edge_targets must be 1D arrays of equal length."
+        )
     edge_count = src_c.size
+    if sh_c.shape != (edge_count, cell_rank):
+        raise ValueError("edge_shifts must have shape (edge_count, cell_rank).")
+    if band_count <= 0:
+        raise ValueError("band_count must be positive.")
     overlaps = np.empty((edge_count, band_count, band_count), dtype=np.complex128)
     err = _I32(0)
     status = ComputeStatus(
@@ -759,12 +887,24 @@ def cif_expand(
 ) -> NativeCifExpandOutput:
     """Expand CIF asymmetric-unit sites under symmetry with special-position merging."""
     library = _load_library()
+    _require_real(site_frac, "site_frac")
+    _require_real(op_rotations, "op_rotations")
+    _require_real(op_translations, "op_translations")
+    _require_real(cell_vectors, "cell_vectors")
     sf_c = np.ascontiguousarray(site_frac, dtype=np.float64)
     rot_c = np.ascontiguousarray(op_rotations, dtype=np.float64)
     tr_c = np.ascontiguousarray(op_translations, dtype=np.float64)
     cell_c = np.ascontiguousarray(cell_vectors, dtype=np.float64)
+    if sf_c.ndim != 2 or sf_c.shape[1] != 3 or sf_c.shape[0] == 0:
+        raise ValueError("site_frac must have shape (n_sites, 3).")
+    if rot_c.ndim != 3 or rot_c.shape[1:] != (3, 3) or rot_c.shape[0] == 0:
+        raise ValueError("op_rotations must have shape (n_ops, 3, 3).")
     n_sites = sf_c.shape[0]
     n_ops = rot_c.shape[0]
+    if tr_c.shape != (n_ops, 3):
+        raise ValueError("op_translations must have shape (n_ops, 3).")
+    if cell_c.shape != (3, 3):
+        raise ValueError("cell_vectors must have shape (3, 3).")
     max_exp = max(n_sites * n_ops, 1)
     out_frac = np.empty((max_exp, 3), dtype=np.float64)
     out_site_idx = np.empty((max_exp,), dtype=np.int64)
@@ -806,6 +946,8 @@ def parse_extxyz_coords(
 ) -> tuple[npt.NDArray[np.float64], int]:
     """Parse ``count`` ExtendedXYZ lines of ``<species> x y z ...`` into float64 coordinates."""
     library = _load_library()
+    if count < 0:
+        raise ValueError("count must be non-negative.")
     buf = _bytes_view(payload)
     out_pos = np.empty((count, 3), dtype=np.float64)
     err = _I32(0)
@@ -847,6 +989,9 @@ def hep_pack_events(
 ) -> NativeHepPackOutput:
     """Pack ragged host HEP events into fixed-capacity arrays."""
     library = _load_library()
+    _require_real(in_momenta, "in_momenta")
+    _require_real(in_rest_energies, "in_rest_energies")
+    _require_real(in_vertex_pos, "in_vertex_pos")
     ep_off = np.ascontiguousarray(event_particle_offsets, dtype=np.int64)
     ev_off = np.ascontiguousarray(event_vertex_offsets, dtype=np.int64)
     p_ids = np.ascontiguousarray(in_particle_ids, dtype=np.int64)
@@ -862,6 +1007,42 @@ def hep_pack_events(
     v_pos = np.ascontiguousarray(in_vertex_pos, dtype=np.float64)
     vi_off = np.ascontiguousarray(in_vtx_incoming_offsets, dtype=np.int64)
     vi_ids = np.ascontiguousarray(in_vtx_incoming_ids, dtype=np.int64)
+
+    if n_admitted_events < 0 or event_capacity < n_admitted_events:
+        raise ValueError("n_admitted_events must be in [0, event_capacity].")
+    if particle_capacity <= 0 or vertex_capacity <= 0:
+        raise ValueError("particle_capacity and vertex_capacity must be positive.")
+    if ep_off.shape != (n_admitted_events + 1,) or ev_off.shape != (
+        n_admitted_events + 1,
+    ):
+        raise ValueError("event offsets must have shape (n_admitted_events + 1,).")
+    total_p = p_ids.size
+    if (
+        p_ids.ndim != 1
+        or p_pdg.shape != (total_p,)
+        or p_roles.shape != (total_p,)
+        or p_pstat.shape != (total_p,)
+        or p_mom.shape != (total_p, 4)
+        or p_rest.shape != (total_p,)
+        or p_cf.shape != (total_p, 2)
+        or p_pv.shape != (total_p,)
+        or p_ev.shape != (total_p,)
+    ):
+        raise ValueError("Particle input array shapes are inconsistent.")
+    total_v = v_ids.size
+    if (
+        v_ids.ndim != 1
+        or v_pos.shape != (total_v, 4)
+        or vi_off.shape != (total_v + 1,)
+        or vi_ids.ndim != 1
+    ):
+        raise ValueError("Vertex input array shapes are inconsistent.")
+    if int(ep_off[0]) < 0 or int(ep_off[-1]) > total_p:
+        raise ValueError("event_particle_offsets exceeds particle array length.")
+    if int(ev_off[0]) < 0 or int(ev_off[-1]) > total_v:
+        raise ValueError("event_vertex_offsets exceeds vertex array length.")
+    if int(vi_off[0]) < 0 or int(vi_off[-1]) > vi_ids.size:
+        raise ValueError("in_vtx_incoming_offsets exceeds incoming IDs length.")
 
     inputs = _PhxHepPackInputs(
         n_admitted_events=n_admitted_events,

@@ -30,6 +30,9 @@ from phydrax.linalg.backends import _cusparse_precond_ffi as ffi
 from tools import build_cuda_wheels as cuda_build
 
 
+pytestmark = pytest.mark.strict_jax
+
+
 def _dense_to_csr(
     matrix: np.ndarray,
     *,
@@ -119,8 +122,115 @@ def _effective_triangular_dense(
     return dense
 
 
-def _install_host_triangular_stub(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Stub CUDA loading and FFI execution on CPU using exact NumPy solves."""
+def _host_ilu0_factor(
+    offsets: np.ndarray,
+    columns: np.ndarray,
+    values: np.ndarray,
+    *,
+    corrupt_on_failure: bool = False,
+) -> tuple[np.ndarray, int]:
+    n = offsets.shape[0] - 1
+    if not np.all(np.isfinite(values)):
+        return values.copy(), SparseFactorizationStatus.NONFINITE.value
+    dense = np.zeros((n, n), dtype=values.dtype)
+    pattern = np.zeros((n, n), dtype=np.bool_)
+    for row in range(n):
+        for pos in range(offsets[row], offsets[row + 1]):
+            col = columns[pos]
+            dense[row, col] = values[pos]
+            pattern[row, col] = True
+
+    def _fail() -> tuple[np.ndarray, int]:
+        out = values.copy()
+        if corrupt_on_failure and out.shape[0] > 0:
+            out[0] = np.nan
+        return out, SparseFactorizationStatus.ZERO_PIVOT.value
+
+    if not bool(np.all(np.diag(pattern))):
+        return _fail()
+    for row in range(n):
+        for k in range(row):
+            if not pattern[row, k]:
+                continue
+            pivot = dense[k, k]
+            if pivot == 0:
+                return _fail()
+            dense[row, k] = dense[row, k] / pivot
+            for col in range(k + 1, n):
+                if pattern[row, col] and pattern[k, col]:
+                    dense[row, col] = dense[row, col] - dense[row, k] * dense[k, col]
+        if dense[row, row] == 0:
+            return _fail()
+    out = np.empty_like(values)
+    for row in range(n):
+        for pos in range(offsets[row], offsets[row + 1]):
+            out[pos] = dense[row, columns[pos]]
+    return out, SparseFactorizationStatus.SUCCESS.value
+
+
+def _host_ic0_factor(
+    offsets: np.ndarray,
+    columns: np.ndarray,
+    values: np.ndarray,
+    *,
+    corrupt_on_failure: bool = False,
+) -> tuple[np.ndarray, int]:
+    n = offsets.shape[0] - 1
+    if not np.all(np.isfinite(values)):
+        return values.copy(), SparseFactorizationStatus.NONFINITE.value
+    dense = np.zeros((n, n), dtype=values.dtype)
+    pattern = np.zeros((n, n), dtype=np.bool_)
+    for row in range(n):
+        for pos in range(offsets[row], offsets[row + 1]):
+            col = columns[pos]
+            dense[row, col] = values[pos]
+            pattern[row, col] = True
+
+    def _fail() -> tuple[np.ndarray, int]:
+        out = values.copy()
+        if corrupt_on_failure and out.shape[0] > 0:
+            out[0] = np.nan
+        return out, SparseFactorizationStatus.NONPOSITIVE_PIVOT.value
+
+    if not bool(np.all(np.diag(pattern))):
+        return _fail()
+    lower = np.zeros((n, n), dtype=values.dtype)
+    for row in range(n):
+        for col in range(row):
+            if not pattern[row, col]:
+                continue
+            accum = dense[row, col]
+            for k in range(col):
+                if pattern[row, k] and pattern[col, k]:
+                    accum = accum - lower[row, k] * np.conj(lower[col, k])
+            lower[row, col] = accum / lower[col, col]
+        diag = dense[row, row]
+        for k in range(row):
+            if pattern[row, k]:
+                diag = diag - lower[row, k] * np.conj(lower[row, k])
+        real_diag = float(np.real(diag))
+        if not np.isfinite(real_diag) or real_diag <= 0.0:
+            return _fail()
+        lower[row, row] = np.sqrt(real_diag)
+    out = values.copy()
+    for row in range(n):
+        for pos in range(offsets[row], offsets[row + 1]):
+            col = columns[pos]
+            if col <= row:
+                out[pos] = lower[row, col]
+    return out, SparseFactorizationStatus.SUCCESS.value
+
+
+def _install_host_triangular_stub(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    rebuilt_on_factor: int = 0,
+    rebuilt_on_solve: int = 0,
+    corrupt_partial_factor_on_pivot_failure: bool = False,
+    force_nonfinite_factor_on_success: bool = False,
+    force_nonfinite_solution_on_success: bool = False,
+) -> None:
+    """Stub CUDA loading and FFI execution on CPU using exact NumPy ILU(0)/IC(0)/SpSV."""
     fake_component = CudaNativeComponent(
         name="cusparse_precond",
         path="/virtual/libphydrax_cuda_cusparse_precond.so",
@@ -153,16 +263,69 @@ def _install_host_triangular_stub(monkeypatch: pytest.MonkeyPatch) -> None:
                 jnp.asarray([0], dtype=jnp.int32),
             )
         if operation == "factor":
-            _, _, _, _, values = operands
-            return (
-                jnp.asarray([8], dtype=jnp.int32),
+            _, offsets, columns, _, values = operands
+            if mode_code == 2:
+                out_vals = (
+                    jnp.full_like(values, jnp.nan)
+                    if force_nonfinite_factor_on_success
+                    else values
+                )
+                return (
+                    jnp.asarray([8], dtype=jnp.int32),
+                    out_vals,
+                    jnp.asarray([0], dtype=jnp.int32),
+                    jnp.asarray([rebuilt_on_factor], dtype=jnp.int32),
+                )
+
+            def host_factor(
+                off_arr: np.ndarray,
+                col_arr: np.ndarray,
+                val_arr: np.ndarray,
+            ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+                off_np = np.asarray(off_arr, dtype=np.int32)
+                col_np = np.asarray(col_arr, dtype=np.int32)
+                val_np = np.asarray(val_arr)
+                if mode_code == 0:
+                    fac_vals, fac_status = _host_ilu0_factor(
+                        off_np,
+                        col_np,
+                        val_np,
+                        corrupt_on_failure=corrupt_partial_factor_on_pivot_failure,
+                    )
+                elif mode_code == 1:
+                    fac_vals, fac_status = _host_ic0_factor(
+                        off_np,
+                        col_np,
+                        val_np,
+                        corrupt_on_failure=corrupt_partial_factor_on_pivot_failure,
+                    )
+                else:
+                    raise AssertionError(f"Unexpected mode_code {mode_code!r}")
+                if (
+                    force_nonfinite_factor_on_success
+                    and fac_status == SparseFactorizationStatus.SUCCESS.value
+                    and fac_vals.shape[0] > 0
+                ):
+                    fac_vals = fac_vals.copy()
+                    fac_vals[0] = np.nan
+                return (
+                    np.asarray([8], dtype=np.int32),
+                    fac_vals.astype(val_np.dtype),
+                    np.asarray([fac_status], dtype=np.int32),
+                    np.asarray([rebuilt_on_factor], dtype=np.int32),
+                )
+
+            out_id, out_vals, out_status, out_rebuilt = jax.pure_callback(
+                host_factor,
+                results,
+                offsets,
+                columns,
                 values,
-                jnp.asarray([0], dtype=jnp.int32),
-                jnp.asarray([0], dtype=jnp.int32),
             )
+            return (out_id, out_vals, out_status, out_rebuilt)
         if operation == "solve":
             _, offsets, columns, _, values, rhs = operands
-            assert mode_code == 2
+            assert mode_code in (0, 1, 2)
 
             def host_solve(
                 off_arr: np.ndarray,
@@ -170,24 +333,90 @@ def _install_host_triangular_stub(monkeypatch: pytest.MonkeyPatch) -> None:
                 val_arr: np.ndarray,
                 rhs_arr: np.ndarray,
             ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-                mat = _effective_triangular_dense(
-                    np.asarray(off_arr),
-                    np.asarray(col_arr),
-                    np.asarray(val_arr),
-                    triangle,
-                    unit_diagonal,
-                )
+                off_np = np.asarray(off_arr, dtype=np.int32)
+                col_np = np.asarray(col_arr, dtype=np.int32)
+                val_np = np.asarray(val_arr)
+                rhs_np = np.asarray(rhs_arr)
+                if mode_code == 2:
+                    if not np.all(np.isfinite(val_np)) or not np.all(np.isfinite(rhs_np)):
+                        return (
+                            np.zeros_like(rhs_np, dtype=rhs_np.dtype),
+                            np.asarray([0], dtype=np.int32),
+                            np.asarray([rebuilt_on_solve], dtype=np.int32),
+                        )
+                    mat = _effective_triangular_dense(
+                        off_np,
+                        col_np,
+                        val_np,
+                        triangle,
+                        unit_diagonal,
+                    )
+                    if op_code == 1:
+                        mat = mat.T
+                    elif op_code == 2:
+                        mat = mat.conj().T
+                    flat_rhs = rhs_np.reshape((-1, mat.shape[0]))
+                    sol = np.linalg.solve(mat, flat_rhs.T).T.reshape(rhs_np.shape)
+                    if force_nonfinite_solution_on_success:
+                        sol = np.full_like(sol, np.nan)
+                    return (
+                        sol.astype(rhs_np.dtype),
+                        np.asarray([0], dtype=np.int32),
+                        np.asarray([rebuilt_on_solve], dtype=np.int32),
+                    )
+                if mode_code == 0:
+                    fac_vals, fac_status = _host_ilu0_factor(
+                        off_np,
+                        col_np,
+                        val_np,
+                        corrupt_on_failure=corrupt_partial_factor_on_pivot_failure,
+                    )
+                else:
+                    fac_vals, fac_status = _host_ic0_factor(
+                        off_np,
+                        col_np,
+                        val_np,
+                        corrupt_on_failure=corrupt_partial_factor_on_pivot_failure,
+                    )
+                if fac_status != SparseFactorizationStatus.SUCCESS.value or not np.all(
+                    np.isfinite(rhs_np)
+                ):
+                    out_sol = (
+                        np.full_like(rhs_np, np.nan)
+                        if corrupt_partial_factor_on_pivot_failure
+                        and fac_status != SparseFactorizationStatus.SUCCESS.value
+                        else np.zeros_like(rhs_np)
+                    )
+                    return (
+                        out_sol.astype(rhs_np.dtype),
+                        np.asarray([fac_status], dtype=np.int32),
+                        np.asarray([rebuilt_on_solve], dtype=np.int32),
+                    )
+                if mode_code == 0:
+                    lower = _effective_triangular_dense(
+                        off_np, col_np, fac_vals, "lower", True
+                    )
+                    upper = _effective_triangular_dense(
+                        off_np, col_np, fac_vals, "upper", False
+                    )
+                    mat = lower @ upper
+                else:
+                    lower = _effective_triangular_dense(
+                        off_np, col_np, fac_vals, "lower", False
+                    )
+                    mat = lower @ lower.conj().T
                 if op_code == 1:
                     mat = mat.T
                 elif op_code == 2:
                     mat = mat.conj().T
-                rhs_np = np.asarray(rhs_arr)
                 flat_rhs = rhs_np.reshape((-1, mat.shape[0]))
                 sol = np.linalg.solve(mat, flat_rhs.T).T.reshape(rhs_np.shape)
+                if force_nonfinite_solution_on_success:
+                    sol = np.full_like(sol, np.nan)
                 return (
                     sol.astype(rhs_np.dtype),
                     np.asarray([0], dtype=np.int32),
-                    np.asarray([0], dtype=np.int32),
+                    np.asarray([rebuilt_on_solve], dtype=np.int32),
                 )
 
             out_sol, out_status, out_rebuilt = jax.pure_callback(
@@ -202,6 +431,11 @@ def _install_host_triangular_stub(monkeypatch: pytest.MonkeyPatch) -> None:
         raise AssertionError(f"Unexpected operation {operation!r}")
 
     monkeypatch.setattr(ffi, "_call", fake_call)
+    ffi._make_analyze.cache_clear()
+    ffi._make_factor.cache_clear()
+    ffi._make_solve.cache_clear()
+    ffi._make_analyze_ad.cache_clear()
+    ffi._make_factor_ad.cache_clear()
 
 
 @pytest.mark.parametrize(
@@ -421,9 +655,10 @@ def test_triangular_implicit_ad_and_vmap_via_host_stub(
     db = jnp.asarray(db_raw, dtype=dtype)
     # Forward-mode JVP must match reverse-mode inner product and finite difference.
     _, jvp_val = jax.jvp(loss, (storage.values, rhs), (dv, db))
+    step = jnp.asarray(eps, dtype=dtype)
     fd_val = (
-        loss(storage.values + eps * dv, rhs + eps * db)
-        - loss(storage.values - eps * dv, rhs - eps * db)
+        loss(storage.values + step * dv, rhs + step * db)
+        - loss(storage.values - step * dv, rhs - step * db)
     ) / (2.0 * eps)
     # In JAX, grad(L) for real-valued L(z) satisfies dL = Re(sum(g * dz)).
     vjp_val = jnp.real(jnp.sum(grad_v * dv) + jnp.sum(grad_b * db))
@@ -515,6 +750,210 @@ def test_vmap_batching_via_host_stub(monkeypatch: pytest.MonkeyPatch) -> None:
 
     solutions, statuses, _ = jax.vmap(single)(batched_vals, batched_rhs)
     assert np.all(np.asarray(statuses) == SparseTriangularStatus.SUCCESS.value)
+    np.testing.assert_allclose(
+        np.asarray(solutions[0]),
+        np.linalg.solve(mat_a, np.asarray(batched_rhs[0])),
+        rtol=1e-12,
+    )
+    np.testing.assert_allclose(
+        np.asarray(solutions[1]),
+        np.linalg.solve(mat_b, np.asarray(batched_rhs[1])),
+        rtol=1e-12,
+    )
+
+
+@pytest.mark.parametrize(
+    "dtype",
+    [np.dtype(np.float64), np.dtype(np.complex128)],
+)
+@pytest.mark.parametrize("mode", ["ilu0", "ic0"])
+@pytest.mark.parametrize("op", ["non_transpose", "transpose", "conjugate_transpose"])
+def test_ilu0_and_ic0_factorize_solve_and_ad_via_host_stub(
+    monkeypatch: pytest.MonkeyPatch,
+    dtype: np.dtype,
+    mode: Literal["ilu0", "ic0"],
+    op: ffi.CusparseSolveOp,
+) -> None:
+    _install_host_triangular_stub(monkeypatch)
+    mat = _sample_spd_dense(dtype, n=5)
+    storage = _dense_to_csr(mat)
+    if np.issubdtype(dtype, np.complexfloating):
+        rhs = jnp.asarray(
+            [1.0 - 0.5j, -0.3 + 0.8j, 0.7 + 0.2j, -1.1 + 0.4j, 0.6 - 0.2j], dtype=dtype
+        )
+        weights = jnp.asarray(
+            [0.5 + 0.2j, -0.3 + 0.7j, 0.9 - 0.4j, 0.2 + 0.6j, -0.4 + 0.1j], dtype=dtype
+        )
+    else:
+        rhs = jnp.asarray([1.0, -0.3, 0.7, -1.1, 0.6], dtype=dtype)
+        weights = jnp.asarray([0.5, -0.3, 0.9, 0.2, -0.4], dtype=dtype)
+
+    tok = ffi.analyze(
+        storage.values,
+        storage.indptr,
+        storage.indices,
+        partition=29,
+        capacity=4,
+        mode=mode,
+    )
+    fac = ffi.factorize(tok, storage.values)
+    assert int(fac.status[0]) == SparseFactorizationStatus.SUCCESS.value
+    assert int(fac.native_rebuilds[0]) == 0
+
+    solution, status, rebuilt = ffi.solve(fac, rhs, op=op)
+    assert int(status[0]) == SparseFactorizationStatus.SUCCESS.value
+    assert int(rebuilt[0]) == 0
+    op_mat = (
+        mat if op == "non_transpose" else (mat.T if op == "transpose" else mat.conj().T)
+    )
+    expected = np.linalg.solve(op_mat, np.asarray(rhs))
+    np.testing.assert_allclose(np.asarray(solution), expected, rtol=1e-11, atol=1e-11)
+
+    def loss(b: Array) -> Array:
+        sol, _, _ = ffi.solve(fac, b, op=op)
+        return jnp.real(jnp.vdot(weights, sol))
+
+    grad_b = jax.grad(loss)(rhs)
+    eps = 1e-6
+    rng = np.random.default_rng(101)
+    db_raw = rng.standard_normal(rhs.shape)
+    if np.issubdtype(dtype, np.complexfloating):
+        db_raw = db_raw + 1j * rng.standard_normal(rhs.shape)
+    db = jnp.asarray(db_raw, dtype=dtype)
+    _, jvp_val = jax.jvp(loss, (rhs,), (db,))
+    step = jnp.asarray(eps, dtype=dtype)
+    fd_val = (loss(rhs + step * db) - loss(rhs - step * db)) / (2.0 * eps)
+    vjp_val = jnp.real(jnp.sum(grad_b * db))
+    np.testing.assert_allclose(float(jvp_val), float(fd_val), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(float(vjp_val), float(fd_val), rtol=1e-5, atol=1e-5)
+
+
+def test_ilu0_and_ic0_pivot_failure_precedence_over_nonfinite_partial_factors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_host_triangular_stub(
+        monkeypatch, corrupt_partial_factor_on_pivot_failure=True
+    )
+    mat = _sample_spd_dense(np.dtype(np.float64), n=4)
+    storage = _dense_to_csr(mat)
+    rhs = jnp.ones((4,), dtype=jnp.float64)
+
+    # ILU(0) zero pivot on finite input must report ZERO_PIVOT even when the
+    # native kernel leaves NaN in partial factor values.
+    zero_diag_vals = storage.values.at[0].set(jnp.asarray(0.0, dtype=jnp.float64))
+    tok_ilu = ffi.analyze(
+        zero_diag_vals,
+        storage.indptr,
+        storage.indices,
+        partition=31,
+        capacity=4,
+        mode="ilu0",
+    )
+    fac_ilu = ffi.factorize(tok_ilu, zero_diag_vals)
+    assert bool(jnp.any(jnp.isnan(fac_ilu.factor_values)))
+    assert int(fac_ilu.status[0]) == SparseFactorizationStatus.ZERO_PIVOT.value
+    _, solve_ilu_status, _ = ffi.solve(fac_ilu, rhs)
+    assert int(solve_ilu_status[0]) == SparseFactorizationStatus.ZERO_PIVOT.value
+
+    # IC(0) nonpositive pivot on finite indefinite input must report NONPOSITIVE_PIVOT
+    # even when the native kernel leaves NaN in partial factor values.
+    indef = mat.copy()
+    indef[1, 1] = -4.0
+    stor_indef = _dense_to_csr(indef)
+    tok_ic = ffi.analyze(
+        stor_indef.values,
+        stor_indef.indptr,
+        stor_indef.indices,
+        partition=31,
+        capacity=4,
+        mode="ic0",
+    )
+    fac_ic = ffi.factorize(tok_ic, stor_indef.values)
+    assert bool(jnp.any(jnp.isnan(fac_ic.factor_values)))
+    assert int(fac_ic.status[0]) == SparseFactorizationStatus.NONPOSITIVE_PIVOT.value
+    _, solve_ic_status, _ = ffi.solve(fac_ic, rhs)
+    assert int(solve_ic_status[0]) == SparseFactorizationStatus.NONPOSITIVE_PIVOT.value
+
+    # Non-finite input values take precedence over pivot failures and report NONFINITE.
+    nan_vals = zero_diag_vals.at[1].set(jnp.asarray(jnp.nan, dtype=jnp.float64))
+    fac_ilu_nan = ffi.factorize(tok_ilu, nan_vals)
+    assert int(fac_ilu_nan.status[0]) == SparseFactorizationStatus.NONFINITE.value
+    fac_ic_nan = ffi.factorize(tok_ic, nan_vals)
+    assert int(fac_ic_nan.status[0]) == SparseFactorizationStatus.NONFINITE.value
+
+    # Non-finite RHS takes precedence over stored pivot failure and reports NONFINITE.
+    nan_rhs = jnp.asarray([1.0, jnp.inf, 0.0, 1.0], dtype=jnp.float64)
+    _, solve_nan_rhs_status, _ = ffi.solve(fac_ic, nan_rhs)
+    assert int(solve_nan_rhs_status[0]) == SparseFactorizationStatus.NONFINITE.value
+
+    # Finite input with raw_status == 0 but non-finite factor/solution still reports NONFINITE.
+    _install_host_triangular_stub(monkeypatch, force_nonfinite_factor_on_success=True)
+    fac_bad_out = ffi.factorize(tok_ilu, storage.values)
+    assert int(fac_bad_out.status[0]) == SparseFactorizationStatus.NONFINITE.value
+
+    _install_host_triangular_stub(monkeypatch, force_nonfinite_solution_on_success=True)
+    fac_ok = ffi.factorize(tok_ilu, storage.values)
+    assert int(fac_ok.status[0]) == SparseFactorizationStatus.SUCCESS.value
+    _, sol_bad_status, _ = ffi.solve(fac_ok, rhs)
+    assert int(sol_bad_status[0]) == SparseFactorizationStatus.NONFINITE.value
+
+
+@pytest.mark.parametrize("mode", ["ilu0", "ic0"])
+def test_ilu0_and_ic0_rebuilt_propagation_and_vmap_via_host_stub(
+    monkeypatch: pytest.MonkeyPatch,
+    mode: Literal["ilu0", "ic0"],
+) -> None:
+    _install_host_triangular_stub(monkeypatch, rebuilt_on_factor=1, rebuilt_on_solve=1)
+    mat_a = _sample_spd_dense(np.dtype(np.float64), n=4)
+    mat_b = mat_a * 2.0
+    storage_a = _dense_to_csr(mat_a)
+    storage_b = _dense_to_csr(mat_b)
+    rhs_single = jnp.asarray([1.0, -2.0, 3.0, -4.0], dtype=jnp.float64)
+
+    tok_single = ffi.analyze(
+        storage_a.values,
+        storage_a.indptr,
+        storage_a.indices,
+        partition=37,
+        capacity=4,
+        mode=mode,
+    )
+    fac_single = ffi.factorize(tok_single, storage_a.values)
+    assert int(fac_single.status[0]) == SparseFactorizationStatus.SUCCESS.value
+    assert int(fac_single.native_rebuilds[0]) == 1
+    sol_single, status_single, rebuilt_single = ffi.solve(fac_single, rhs_single)
+    assert int(status_single[0]) == SparseFactorizationStatus.SUCCESS.value
+    assert int(rebuilt_single[0]) == 1
+    np.testing.assert_allclose(
+        np.asarray(sol_single),
+        np.linalg.solve(mat_a, np.asarray(rhs_single)),
+        rtol=1e-12,
+    )
+
+    batched_vals = jnp.stack((storage_a.values, storage_b.values), axis=0)
+    batched_rhs = jnp.asarray(
+        [[1.0, 2.0, 3.0, 4.0], [4.0, 3.0, 2.0, 1.0]], dtype=jnp.float64
+    )
+
+    def single(values: Array, rhs: Array) -> tuple[Array, Array, Array, Array]:
+        tok = ffi.analyze(
+            values,
+            storage_a.indptr,
+            storage_a.indices,
+            partition=41,
+            capacity=4,
+            mode=mode,
+        )
+        fac = ffi.factorize(tok, values)
+        sol, sol_status, sol_rebuilt = ffi.solve(fac, rhs)
+        return sol, sol_status, fac.native_rebuilds, sol_rebuilt
+
+    solutions, statuses, fac_rebuilds, solve_rebuilds = jax.vmap(single)(
+        batched_vals, batched_rhs
+    )
+    assert np.all(np.asarray(statuses) == SparseFactorizationStatus.SUCCESS.value)
+    assert np.all(np.asarray(fac_rebuilds) == 1)
+    assert np.all(np.asarray(solve_rebuilds) == 1)
     np.testing.assert_allclose(
         np.asarray(solutions[0]),
         np.linalg.solve(mat_a, np.asarray(batched_rhs[0])),
@@ -739,5 +1178,20 @@ def test_gpu_lru_eviction_transparent_rebuild_and_zero_pivots() -> None:
         assert (
             int(fac_indef.status[0]) == SparseFactorizationStatus.NONPOSITIVE_PIVOT.value
         )
+
+        # Zero diagonal entry triggers ILU0 ZERO_PIVOT (never SUCCESS).
+        zero_diag_vals = stor_a.values.at[0].set(jnp.asarray(0.0, dtype=jnp.float64))
+        fac_zero = ffi.factorize(
+            ffi.analyze(
+                zero_diag_vals,
+                stor_a.indptr,
+                stor_a.indices,
+                partition=partition,
+                capacity=2,
+                mode="ilu0",
+            ),
+            zero_diag_vals,
+        )
+        assert int(fac_zero.status[0]) == SparseFactorizationStatus.ZERO_PIVOT.value
     finally:
         ffi.release_partition(partition)

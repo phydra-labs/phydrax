@@ -90,8 +90,15 @@ PHX_MC_API int32_t phx_mc_algebraic_krawczyk_cert(int32_t n, int64_t term_count,
  * `param_lower`/`param_upper` enclose the parameter interval, `box_lower`/
  * `box_upper` (length `equation_count`) enclose the unknown box, and
  * `precond_lower`/`precond_upper` (row-major n x n) enclose the preconditioner R.
+ * The six optional enclosure arrays `center_lower`/`center_upper`,
+ * `radius_lower`/`radius_upper`, and `weight_lower`/`weight_upper` (each of
+ * length `equation_count`) must be either all null (in which case `box_lower`
+ * and `box_upper` are treated as exact binary64 box endpoints) or all non-null
+ * outward-rounded enclosures of the exact rational center, radius, and
+ * contraction weights (`radius` when nonzero, `1` for point coordinates).
  * Sets `*decision` to PHX_MC_CERT_TRUE if rigorous outer bounds certify both
- * theta < 1 and K(box) <= box; PHX_MC_CERT_FALSE if rigorous inner/lower bounds
+ * theta < 1 and K(box) <= box; PHX_MC_CERT_FALSE only when sound interval
+ * enclosures over the ENTIRE parameter interval `[param_lower, param_upper]`
  * prove exact theta >= 1 or |R f(center)| + spread_lower > radius_upper; else
  * PHX_MC_CERT_UNDECIDED. Also writes rigorous enclosures `[theta_lower,
  * theta_upper]` and outer image bounds `out_image_lower`/`out_image_upper`.
@@ -100,7 +107,9 @@ PHX_MC_API int32_t phx_mc_algebraic_continuation_tube(
     int32_t equation_count, int64_t term_count, const int32_t* equation_indices,
     const int32_t* exponents, const double* coeff_lower, const double* coeff_upper,
     const int32_t* unknown_columns, int32_t param_column, double param_lower, double param_upper,
-    const double* box_lower, const double* box_upper, const double* precond_lower,
+    const double* box_lower, const double* box_upper, const double* center_lower,
+    const double* center_upper, const double* radius_lower, const double* radius_upper,
+    const double* weight_lower, const double* weight_upper, const double* precond_lower,
     const double* precond_upper, int32_t* decision, double* theta_lower, double* theta_upper,
     double* out_image_lower, double* out_image_upper);
 

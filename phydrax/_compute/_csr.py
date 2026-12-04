@@ -19,8 +19,8 @@ from ._runtime import (
     _P,
     _raise_for_call,
     compute_available,
-    ComputeLibrary,
     ComputeStatus,
+    ComputeUnavailableError,
     register_signatures,
 )
 
@@ -103,28 +103,14 @@ _CSR_SIGNATURES: dict[str, tuple[Any, tuple[Any, ...]]] = {
 register_signatures(_CSR_SIGNATURES)
 
 
-def _fn(library: ComputeLibrary, name: str, /) -> Any:
-    """Resolve a CSR C ABI symbol, lazily binding if loaded before import."""
-    functions: Any = library._functions
-    existing = functions.get(name)
-    if existing is not None:
-        return existing
-    restype, argtypes = _CSR_SIGNATURES[name]
-    function: Any = library._library[name]
-    function.restype = restype
-    function.argtypes = argtypes
-    functions[name] = function
-    return function
-
-
 def csr_compute_available() -> bool:
     """Whether the native compute library is loaded and exports the CSR ABI."""
     if not compute_available():
         return False
     library = _load_library()
     try:
-        _fn(library, "phx_compute_dae_matching_and_scc")
-    except AttributeError:
+        _ = library["phx_compute_dae_matching_and_scc"]
+    except ComputeUnavailableError:
         return False
     return True
 
@@ -167,7 +153,7 @@ def tarjan_scc(
     out_offsets = np.empty((num_vertices + 1,), dtype=np.int64)
     out_num_sccs = _I64(0)
     status = ComputeStatus(
-        _fn(library, "phx_compute_tarjan_scc")(
+        library["phx_compute_tarjan_scc"](
             num_vertices,
             _ptr(offsets_c),
             _ptr(neighbors_c),
@@ -202,7 +188,7 @@ def dae_matching_and_scc(
     out_scc_offsets = np.empty((num_variables + 1,), dtype=np.int64)
     out_num_sccs = _I64(0)
     status = ComputeStatus(
-        _fn(library, "phx_compute_dae_matching_and_scc")(
+        library["phx_compute_dae_matching_and_scc"](
             num_equations,
             num_variables,
             _ptr(max_orders_c),
@@ -260,7 +246,7 @@ def dist_partition_proposals(
     out_proposals = np.empty((num_rows, 5), dtype=np.int64)
     out_target_offsets = np.empty((part_count + 1,), dtype=np.int64)
     status = ComputeStatus(
-        _fn(library, "phx_compute_dist_partition_proposals")(
+        library["phx_compute_dist_partition_proposals"](
             num_rows,
             part_count,
             _ptr(offsets_c),
@@ -299,7 +285,7 @@ def dist_unweighted_cut(
     edge_labels_c = np.ascontiguousarray(edge_labels, dtype=np.int32)
     out_cut = _I64(0)
     status = ComputeStatus(
-        _fn(library, "phx_compute_dist_unweighted_cut")(
+        library["phx_compute_dist_unweighted_cut"](
             entity_ids_c.size,
             _ptr(offsets_c),
             _ptr(neighbors_c),
@@ -334,7 +320,7 @@ def wolff_cluster_step(
     state_c = np.ascontiguousarray(state, dtype=np.int32)
     state_out = np.empty((state_c.size,), dtype=np.int32)
     status = ComputeStatus(
-        _fn(library, "phx_compute_wolff_cluster_step")(
+        library["phx_compute_wolff_cluster_step"](
             state_c.size,
             _ptr(offsets_c),
             _ptr(neighbors_c),
@@ -378,7 +364,7 @@ def shortest_path_field(
     out_sweeps = _I32(0)
     out_work = _I64(0)
     status = ComputeStatus(
-        _fn(library, "phx_compute_shortest_path_field")(
+        library["phx_compute_shortest_path_field"](
             num_vertices,
             costs_c.size,
             sources_c.size,
@@ -434,7 +420,7 @@ def spatial_query_pairs(
     out_num_pairs = _I64(0)
     handle = _P(0)
     status = ComputeStatus(
-        _fn(library, "phx_compute_spatial_query_pairs_create")(
+        library["phx_compute_spatial_query_pairs_create"](
             num_source,
             num_target,
             dim,
@@ -458,7 +444,7 @@ def spatial_query_pairs(
         out_targets = np.empty((num_pairs,), dtype=np.int32)
         if num_pairs > 0:
             copy_status = ComputeStatus(
-                _fn(library, "phx_compute_spatial_query_pairs_copy")(
+                library["phx_compute_spatial_query_pairs_copy"](
                     handle,
                     _ptr(out_sources),
                     _ptr(out_targets),
@@ -469,4 +455,4 @@ def spatial_query_pairs(
         return out_sources, out_targets
     finally:
         if handle.value:
-            _fn(library, "phx_compute_spatial_query_pairs_destroy")(handle)
+            library["phx_compute_spatial_query_pairs_destroy"](handle)

@@ -367,6 +367,60 @@ void test_malformed_and_overflow_refusals() {
   phx_mc_brep_text_free(doc);
 }
 
+void test_serialize_nonmonotonic_offsets_and_real_error_offset() {
+  // 1. Non-monotonic record_child_offsets with null child buffers must refuse before deref.
+  const std::vector<int64_t> empty_off = {0};
+  const std::string g0 = "1e-07\n0 0 0\n0 0";
+  const std::string g1 = "1e-07\n1 0 0\n0 0";
+  const std::string geom_all = g0 + g1;
+  const std::vector<int64_t> geom_off = {0, static_cast<int64_t>(g0.size()),
+                                         static_cast<int64_t>(geom_all.size())};
+  const std::vector<int32_t> kinds = {0, 0};
+  const std::string flags = "01011010101101";
+  const std::vector<int64_t> bad_child_off = {0, 2, 0};
+
+  phx_mc_brep_text_serialize_request req{};
+  req.version = 1;
+  req.root_orientation = 0;
+  req.root_record_index = 1;
+  req.root_location = 0;
+  req.location_count = 0;
+  req.location_offsets = empty_off.data();
+  req.curve2d_count = 0;
+  req.curve2d_offsets = empty_off.data();
+  req.curve3d_count = 0;
+  req.curve3d_offsets = empty_off.data();
+  req.surface_count = 0;
+  req.surface_offsets = empty_off.data();
+  req.record_count = 2;
+  req.record_kinds = kinds.data();
+  req.record_geom_offsets = geom_off.data();
+  req.record_geom_bytes = geom_all.data();
+  req.record_flags_7 = flags.data();
+  req.record_child_offsets = bad_child_off.data();
+  req.child_orientations = nullptr;
+  req.child_record_indices = nullptr;
+  req.child_locations = nullptr;
+
+  phx_mc_brep_text_bytes* out_bytes = nullptr;
+  PHX_CHECK(phx_mc_brep_text_serialize(&req, &out_bytes) == PHX_MC_INVALID_INPUT);
+  PHX_CHECK(out_bytes == nullptr);
+
+  // 2. Overflowing real token must report error_byte_offset at token start (tok_start), not end.
+  const std::string overflow_brep =
+      "DBRep_DrawableShape\nCASCADE Topology V1, (c) Matra-Datavision\n"
+      "Locations 0\nCurve2ds 0\nCurves 1\n1   1e999 0 0 1 0 0\n";
+  const auto expected_offset = static_cast<int64_t>(overflow_brep.find("1e999"));
+  phx_mc_brep_text_doc* doc = nullptr;
+  phx_mc_brep_text_summary summary{};
+  PHX_CHECK(phx_mc_brep_text_parse(overflow_brep.data(), static_cast<int64_t>(overflow_brep.size()),
+                                   &doc, &summary) == PHX_MC_INVALID_INPUT);
+  PHX_CHECK(doc != nullptr);
+  PHX_CHECK(summary.error_kind == PHX_MC_IO_ERR_MALFORMED);
+  PHX_CHECK(summary.error_byte_offset == expected_offset);
+  phx_mc_brep_text_free(doc);
+}
+
 }  // namespace
 
 int main() {
@@ -374,5 +428,6 @@ int main() {
   test_parse_v3_bspline_and_swept();
   test_serialize_and_reparse_roundtrip();
   test_malformed_and_overflow_refusals();
+  test_serialize_nonmonotonic_offsets_and_real_error_offset();
   return phx::mc::test::finish("test_brep_text_codec");
 }

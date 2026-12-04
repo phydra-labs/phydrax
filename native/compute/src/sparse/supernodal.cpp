@@ -95,6 +95,7 @@ struct ArenaSizes {
   std::size_t max_stack = 0;
   int64_t max_columns = 0;
   int64_t max_update = 0;
+  int64_t max_height = 0;
   bool valid = false;
 };
 
@@ -110,6 +111,7 @@ ArenaSizes compute_arena_sizes(const phx_sparse_supernodal_view& view) noexcept 
     const int64_t u = h - c;
     if (c > sizes.max_columns) sizes.max_columns = c;
     if (u > sizes.max_update) sizes.max_update = u;
+    if (h > sizes.max_height) sizes.max_height = h;
     std::size_t hh = 0;
     std::size_t uu = 0;
     if (!checked_mul_size(static_cast<std::size_t>(h), static_cast<std::size_t>(h), hh) ||
@@ -246,13 +248,13 @@ int32_t factor_typed(int64_t batch_count, const phx_sparse_supernodal_view& view
   using Ops = ScalarOps<T>;
   using Real = typename Ops::Real;
 
-  if (view.factor_size > std::numeric_limits<int32_t>::max() ||
-      view.size > std::numeric_limits<int32_t>::max()) {
+  constexpr int64_t kMaxI32 = std::numeric_limits<int32_t>::max();
+  if (view.factor_size > kMaxI32 || view.size > kMaxI32) {
     return PHX_COMPUTE_INDEX_RANGE_ERROR;
   }
 
   const ArenaSizes arenas = compute_arena_sizes(view);
-  if (!arenas.valid) return PHX_COMPUTE_INDEX_RANGE_ERROR;
+  if (!arenas.valid || arenas.max_height > kMaxI32) return PHX_COMPUTE_INDEX_RANGE_ERROR;
 
   std::vector<T> front_arena(arenas.max_front);
   std::vector<T> stack_arena(arenas.max_stack);
@@ -485,11 +487,17 @@ int32_t solve_typed(int32_t panels_dtype, int32_t rhs_dtype, int64_t batch_count
     return PHX_COMPUTE_OK;
   }
 
+  constexpr int64_t kMaxI32 = std::numeric_limits<int32_t>::max();
+  if (size > kMaxI32 || nrhs > kMaxI32) {
+    return PHX_COMPUTE_INDEX_RANGE_ERROR;
+  }
+
   int64_t max_u = 0;
   for (int64_t node = 0; node < view.num_supernodes; ++node) {
     const int64_t c = view.supernode_columns[node + 1] - view.supernode_columns[node];
     const int64_t h = view.row_offsets[node + 1] - view.row_offsets[node];
-    if (h < c) return PHX_COMPUTE_INVALID_INPUT;
+    if (c < 0 || h < c) return PHX_COMPUTE_INVALID_INPUT;
+    if (h > kMaxI32) return PHX_COMPUTE_INDEX_RANGE_ERROR;
     if (h - c > max_u) max_u = h - c;
   }
 
@@ -653,8 +661,11 @@ int32_t tangent_typed(int32_t panels_dtype, int32_t seed_dtype, int64_t batch_co
   using Ops = ScalarOps<T>;
   using Real = typename Ops::Real;
 
+  constexpr int64_t kMaxI32 = std::numeric_limits<int32_t>::max();
   const ArenaSizes arenas = compute_arena_sizes(view);
-  if (!arenas.valid) return PHX_COMPUTE_INDEX_RANGE_ERROR;
+  if (!arenas.valid || view.size > kMaxI32 || arenas.max_height > kMaxI32) {
+    return PHX_COMPUTE_INDEX_RANGE_ERROR;
+  }
 
   std::vector<T> front_arena(arenas.max_front);
   std::vector<T> stack_arena(arenas.max_stack);
@@ -866,8 +877,11 @@ int32_t product_typed(int32_t left_dtype, int32_t right_dtype, int64_t batch_cou
                       const void* right_raw, T* out_prod_all) {
   using Ops = ScalarOps<T>;
 
+  constexpr int64_t kMaxI32 = std::numeric_limits<int32_t>::max();
   const ArenaSizes arenas = compute_arena_sizes(view);
-  if (!arenas.valid) return PHX_COMPUTE_INDEX_RANGE_ERROR;
+  if (!arenas.valid || view.size > kMaxI32 || arenas.max_height > kMaxI32) {
+    return PHX_COMPUTE_INDEX_RANGE_ERROR;
+  }
 
   std::vector<T> front_arena(arenas.max_front);
   std::vector<T> prod_arena(arenas.max_front);

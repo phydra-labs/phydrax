@@ -121,10 +121,15 @@ These are candidate contracts, not GPU-performance or release qualification.
 ### Optional CPU `libcint` molecular integrals and ECP
 
 Install `phydrax[libcint]` (`phydrax-libcint==0.2.2`, or set
-`PHYDRAX_LIBCINT_LIBRARY` for local builds) for explicit CPU FP64 molecular
-Gaussian integrals, scalar ECP integrals, and analytic first and second nuclear
-derivatives backed by BSD-2-Clause `libcint` through a plain C ABI and CPU XLA
-FFI boundary.
+`PHYDRAX_LIBCINT_LIBRARY` to a built `libphydrax_libcint.{so,dylib}` /
+`phydrax_libcint.dll` or raw `libcint` shared library for local builds) for
+explicit CPU FP64 molecular Gaussian integrals, scalar ECP integrals, and
+analytic first and second nuclear derivatives through a plain C ABI and CPU XLA
+FFI boundary. `phydrax-libcint` does not statically bundle `libcint`: it
+dynamically binds an externally provided BSD-2-Clause `libcint` shared library
+at runtime, auto-discovered from `pyscf` (`phydrax[chemistry]`), a system
+`libcint` installation, or `PHYDRAX_LIBCINT_LIBRARY` (with an optional sibling
+`libcgto` library for ECP evaluation where required).
 
 - `LibcintIntegralPlan` selects `"direct"` (Schwarz-screened integral-direct J/K,
   the default when no auxiliary basis is provided), `"dense"` (8-fold symmetric

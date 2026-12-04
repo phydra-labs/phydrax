@@ -1651,7 +1651,7 @@ bool extract_number_value(const StepDocument& doc, const StepValue& val, double&
   return false;
 }
 
-bool extract_bool_enum(const StepDocument& doc, const StepValue& val, uint8_t& out) noexcept {
+bool extract_bool_enum(const StepDocument& doc, const StepValue& val, uint8_t& out) {
   if (val.kind != StepValueKind::kEnum || val.type_name_id == kInvalidIndex) {
     return false;
   }

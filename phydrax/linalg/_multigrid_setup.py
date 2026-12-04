@@ -2859,7 +2859,7 @@ def _smoothing_spectral_radius(matrix: sp.csr_matrix, /) -> float:
     """
     dimension = matrix.shape[0]
     if sparse_cpu_available() and matrix.dtype in _NATIVE_AMG_DTYPES:
-        canonical = matrix.tocsr(copy=False)
+        canonical = matrix.tocsr(copy=True)
         canonical.sum_duplicates()
         canonical.sort_indices()
         radius = amg_arnoldi_radius(
@@ -2923,7 +2923,7 @@ def _smooth_prolongator(
         and prolongator.dtype in _NATIVE_AMG_DTYPES
     )
     if use_native:
-        canonical = matrix.tocsr(copy=False)
+        canonical = matrix.tocsr(copy=True)
         canonical.sum_duplicates()
         canonical.sort_indices()
         for _ in range(steps):
@@ -3572,7 +3572,7 @@ def _contract_strength_graph(
         restrict.sort_indices()
         prolong = restrict.transpose().tocsr()
         prolong.sort_indices()
-        canonical = strength_csr.tocsr(copy=False)
+        canonical = strength_csr.tocsr(copy=True)
         canonical.sum_duplicates()
         canonical.sort_indices()
         out_indptr, out_indices, out_values = amg_galerkin_rap(

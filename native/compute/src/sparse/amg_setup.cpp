@@ -32,15 +32,56 @@ inline double read_magnitude(int32_t dtype_code, const void* values, int64_t p) 
       return std::abs(static_cast<const double*>(values)[p]);
     case PHX_SPARSE_C64: {
       const auto z = static_cast<const std::complex<float>*>(values)[p];
+      if (std::isnan(z.real()) || std::isnan(z.imag())) {
+        return std::numeric_limits<double>::quiet_NaN();
+      }
       return std::hypot(static_cast<double>(z.real()), static_cast<double>(z.imag()));
     }
     case PHX_SPARSE_C128: {
       const auto z = static_cast<const std::complex<double>*>(values)[p];
+      if (std::isnan(z.real()) || std::isnan(z.imag())) {
+        return std::numeric_limits<double>::quiet_NaN();
+      }
       return std::hypot(z.real(), z.imag());
     }
     default:
       return 0.0;
   }
+}
+
+inline std::complex<double> read_complex(int32_t dtype_code, const void* values,
+                                         int64_t p) noexcept {
+  switch (dtype_code) {
+    case PHX_SPARSE_F32:
+      return {static_cast<double>(static_cast<const float*>(values)[p]), 0.0};
+    case PHX_SPARSE_F64:
+      return {static_cast<const double*>(values)[p], 0.0};
+    case PHX_SPARSE_C64: {
+      const auto z = static_cast<const std::complex<float>*>(values)[p];
+      return {static_cast<double>(z.real()), static_cast<double>(z.imag())};
+    }
+    case PHX_SPARSE_C128:
+      return static_cast<const std::complex<double>*>(values)[p];
+    default:
+      return {0.0, 0.0};
+  }
+}
+
+inline bool validate_csr_rect(int64_t n_rows, int64_t n_cols, const int64_t* indptr,
+                              const int64_t* indices, int64_t nnz) noexcept {
+  if (n_rows < 0 || n_cols < 0 || nnz < 0 || indptr == nullptr) return false;
+  if (nnz > 0 && indices == nullptr) return false;
+  if (!addressable(n_rows + 1, 1, sizeof(int64_t)) || !addressable(nnz, 1, sizeof(int64_t))) {
+    return false;
+  }
+  if (indptr[0] != 0 || indptr[n_rows] != nnz) return false;
+  for (int64_t r = 0; r < n_rows; ++r) {
+    if (indptr[r + 1] < indptr[r]) return false;
+  }
+  for (int64_t p = 0; p < nnz; ++p) {
+    if (indices[p] < 0 || indices[p] >= n_cols) return false;
+  }
+  return true;
 }
 
 inline std::size_t col_idx(int32_t row, int32_t col, int32_t ld) noexcept {
@@ -113,6 +154,11 @@ int32_t emit_sorted_csr_triples(int64_t dim, std::vector<int64_t>& rows, std::ve
 double hessenberg_spectral_radius(std::vector<std::complex<double>>& h, int64_t m) noexcept {
   using C = std::complex<double>;
   if (m <= 0) return 0.0;
+  for (const C& entry : h) {
+    if (std::isnan(entry.real()) || std::isnan(entry.imag())) {
+      return std::numeric_limits<double>::quiet_NaN();
+    }
+  }
   if (m == 1) return std::abs(h[0]);
 
   auto at = [&](int64_t r, int64_t c) noexcept -> C& {
@@ -139,7 +185,9 @@ double hessenberg_spectral_radius(std::vector<std::complex<double>>& h, int64_t 
       --lo;
     }
     if (lo == hi) {
-      radius = std::max(radius, std::abs(at(hi, hi)));
+      const double ev = std::abs(at(hi, hi));
+      if (std::isnan(ev)) return ev;
+      if (ev > radius) radius = ev;
       --hi;
       iter = 0;
       continue;
@@ -155,7 +203,12 @@ double hessenberg_spectral_radius(std::vector<std::complex<double>>& h, int64_t 
       const C disc = std::sqrt(diff * diff + 4.0 * b * c);
       const C l1 = 0.5 * (tr + disc);
       const C l2 = 0.5 * (tr - disc);
-      radius = std::max({radius, std::abs(l1), std::abs(l2)});
+      const double ev1 = std::abs(l1);
+      const double ev2 = std::abs(l2);
+      if (std::isnan(ev1)) return ev1;
+      if (std::isnan(ev2)) return ev2;
+      if (ev1 > radius) radius = ev1;
+      if (ev2 > radius) radius = ev2;
       hi -= 2;
       iter = 0;
       continue;
@@ -235,10 +288,14 @@ double hessenberg_spectral_radius(std::vector<std::complex<double>>& h, int64_t 
     ++total_iter;
   }
   if (hi == 0) {
-    radius = std::max(radius, std::abs(at(0, 0)));
+    const double ev = std::abs(at(0, 0));
+    if (std::isnan(ev)) return ev;
+    if (ev > radius) radius = ev;
   } else {
     for (int64_t i = 0; i <= hi; ++i) {
-      radius = std::max(radius, std::abs(at(i, i)));
+      const double ev = std::abs(at(i, i));
+      if (std::isnan(ev)) return ev;
+      if (ev > radius) radius = ev;
     }
   }
   return radius;
@@ -255,26 +312,24 @@ int32_t arnoldi_radius_typed(int64_t size, const int64_t* indptr, const int64_t*
 
   const auto sn = static_cast<std::size_t>(size);
   std::vector<WorkT> inv_diag(sn, WorkOps::zero());
-  std::vector<uint8_t> has_diag(sn, 0);
   for (int64_t r = 0; r < size; ++r) {
+    WorkT d = WorkOps::zero();
+    bool has_diag = false;
     for (int64_t p = indptr[r]; p < indptr[r + 1]; ++p) {
       if (indices[p] == r) {
-        WorkT d;
         if constexpr (Ops::kComplex) {
-          d = std::complex<double>(static_cast<double>(values[p].real()),
-                                   static_cast<double>(values[p].imag()));
+          d += std::complex<double>(static_cast<double>(values[p].real()),
+                                    static_cast<double>(values[p].imag()));
         } else {
-          d = static_cast<double>(values[p]);
+          d += static_cast<double>(values[p]);
         }
-        if (!WorkOps::is_finite(d) || WorkOps::is_zero(d)) {
-          return PHX_COMPUTE_DEGENERATE_INPUT;
-        }
-        inv_diag[static_cast<std::size_t>(r)] = WorkOps::one() / d;
-        has_diag[static_cast<std::size_t>(r)] = 1;
-        break;
+        has_diag = true;
       }
     }
-    if (has_diag[static_cast<std::size_t>(r)] == 0) return PHX_COMPUTE_DEGENERATE_INPUT;
+    if (!has_diag || !WorkOps::is_finite(d) || WorkOps::is_zero(d)) {
+      return PHX_COMPUTE_DEGENERATE_INPUT;
+    }
+    inv_diag[static_cast<std::size_t>(r)] = WorkOps::one() / d;
   }
 
   const int64_t steps = std::min(max_steps, size);
@@ -387,6 +442,17 @@ int32_t tentative_prolongator_typed(int64_t n_fine, int64_t n_candidates, int64_
   using QrScalar = std::conditional_t<Ops::kComplex, std::complex<double>, double>;
   using QrOps = ScalarOps<QrScalar>;
 
+  if (n_candidates > std::numeric_limits<int32_t>::max()) {
+    return PHX_COMPUTE_INDEX_RANGE_ERROR;
+  }
+  if (n_fine > 0 && n_candidates > std::numeric_limits<int64_t>::max() / n_fine) {
+    return PHX_COMPUTE_INDEX_RANGE_ERROR;
+  }
+  const int64_t total_candidates = n_fine * n_candidates;
+  for (int64_t i = 0; i < total_candidates; ++i) {
+    if (!Ops::is_finite(candidates[i])) return PHX_COMPUTE_NONFINITE_INPUT;
+  }
+
   const auto na = static_cast<std::size_t>(num_aggregates);
   std::vector<int64_t> counts(na, 0);
   for (int64_t i = 0; i < n_fine; ++i) {
@@ -433,6 +499,9 @@ int32_t tentative_prolongator_typed(int64_t n_fine, int64_t n_candidates, int64_
         for (std::size_t agg_idx = begin; agg_idx < end; ++agg_idx) {
           const int64_t start = agg_ptr[agg_idx];
           const int64_t stop = agg_ptr[agg_idx + 1];
+          if (stop - start > std::numeric_limits<int32_t>::max()) {
+            return PHX_COMPUTE_INDEX_RANGE_ERROR;
+          }
           const auto m = static_cast<int32_t>(stop - start);
           auto& res = results[agg_idx];
           if (m == 0 || k == 0) {
@@ -465,6 +534,10 @@ int32_t tentative_prolongator_typed(int64_t n_fine, int64_t n_candidates, int64_
             QrScalar wq{0.0, 0.0};
             phx::compute::blas::geqp3(m, k, a_mat.data(), m, jpvt.data(), tau.data(), &wq, -1,
                                       rwork.data(), info);
+            if (info != 0 || !std::isfinite(wq.real()) || wq.real() < 0.0 ||
+                wq.real() > static_cast<double>(std::numeric_limits<int32_t>::max())) {
+              return PHX_COMPUTE_INTERNAL_ERROR;
+            }
             const int32_t lwork = std::max<int32_t>(k + 1, static_cast<int32_t>(wq.real()));
             work.assign(static_cast<std::size_t>(lwork), QrOps::zero());
             phx::compute::blas::geqp3(m, k, a_mat.data(), m, jpvt.data(), tau.data(), work.data(),
@@ -473,6 +546,10 @@ int32_t tentative_prolongator_typed(int64_t n_fine, int64_t n_candidates, int64_
             double wq = 0.0;
             phx::compute::blas::geqp3(m, k, a_mat.data(), m, jpvt.data(), tau.data(), &wq, -1,
                                       info);
+            if (info != 0 || !std::isfinite(wq) || wq < 0.0 ||
+                wq > static_cast<double>(std::numeric_limits<int32_t>::max())) {
+              return PHX_COMPUTE_INTERNAL_ERROR;
+            }
             const int32_t lwork = std::max<int32_t>(3 * k + 1, static_cast<int32_t>(wq));
             work.assign(static_cast<std::size_t>(lwork), 0.0);
             phx::compute::blas::geqp3(m, k, a_mat.data(), m, jpvt.data(), tau.data(), work.data(),
@@ -480,14 +557,17 @@ int32_t tentative_prolongator_typed(int64_t n_fine, int64_t n_candidates, int64_
           }
           if (info != 0) return PHX_COMPUTE_INTERNAL_ERROR;
 
-          // Determine numerical rank from |diag(R)|.
+          // Determine numerical rank from |diag(R)|, stopping at the first drop <= cutoff.
           const double d0 = QrOps::abs(a_mat[col_idx(0, 0, m)]);
           const double rel = has_rank_tolerance ? rank_tolerance
                                                 : (input_eps * static_cast<double>(std::max(m, k)));
           const double cutoff = rel * d0;
           int32_t rank = 0;
-          for (int32_t j = 0; j < min_mk; ++j) {
-            if (QrOps::abs(a_mat[col_idx(j, j, m)]) > cutoff) ++rank;
+          if (std::isfinite(d0) && d0 > 0.0) {
+            for (int32_t j = 0; j < min_mk; ++j) {
+              if (!(QrOps::abs(a_mat[col_idx(j, j, m)]) > cutoff)) break;
+              ++rank;
+            }
           }
           res.rank = rank;
           if (rank == 0) continue;
@@ -735,28 +815,22 @@ int32_t galerkin_rap_typed(int64_t r_rows, int64_t a_rows, int64_t p_cols, const
                            const int64_t* p_indices, const T* p_values, bool drop_zeros,
                            int32_t parallelism, int64_t out_capacity, int64_t* out_indptr,
                            int64_t* out_indices, T* out_values, int64_t* out_nnz) {
+  const bool ap_drop = (r_indptr == nullptr) && drop_zeros;
   std::vector<int64_t> ap_indptr;
   std::vector<int64_t> ap_indices;
   std::vector<T> ap_values;
   int32_t status =
       csr_spgemm_typed<T>(a_rows, p_cols, a_indptr, a_indices, a_values, p_indptr, p_indices,
-                          p_values, false, parallelism, ap_indptr, ap_indices, ap_values);
+                          p_values, ap_drop, parallelism, ap_indptr, ap_indices, ap_values);
   if (status != PHX_COMPUTE_OK) return status;
 
   std::vector<int64_t> final_indptr;
   std::vector<int64_t> final_indices;
   std::vector<T> final_values;
   if (r_indptr == nullptr) {
-    if (drop_zeros) {
-      status = csr_spgemm_typed<T>(a_rows, p_cols, a_indptr, a_indices, a_values, p_indptr,
-                                   p_indices, p_values, true, parallelism, final_indptr,
-                                   final_indices, final_values);
-      if (status != PHX_COMPUTE_OK) return status;
-    } else {
-      final_indptr = std::move(ap_indptr);
-      final_indices = std::move(ap_indices);
-      final_values = std::move(ap_values);
-    }
+    final_indptr = std::move(ap_indptr);
+    final_indices = std::move(ap_indices);
+    final_values = std::move(ap_values);
   } else {
     status = csr_spgemm_typed<T>(r_rows, p_cols, r_indptr, r_indices, r_values, ap_indptr.data(),
                                  ap_indices.data(), ap_values.data(), drop_zeros, parallelism,
@@ -786,21 +860,35 @@ int32_t amg_strength_graph_impl(int32_t dtype_code, int32_t mode, int64_t size,
                                 double threshold, int64_t out_capacity, int64_t* out_indptr,
                                 int64_t* out_indices, double* out_weights, int64_t* out_nnz,
                                 int64_t* out_in_degree) {
-  if (size < 0 || nnz < 0 || dtype_itemsize(dtype_code) == 0 || indptr == nullptr ||
+  if (!validate_csr_rect(size, size, indptr, indices, nnz) || dtype_itemsize(dtype_code) == 0 ||
       out_indptr == nullptr || out_nnz == nullptr || !std::isfinite(threshold) || threshold < 0.0) {
     return PHX_COMPUTE_INVALID_ARGUMENT;
   }
-  if (nnz > 0 && (indices == nullptr || values == nullptr)) return PHX_COMPUTE_INVALID_ARGUMENT;
-  if (indptr[0] != 0 || indptr[size] != nnz) return PHX_COMPUTE_INVALID_ARGUMENT;
+  if (nnz > 0 && values == nullptr) return PHX_COMPUTE_INVALID_ARGUMENT;
 
   if (mode == PHX_AMG_STRENGTH_VANEK_SCALAR) {
     const auto sn = static_cast<std::size_t>(size);
     std::vector<double> diag(sn, 0.0);
+    const bool is_complex = dtype_is_complex(dtype_code);
     for (int64_t r = 0; r < size; ++r) {
-      for (int64_t p = indptr[r]; p < indptr[r + 1]; ++p) {
-        if (indices[p] == r) {
-          diag[static_cast<std::size_t>(r)] += read_magnitude(dtype_code, values, p);
+      if (is_complex) {
+        std::complex<double> d_sum{0.0, 0.0};
+        for (int64_t p = indptr[r]; p < indptr[r + 1]; ++p) {
+          if (indices[p] == r) {
+            d_sum += read_complex(dtype_code, values, p);
+          }
         }
+        diag[static_cast<std::size_t>(r)] = (std::isnan(d_sum.real()) || std::isnan(d_sum.imag()))
+                                                ? std::numeric_limits<double>::quiet_NaN()
+                                                : std::hypot(d_sum.real(), d_sum.imag());
+      } else {
+        double d_sum = 0.0;
+        for (int64_t p = indptr[r]; p < indptr[r + 1]; ++p) {
+          if (indices[p] == r) {
+            d_sum += read_complex(dtype_code, values, p).real();
+          }
+        }
+        diag[static_cast<std::size_t>(r)] = std::abs(d_sum);
       }
     }
     std::vector<int64_t> rows;
@@ -833,8 +921,15 @@ int32_t amg_strength_graph_impl(int32_t dtype_code, int32_t mode, int64_t size,
 
   if (mode == PHX_AMG_STRENGTH_VANEK_BLOCK) {
     if (num_blocks < 0 || block_offsets == nullptr) return PHX_COMPUTE_INVALID_ARGUMENT;
+    if (!addressable(num_blocks + 1, 1, sizeof(int64_t))) return PHX_COMPUTE_INDEX_RANGE_ERROR;
     if (block_offsets[0] != 0 || block_offsets[num_blocks] != size) {
       return PHX_COMPUTE_INVALID_ARGUMENT;
+    }
+    for (int64_t b = 0; b < num_blocks; ++b) {
+      if (block_offsets[b + 1] < block_offsets[b]) return PHX_COMPUTE_INVALID_ARGUMENT;
+    }
+    if (num_blocks > 0 && num_blocks > std::numeric_limits<int64_t>::max() / num_blocks) {
+      return PHX_COMPUTE_INDEX_RANGE_ERROR;
     }
     const auto sn = static_cast<std::size_t>(size);
     const auto nb = static_cast<std::size_t>(num_blocks);
@@ -847,6 +942,10 @@ int32_t amg_strength_graph_impl(int32_t dtype_code, int32_t mode, int64_t size,
     double peak = 0.0;
     for (int64_t p = 0; p < nnz; ++p) {
       const double m = read_magnitude(dtype_code, values, p);
+      if (std::isnan(m)) {
+        peak = m;
+        break;
+      }
       if (m > peak) peak = m;
     }
     const double inv_peak = (peak > 0.0 && std::isfinite(peak)) ? (1.0 / peak) : 1.0;
@@ -898,6 +997,9 @@ int32_t amg_strength_graph_impl(int32_t dtype_code, int32_t mode, int64_t size,
 
   if (mode == PHX_AMG_STRENGTH_PAIRWISE_HEAVY_EDGE ||
       mode == PHX_AMG_STRENGTH_PAIRWISE_NOTAY_DOUBLE) {
+    if (size > 0 && size > std::numeric_limits<int64_t>::max() / size) {
+      return PHX_COMPUTE_INDEX_RANGE_ERROR;
+    }
     const auto sn = static_cast<std::size_t>(size);
     // Build symmetrized weights |A_off| + |A_off|^T and row_max of raw |A_off|.
     FlatHashMap<int64_t, double> sym_map;
@@ -982,12 +1084,11 @@ int32_t amg_strength_graph_impl(int32_t dtype_code, int32_t mode, int64_t size,
 int32_t amg_vanek_aggregates_impl(int64_t size, const int64_t* indptr, const int64_t* indices,
                                   const double* weights, int64_t nnz, int64_t* out_aggregate,
                                   int64_t* out_num_aggregates) {
-  if (size < 0 || nnz < 0 || indptr == nullptr || out_num_aggregates == nullptr) {
+  if (!validate_csr_rect(size, size, indptr, indices, nnz) || out_num_aggregates == nullptr) {
     return PHX_COMPUTE_INVALID_ARGUMENT;
   }
   if (size > 0 && out_aggregate == nullptr) return PHX_COMPUTE_INVALID_ARGUMENT;
-  if (nnz > 0 && (indices == nullptr || weights == nullptr)) return PHX_COMPUTE_INVALID_ARGUMENT;
-  if (indptr[0] != 0 || indptr[size] != nnz) return PHX_COMPUTE_INVALID_ARGUMENT;
+  if (nnz > 0 && weights == nullptr) return PHX_COMPUTE_INVALID_ARGUMENT;
 
   std::fill(out_aggregate, out_aggregate + size, int64_t{-1});
   int64_t count = 0;
@@ -1045,12 +1146,11 @@ int32_t amg_pairwise_match_impl(int64_t size, const int64_t* indptr, const int64
                                 const double* weights, int64_t nnz, int32_t drop_isolated,
                                 const int64_t* node_priority, int64_t* out_aggregate,
                                 int64_t* out_num_coarse) {
-  if (size < 0 || nnz < 0 || indptr == nullptr || out_num_coarse == nullptr) {
+  if (!validate_csr_rect(size, size, indptr, indices, nnz) || out_num_coarse == nullptr) {
     return PHX_COMPUTE_INVALID_ARGUMENT;
   }
   if (size > 0 && out_aggregate == nullptr) return PHX_COMPUTE_INVALID_ARGUMENT;
-  if (nnz > 0 && (indices == nullptr || weights == nullptr)) return PHX_COMPUTE_INVALID_ARGUMENT;
-  if (indptr[0] != 0 || indptr[size] != nnz) return PHX_COMPUTE_INVALID_ARGUMENT;
+  if (nnz > 0 && weights == nullptr) return PHX_COMPUTE_INVALID_ARGUMENT;
 
   if (size == 0) {
     *out_num_coarse = 0;
@@ -1137,6 +1237,9 @@ int32_t amg_tentative_prolongator_impl(int32_t dtype_code, int64_t n_fine, int64
       out_indptr == nullptr || out_nnz == nullptr || out_coarse_size == nullptr) {
     return PHX_COMPUTE_INVALID_ARGUMENT;
   }
+  if (has_rank_tolerance != 0 && (!std::isfinite(rank_tolerance) || rank_tolerance < 0.0)) {
+    return PHX_COMPUTE_INVALID_ARGUMENT;
+  }
   if (num_aggregates == 0) return PHX_COMPUTE_DEGENERATE_INPUT;
   if (aggregate == nullptr || candidates == nullptr || out_indices == nullptr ||
       out_values == nullptr || out_coarse_candidates == nullptr || out_ranks == nullptr) {
@@ -1177,12 +1280,11 @@ int32_t amg_tentative_prolongator_impl(int32_t dtype_code, int64_t n_fine, int64
 int32_t amg_arnoldi_radius_impl(int32_t dtype_code, int64_t size, const int64_t* indptr,
                                 const int64_t* indices, const void* values, int64_t nnz,
                                 int64_t max_steps, double* out_radius) {
-  if (size < 0 || nnz < 0 || max_steps <= 0 || dtype_itemsize(dtype_code) == 0 ||
-      indptr == nullptr || out_radius == nullptr) {
+  if (!validate_csr_rect(size, size, indptr, indices, nnz) || max_steps <= 0 ||
+      dtype_itemsize(dtype_code) == 0 || out_radius == nullptr) {
     return PHX_COMPUTE_INVALID_ARGUMENT;
   }
-  if (nnz > 0 && (indices == nullptr || values == nullptr)) return PHX_COMPUTE_INVALID_ARGUMENT;
-  if (indptr[0] != 0 || indptr[size] != nnz) return PHX_COMPUTE_INVALID_ARGUMENT;
+  if (nnz > 0 && values == nullptr) return PHX_COMPUTE_INVALID_ARGUMENT;
 
   switch (dtype_code) {
     case PHX_SPARSE_F32:
@@ -1213,19 +1315,22 @@ int32_t amg_galerkin_rap_impl(int32_t dtype_code, int64_t r_rows, int64_t a_rows
                               int32_t parallelism, int64_t out_capacity, int64_t* out_indptr,
                               int64_t* out_indices, void* out_values, int64_t* out_nnz) {
   if (r_rows < 0 || a_rows < 0 || a_cols < 0 || p_cols < 0 || r_nnz < 0 || a_nnz < 0 || p_nnz < 0 ||
-      dtype_itemsize(dtype_code) == 0 || a_indptr == nullptr || p_indptr == nullptr ||
-      out_indptr == nullptr || out_nnz == nullptr) {
+      out_capacity < 0 || dtype_itemsize(dtype_code) == 0 || a_indptr == nullptr ||
+      p_indptr == nullptr || out_indptr == nullptr || out_nnz == nullptr) {
     return PHX_COMPUTE_INVALID_ARGUMENT;
   }
-  if (r_indptr != nullptr && r_nnz > 0 && (r_indices == nullptr || r_values == nullptr)) {
+  if (!validate_csr_rect(a_rows, a_cols, a_indptr, a_indices, a_nnz) ||
+      !validate_csr_rect(a_cols, p_cols, p_indptr, p_indices, p_nnz)) {
     return PHX_COMPUTE_INVALID_ARGUMENT;
   }
-  if (a_nnz > 0 && (a_indices == nullptr || a_values == nullptr)) {
-    return PHX_COMPUTE_INVALID_ARGUMENT;
+  if (r_indptr != nullptr) {
+    if (!validate_csr_rect(r_rows, a_rows, r_indptr, r_indices, r_nnz)) {
+      return PHX_COMPUTE_INVALID_ARGUMENT;
+    }
+    if (r_nnz > 0 && r_values == nullptr) return PHX_COMPUTE_INVALID_ARGUMENT;
   }
-  if (p_nnz > 0 && (p_indices == nullptr || p_values == nullptr)) {
-    return PHX_COMPUTE_INVALID_ARGUMENT;
-  }
+  if (a_nnz > 0 && a_values == nullptr) return PHX_COMPUTE_INVALID_ARGUMENT;
+  if (p_nnz > 0 && p_values == nullptr) return PHX_COMPUTE_INVALID_ARGUMENT;
   switch (dtype_code) {
     case PHX_SPARSE_F32:
       return galerkin_rap_typed<float>(

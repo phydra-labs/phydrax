@@ -227,11 +227,111 @@ void test_distances_diameter_neck_aabb_2ring_restore() {
   PHX_CHECK(std::fabs(tet_pts[11] - 1.0) < 1e-11);
 }
 
+void test_edge_wedges_degenerate_ref_and_bounds_guards() {
+  // H5 regression: 3 faces sharing edge (0, 1) where reference face 0 has opposite vertex 2
+  // collinear with (0, 1). Cyclic wedge ordering MUST be marked uncertain (certain == false).
+  {
+    const std::array<double, 15> pts = {
+        0.0, 0.0, 0.0,  // 0
+        1.0, 0.0, 0.0,  // 1
+        0.5, 0.0, 0.0,  // 2: collinear with edge (0, 1) -> degenerate face 0
+        0.0, 1.0, 0.0,  // 3
+        0.0, 0.0, 1.0,  // 4
+    };
+    const std::array<int64_t, 9> faces = {0, 1, 2, 0, 1, 3, 0, 1, 4};
+    const std::array<int64_t, 6> labels = {0, 1, 1, 2, 2, 0};
+    const std::array<int64_t, 2> edges = {0, 1};
+    const std::array<int64_t, 3> edge_faces = {0, 1, 2};
+    const std::array<int64_t, 3> edge_signs = {1, 1, 1};
+    const std::array<uint8_t, 3> finite = {1, 1, 1};
+    int64_t inc = -1, unc = -1, link_cnt = -1;
+    std::array<uint8_t, 1> border{};
+    std::array<int64_t, 16> links{};
+    PHX_CHECK(phx_mc_multiregion_edge_wedges(5, 3, 1, 3, 3, pts.data(), faces.data(), labels.data(),
+                                             edges.data(), edge_faces.data(), edge_signs.data(),
+                                             finite.data(), 8, &inc, &unc, border.data(), &link_cnt,
+                                             links.data()) == PHX_MC_OK);
+    PHX_CHECK(unc == 1);
+    PHX_CHECK(link_cnt == 0);
+  }
+  // Also when face 0 is non-degenerate and face 2 is degenerate -> still uncertain!
+  {
+    const std::array<double, 15> pts = {
+        0.0, 0.0, 0.0,  // 0
+        1.0, 0.0, 0.0,  // 1
+        0.0, 1.0, 0.0,  // 2: non-degenerate face 0
+        0.0, 0.0, 1.0,  // 3: non-degenerate face 1
+        0.5, 0.0, 0.0,  // 4: collinear with edge (0, 1) -> degenerate face 2
+    };
+    const std::array<int64_t, 9> faces = {0, 1, 2, 0, 1, 3, 0, 1, 4};
+    const std::array<int64_t, 6> labels = {0, 1, 1, 2, 2, 0};
+    const std::array<int64_t, 2> edges = {0, 1};
+    const std::array<int64_t, 3> edge_faces = {0, 1, 2};
+    const std::array<int64_t, 3> edge_signs = {1, 1, 1};
+    const std::array<uint8_t, 3> finite = {1, 1, 1};
+    int64_t inc = -1, unc = -1, link_cnt = -1;
+    std::array<uint8_t, 1> border{};
+    std::array<int64_t, 16> links{};
+    PHX_CHECK(phx_mc_multiregion_edge_wedges(5, 3, 1, 3, 3, pts.data(), faces.data(), labels.data(),
+                                             edges.data(), edge_faces.data(), edge_signs.data(),
+                                             finite.data(), 8, &inc, &unc, border.data(), &link_cnt,
+                                             links.data()) == PHX_MC_OK);
+    PHX_CHECK(unc == 1);
+    PHX_CHECK(link_cnt == 0);
+  }
+
+  // C3 regression: out-of-bounds indices in vertex_stars, shell_nesting, restore_volumes.
+  {
+    const std::array<int64_t, 3> faces = {0, 1, 2};
+    const std::array<int64_t, 2> labels = {0, 1};
+    const std::array<int64_t, 2> edges = {0, 1};
+    const std::array<int64_t, 2> bad_ef = {0, 99};
+    const std::array<uint8_t, 1> border = {0};
+    std::array<uint8_t, 3> sing{}, incomp{};
+    PHX_CHECK(phx_mc_multiregion_vertex_stars(
+                  3, 1, 1, 2, 2, faces.data(), labels.data(), edges.data(), bad_ef.data(),
+                  border.data(), sing.data(), incomp.data()) == PHX_MC_INVALID_ARGUMENT);
+  }
+  {
+    const std::array<double, 9> pts = {0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0};
+    const std::array<int64_t, 3> faces = {0, 1, 2};
+    const std::array<int64_t, 2> labels = {0, 1};
+    const std::array<uint8_t, 2> finite = {1, 0};
+    const std::array<int64_t, 2> bad_comps = {0, 999999999LL};
+    int32_t ok = 0;
+    PHX_CHECK(phx_mc_multiregion_shell_nesting(3, 1, 3, 2, pts.data(), faces.data(), labels.data(),
+                                               finite.data(), bad_comps.data(),
+                                               &ok) == PHX_MC_INVALID_ARGUMENT);
+    const std::array<int64_t, 3> bad_faces = {0, 1, 99};
+    const std::array<int64_t, 2> good_comps = {0, 1};
+    PHX_CHECK(phx_mc_multiregion_shell_nesting(3, 1, 3, 2, pts.data(), bad_faces.data(),
+                                               labels.data(), finite.data(), good_comps.data(),
+                                               &ok) == PHX_MC_INVALID_ARGUMENT);
+  }
+  {
+    std::array<double, 9> pts = {0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0};
+    const std::array<int64_t, 3> bad_faces = {0, 1, 5};
+    const std::array<int64_t, 2> labels = {0, 1};
+    const std::array<uint8_t, 2> finite = {1, 0};
+    const std::array<int64_t, 1> act = {0};
+    const std::array<double, 3> ref = {0.0, 0.0, 0.0};
+    const std::array<double, 2> base = {0.0, 0.0};
+    const std::array<int64_t, 1> free_idx = {0};
+    double res = 0.0;
+    int32_t restored = 0;
+    PHX_CHECK(phx_mc_multiregion_restore_volumes(
+                  3, 1, 2, 1, 1, 1, bad_faces.data(), labels.data(), finite.data(), act.data(),
+                  ref.data(), base.data(), 1e-6, 1.0, free_idx.data(), free_idx.data(), pts.data(),
+                  &res, &restored) == PHX_MC_INVALID_ARGUMENT);
+  }
+}
+
 }  // namespace
 
 int main() {
   test_freudenthal_extract_and_validation();
   test_tetrahedron_validation_and_nesting();
   test_distances_diameter_neck_aabb_2ring_restore();
+  test_edge_wedges_degenerate_ref_and_bounds_guards();
   return 0;
 }

@@ -8,6 +8,8 @@
 #include <complex>
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
+#include <limits>
 #include <vector>
 
 #include "base/capi_guard.hpp"
@@ -18,12 +20,27 @@ namespace {
 
 using C128 = std::complex<double>;
 using phx::compute::addressable;
+using phx::compute::checked_mul_size;
 using phx::compute::ChunkContext;
 using phx::compute::guarded;
 using phx::compute::parallel_for;
 using phx::compute::ParallelRequest;
 
 constexpr double kPi = 3.141592653589793238462643383279502884;
+
+bool addressable_factors(std::initializer_list<int64_t> factors, std::size_t item_bytes) noexcept {
+  if (item_bytes == 0) return false;
+  const std::size_t limit =
+      static_cast<std::size_t>(std::numeric_limits<std::ptrdiff_t>::max()) / item_bytes;
+  std::size_t prod = 1;
+  for (int64_t f : factors) {
+    if (f < 0) return false;
+    if (f == 0) return true;
+    if (!checked_mul_size(prod, static_cast<std::size_t>(f), prod)) return false;
+    if (prod > limit) return false;
+  }
+  return true;
+}
 
 bool build_mesh_lookup(int64_t qpoints, int32_t mesh_rank, const int32_t* mesh_shape,
                        const int32_t* qpoint_indices, std::vector<int64_t>& mesh_to_q,
@@ -33,7 +50,7 @@ bool build_mesh_lookup(int64_t qpoints, int32_t mesh_rank, const int32_t* mesh_s
   for (int32_t d = mesh_rank - 1; d >= 0; --d) {
     if (mesh_shape[d] <= 0) return false;
     strides[d] = prod;
-    if (prod > qpoints / mesh_shape[d] + 1) return false;
+    if (prod > qpoints / mesh_shape[d]) return false;
     prod *= mesh_shape[d];
   }
   if (prod != qpoints) return false;
@@ -88,7 +105,8 @@ PHX_COMPUTE_API int32_t phx_compute_phonon_rta_scatter(
       return PHX_COMPUTE_INVALID_ARGUMENT;
     }
     if (!addressable(qpoints, branches, sizeof(double)) ||
-        !addressable(qpoints * branches, qpoints * branches * branches * 2, sizeof(double))) {
+        !addressable(qpoints, mesh_rank, sizeof(int32_t)) ||
+        !addressable_factors({qpoints, branches, qpoints, branches, branches, 2}, sizeof(double))) {
       return PHX_COMPUTE_INDEX_RANGE_ERROR;
     }
 
@@ -100,9 +118,23 @@ PHX_COMPUTE_API int32_t phx_compute_phonon_rta_scatter(
 
     const std::size_t qn = static_cast<std::size_t>(qpoints);
     const std::size_t bn = static_cast<std::size_t>(branches);
+    for (std::size_t q = 0; q < qn; ++q) {
+      if (!std::isfinite(qpoint_weights[q])) return PHX_COMPUTE_NONFINITE_INPUT;
+    }
     std::vector<double> occ(qn * bn);
     for (std::size_t i = 0; i < qn * bn; ++i) {
-      occ[i] = 1.0 / std::expm1(beta_hbar * frequencies[i]);
+      const double omega = frequencies[i];
+      if (!std::isfinite(omega)) {
+        return PHX_COMPUTE_NONFINITE_INPUT;
+      }
+      if (!(omega > 0.0)) {
+        return PHX_COMPUTE_RANGE_ERROR;
+      }
+      const double denom = std::expm1(beta_hbar * omega);
+      if (!(denom > 0.0)) {
+        return PHX_COMPUTE_RANGE_ERROR;
+      }
+      occ[i] = 1.0 / denom;
     }
     const double gaussian_scale = 1.0 / (broadening * std::sqrt(2.0 * kPi));
     const double inv_width = 1.0 / broadening;
@@ -205,16 +237,22 @@ PHX_COMPUTE_API int32_t phx_compute_phonon_ifc3_vertices(
     const double* ifc3_values, int32_t parallelism, double* out_decay_c128, double* out_coal_c128) {
   return guarded([&]() -> int32_t {
     if (qpoints <= 0 || branches <= 0 || atom_count <= 0 || n_triplets < 0 ||
-        branches != 3 * atom_count || parallelism < 1 || mesh_shape == nullptr ||
-        qpoint_indices == nullptr || fractional_q == nullptr || modes_c128 == nullptr ||
-        out_decay_c128 == nullptr || out_coal_c128 == nullptr) {
+        atom_count > std::numeric_limits<int64_t>::max() / 3 || branches != 3 * atom_count ||
+        parallelism < 1 || mesh_shape == nullptr || qpoint_indices == nullptr ||
+        fractional_q == nullptr || modes_c128 == nullptr || out_decay_c128 == nullptr ||
+        out_coal_c128 == nullptr) {
       return PHX_COMPUTE_INVALID_ARGUMENT;
     }
     if (n_triplets > 0 &&
         (atom_triplets == nullptr || translations == nullptr || ifc3_values == nullptr)) {
       return PHX_COMPUTE_INVALID_ARGUMENT;
     }
-    if (!addressable(qpoints * branches, qpoints * branches * branches * 2, sizeof(double))) {
+    if (!addressable(qpoints, mesh_rank, sizeof(double)) ||
+        !addressable_factors({qpoints, branches, qpoints, branches, branches, 2}, sizeof(double)) ||
+        !addressable_factors({qpoints, atom_count, 3, branches, 2}, sizeof(double)) ||
+        !addressable_factors({n_triplets, 27}, sizeof(double)) ||
+        !addressable_factors({n_triplets, 3}, sizeof(int32_t)) ||
+        !addressable_factors({n_triplets, 2, mesh_rank}, sizeof(double))) {
       return PHX_COMPUTE_INDEX_RANGE_ERROR;
     }
 
@@ -229,6 +267,14 @@ PHX_COMPUTE_API int32_t phx_compute_phonon_ifc3_vertices(
     const std::size_t an = static_cast<std::size_t>(atom_count);
     const std::size_t en = static_cast<std::size_t>(n_triplets);
     const std::size_t rk = static_cast<std::size_t>(mesh_rank);
+    for (std::size_t e = 0; e < en; ++e) {
+      for (std::size_t k = 0; k < 3; ++k) {
+        const int32_t atom = atom_triplets[e * 3 + k];
+        if (atom < 0 || static_cast<int64_t>(atom) >= atom_count) {
+          return PHX_COMPUTE_INDEX_RANGE_ERROR;
+        }
+      }
+    }
     const double norm = 1.0 / std::sqrt(static_cast<double>(qpoints));
 
     // modes_c128 layout: (qpoints, atom_count, 3, branches) complex128.

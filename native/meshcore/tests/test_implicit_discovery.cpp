@@ -4,6 +4,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 #include "check.hpp"
@@ -176,11 +177,40 @@ void test_contour_cells_including_saddle() {
   PHX_CHECK(n[0] + n[1] + n[2] > 0.0);
 }
 
+void test_exact_ear_clip_input_validation() {
+  const double verts[9] = {0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0};
+  const int64_t coff[2] = {0, 3};
+  const int64_t cverts_ok[3] = {0, 1, 2};
+  int64_t toff[2] = {};
+  uint8_t valid = 0;
+  int64_t total_tris = 0;
+
+  // Non-zero capacity with null out_triangles must be rejected.
+  PHX_CHECK(phx_mc_implicit_exact_ear_clip(3, verts, 1, coff, cverts_ok, 1, toff, nullptr, &valid,
+                                           &total_tris) == PHX_MC_INVALID_ARGUMENT);
+
+  // Out-of-bounds cycle vertices must be rejected.
+  const int64_t cverts_oob[3] = {0, 1, 3};
+  const int64_t cverts_neg[3] = {-1, 1, 2};
+  int64_t tris[3] = {};
+  PHX_CHECK(phx_mc_implicit_exact_ear_clip(3, verts, 1, coff, cverts_oob, 1, toff, tris, &valid,
+                                           &total_tris) == PHX_MC_INVALID_INPUT);
+  PHX_CHECK(phx_mc_implicit_exact_ear_clip(3, verts, 1, coff, cverts_neg, 1, toff, tris, &valid,
+                                           &total_tris) == PHX_MC_INVALID_INPUT);
+
+  // Non-finite vertex coordinates must be rejected.
+  const double bad_verts[9] = {
+      0.0, 0.0, std::numeric_limits<double>::quiet_NaN(), 1.0, 0.0, 0.0, 0.0, 1.0, 0.0};
+  PHX_CHECK(phx_mc_implicit_exact_ear_clip(3, bad_verts, 1, coff, cverts_ok, 1, toff, tris, &valid,
+                                           &total_tris) == PHX_MC_NONFINITE_INPUT);
+}
+
 }  // namespace
 
 int main() {
   test_octree_subdivide_and_bisect();
   test_exact_ear_clip_and_certification();
   test_contour_cells_including_saddle();
+  test_exact_ear_clip_input_validation();
   return phx::mc::test::finish("test_implicit_discovery");
 }

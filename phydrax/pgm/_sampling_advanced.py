@@ -21,7 +21,7 @@ from .._compute._csr import (
     csr_compute_available,
     wolff_cluster_step as _native_wolff_cluster_step,
 )
-from .._jax_config import x64_enabled
+from .._jax_config import configuration_values, x64_enabled
 from .._sampling import derive_key, SampleAddress
 from .._strict import StrictModule
 from ..typing import PRNGKey
@@ -653,7 +653,11 @@ def wolff_cluster_step(
                 adjacency[right].append((left, weight))
         else:
             raise ValueError("Wolff updates support unary and pairwise Ising factors.")
-    if csr_compute_available() and jr.key_impl(key) == "threefry2x32":
+    if (
+        csr_compute_available()
+        and jr.key_impl(key) == "threefry2x32"
+        and bool(configuration_values().get("jax_threefry_partitionable", False))
+    ):
         num_vars = graph.num_variables
         adj_offsets = np.empty((num_vars + 1,), dtype=np.int64)
         adj_offsets[0] = 0

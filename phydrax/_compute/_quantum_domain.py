@@ -172,6 +172,14 @@ def _ptr(array: np.ndarray, /) -> int:
     return array.ctypes.data if array.size else 0
 
 
+def _require_real(array: Any, name: str, /) -> None:
+    if np.iscomplexobj(array):
+        raise TypeError(f"{name} must be real-valued, not complex.")
+
+
+_CLOSURE_INITIAL_BUDGET_BYTES = 16 * 1024 * 1024
+
+
 class NativeFciDavidsonOutput(NamedTuple):
     """Native matrix-free Davidson eigensolver output."""
 
@@ -234,11 +242,21 @@ def fci_build_hamiltonian(
 ) -> tuple[np.ndarray, npt.NDArray[np.uint64]]:
     """Build dense Hermitian FCI/CASCI Hamiltonian directly from active-space integrals."""
     library = _load_library()
+    if n_spatial <= 0 or n_spatial > 32:
+        raise ValueError("n_spatial must be in [1, 32].")
+    if n_alpha < 0 or n_beta < 0 or n_alpha > n_spatial or n_beta > n_spatial:
+        raise ValueError("n_alpha and n_beta must be in [0, n_spatial].")
     is_complex = np.iscomplexobj(one) or np.iscomplexobj(two)
     one_r = np.ascontiguousarray(np.real(one), dtype=np.float64)
     one_i = np.ascontiguousarray(np.imag(one), dtype=np.float64) if is_complex else None
     two_r = np.ascontiguousarray(np.real(two), dtype=np.float64)
     two_i = np.ascontiguousarray(np.imag(two), dtype=np.float64) if is_complex else None
+    if one_r.shape != (n_spatial, n_spatial):
+        raise ValueError(f"one must have shape {(n_spatial, n_spatial)}.")
+    if two_r.shape != (n_spatial, n_spatial, n_spatial, n_spatial):
+        raise ValueError(
+            f"two must have shape {(n_spatial, n_spatial, n_spatial, n_spatial)}."
+        )
     dim = math.comb(n_spatial, n_alpha) * math.comb(n_spatial, n_beta)
     h_r = np.empty((dim, dim), dtype=np.float64)
     h_i = np.empty((dim, dim), dtype=np.float64) if is_complex else None
@@ -276,6 +294,10 @@ def fci_matvec(
 ) -> np.ndarray:
     """Apply matrix-free Knowles-Handy / Slater-Condon FCI Hamiltonian to a vector."""
     library = _load_library()
+    if n_spatial <= 0 or n_spatial > 32:
+        raise ValueError("n_spatial must be in [1, 32].")
+    if n_alpha < 0 or n_beta < 0 or n_alpha > n_spatial or n_beta > n_spatial:
+        raise ValueError("n_alpha and n_beta must be in [0, n_spatial].")
     is_complex = np.iscomplexobj(one) or np.iscomplexobj(two) or np.iscomplexobj(vector)
     one_r = np.ascontiguousarray(np.real(one), dtype=np.float64)
     one_i = np.ascontiguousarray(np.imag(one), dtype=np.float64) if is_complex else None
@@ -283,6 +305,15 @@ def fci_matvec(
     two_i = np.ascontiguousarray(np.imag(two), dtype=np.float64) if is_complex else None
     c_r = np.ascontiguousarray(np.real(vector), dtype=np.float64)
     c_i = np.ascontiguousarray(np.imag(vector), dtype=np.float64) if is_complex else None
+    if one_r.shape != (n_spatial, n_spatial):
+        raise ValueError(f"one must have shape {(n_spatial, n_spatial)}.")
+    if two_r.shape != (n_spatial, n_spatial, n_spatial, n_spatial):
+        raise ValueError(
+            f"two must have shape {(n_spatial, n_spatial, n_spatial, n_spatial)}."
+        )
+    expected_dim = math.comb(n_spatial, n_alpha) * math.comb(n_spatial, n_beta)
+    if c_r.ndim != 1 or c_r.size != expected_dim:
+        raise ValueError(f"vector must be a 1D array of length {expected_dim}.")
     dim = c_r.size
     hc_r = np.empty((dim,), dtype=np.float64)
     hc_i = np.empty((dim,), dtype=np.float64) if is_complex else None
@@ -322,12 +353,24 @@ def fci_davidson(
 ) -> NativeFciDavidsonOutput:
     """Solve lowest FCI eigenstates using native matrix-free Davidson."""
     library = _load_library()
+    if n_spatial <= 0 or n_spatial > 32:
+        raise ValueError("n_spatial must be in [1, 32].")
+    if n_alpha < 0 or n_beta < 0 or n_alpha > n_spatial or n_beta > n_spatial:
+        raise ValueError("n_alpha and n_beta must be in [0, n_spatial].")
     is_complex = np.iscomplexobj(one) or np.iscomplexobj(two)
     one_r = np.ascontiguousarray(np.real(one), dtype=np.float64)
     one_i = np.ascontiguousarray(np.imag(one), dtype=np.float64) if is_complex else None
     two_r = np.ascontiguousarray(np.real(two), dtype=np.float64)
     two_i = np.ascontiguousarray(np.imag(two), dtype=np.float64) if is_complex else None
+    if one_r.shape != (n_spatial, n_spatial):
+        raise ValueError(f"one must have shape {(n_spatial, n_spatial)}.")
+    if two_r.shape != (n_spatial, n_spatial, n_spatial, n_spatial):
+        raise ValueError(
+            f"two must have shape {(n_spatial, n_spatial, n_spatial, n_spatial)}."
+        )
     dim = math.comb(n_spatial, n_alpha) * math.comb(n_spatial, n_beta)
+    if root_count <= 0 or root_count > dim:
+        raise ValueError(f"root_count must be in [1, {dim}].")
     energies = np.empty((root_count,), dtype=np.float64)
     vecs_r = np.empty((dim, root_count), dtype=np.float64)
     vecs_i = np.empty((dim, root_count), dtype=np.float64) if is_complex else None
@@ -382,13 +425,29 @@ def phonon_rta_scatter(
 ) -> NativePhononRtaOutput:
     """Compute 3-phonon RTA decay and coalescence scattering rates via worker pool."""
     library = _load_library()
+    _require_real(qpoint_weights, "qpoint_weights")
+    _require_real(frequencies, "frequencies")
     shape_c = np.ascontiguousarray(mesh_shape, dtype=np.int32)
     qidx_c = np.ascontiguousarray(qpoint_indices, dtype=np.int32)
     qw_c = np.ascontiguousarray(qpoint_weights, dtype=np.float64)
     freq_c = np.ascontiguousarray(frequencies, dtype=np.float64)
     dec_c = np.ascontiguousarray(decay_vertices, dtype=np.complex128)
     coal_c = np.ascontiguousarray(coalescence_vertices, dtype=np.complex128)
+    if shape_c.ndim != 1:
+        raise ValueError("mesh_shape must be a 1D array.")
+    if freq_c.ndim != 2:
+        raise ValueError("frequencies must be a 2D array of shape (qpoints, branches).")
     qpoints, branches = freq_c.shape
+    mesh_rank = shape_c.size
+    if qidx_c.shape != (qpoints, mesh_rank):
+        raise ValueError(f"qpoint_indices must have shape {(qpoints, mesh_rank)}.")
+    if qw_c.shape != (qpoints,):
+        raise ValueError(f"qpoint_weights must have shape {(qpoints,)}.")
+    vert_shape = (qpoints, branches, qpoints, branches, branches)
+    if dec_c.shape != vert_shape or coal_c.shape != vert_shape:
+        raise ValueError(
+            f"decay_vertices and coalescence_vertices must have shape {vert_shape}."
+        )
     out_decay = np.empty((qpoints, branches), dtype=np.float64)
     out_coal = np.empty((qpoints, branches), dtype=np.float64)
     bal_num = _F64(0.0)
@@ -436,6 +495,9 @@ def phonon_ifc3_vertices(
 ) -> tuple[npt.NDArray[np.complex128], npt.NDArray[np.complex128]]:
     """Transform real-space IFC3 tensors to 3-phonon mode vertices in parallel."""
     library = _load_library()
+    _require_real(fractional_q, "fractional_q")
+    _require_real(translations, "translations")
+    _require_real(ifc3_values, "ifc3_values")
     shape_c = np.ascontiguousarray(mesh_shape, dtype=np.int32)
     qidx_c = np.ascontiguousarray(qpoint_indices, dtype=np.int32)
     fq_c = np.ascontiguousarray(fractional_q, dtype=np.float64)
@@ -443,8 +505,25 @@ def phonon_ifc3_vertices(
     trips_c = np.ascontiguousarray(atom_triplets, dtype=np.int32)
     trans_c = np.ascontiguousarray(translations, dtype=np.float64)
     vals_c = np.ascontiguousarray(ifc3_values, dtype=np.float64)
+    if shape_c.ndim != 1:
+        raise ValueError("mesh_shape must be a 1D array.")
+    if modes_c.ndim != 4 or modes_c.shape[2] != 3:
+        raise ValueError(
+            "modes must be a 4D array of shape (qpoints, atom_count, 3, branches)."
+        )
     qpoints, atom_count, _, branches = modes_c.shape
+    mesh_rank = shape_c.size
+    if qidx_c.shape != (qpoints, mesh_rank) or fq_c.shape != (qpoints, mesh_rank):
+        raise ValueError(
+            f"qpoint_indices and fractional_q must have shape {(qpoints, mesh_rank)}."
+        )
+    if trips_c.ndim != 2 or trips_c.shape[1] != 3:
+        raise ValueError("atom_triplets must have shape (n_triplets, 3).")
     n_triplets = trips_c.shape[0]
+    if trans_c.shape != (n_triplets, 2, mesh_rank):
+        raise ValueError(f"translations must have shape {(n_triplets, 2, mesh_rank)}.")
+    if vals_c.shape != (n_triplets, 3, 3, 3):
+        raise ValueError(f"ifc3_values must have shape {(n_triplets, 3, 3, 3)}.")
     out_decay = np.empty(
         (qpoints, branches, qpoints, branches, branches), dtype=np.complex128
     )
@@ -491,7 +570,17 @@ def lattice_generator_table(
     lmap_c = np.ascontiguousarray(local_maps, dtype=np.int32)
     lph_c = np.ascontiguousarray(local_phases, dtype=np.complex128)
     ferm_c = np.ascontiguousarray(fermionic_sites, dtype=np.int32)
+    if coords_c.ndim != 2:
+        raise ValueError("coordinates must be a 2D array of shape (dim, n_sites).")
     dim, n_sites = coords_c.shape
+    if sperm_c.shape != (n_sites,):
+        raise ValueError(f"site_perm must have shape {(n_sites,)}.")
+    if loff_c.shape != (n_sites + 1,):
+        raise ValueError(f"local_map_offsets must have shape {(n_sites + 1,)}.")
+    if lmap_c.ndim != 1 or lph_c.shape != lmap_c.shape:
+        raise ValueError("local_maps and local_phases must be matching 1D arrays.")
+    if ferm_c.ndim != 1:
+        raise ValueError("fermionic_sites must be a 1D array.")
     out_perm = np.empty((dim,), dtype=np.int32)
     out_phases = np.empty((dim,), dtype=np.complex128)
     err_code = _I32(0)
@@ -529,44 +618,62 @@ def lattice_group_closure(
     gp_c = np.ascontiguousarray(gen_perms, dtype=np.int32)
     gph_c = np.ascontiguousarray(gen_phases, dtype=np.complex128)
     gc_c = np.ascontiguousarray(gen_chars, dtype=np.complex128)
+    if gp_c.ndim != 2:
+        raise ValueError("gen_perms must be a 2D array of shape (n_generators, dim).")
     n_gen, dim = gp_c.shape
-    out_perms = np.empty((max_group_order, dim), dtype=np.int32)
-    out_phases = np.empty((max_group_order, dim), dtype=np.complex128)
-    out_chars = np.empty((max_group_order,), dtype=np.complex128)
-    out_parent = np.empty((max_group_order,), dtype=np.int32)
-    out_gen = np.empty((max_group_order,), dtype=np.int32)
-    out_order = _I32(0)
-    out_err = _I32(0)
-    status = ComputeStatus(
-        library["phx_compute_lattice_group_closure"](
-            dim,
-            n_gen,
-            _ptr(gp_c),
-            _ptr(gph_c),
-            _ptr(gc_c),
-            tolerance,
-            max_group_order,
-            _ptr(out_perms),
-            _ptr(out_phases),
-            _ptr(out_chars),
-            _ptr(out_parent),
-            _ptr(out_gen),
-            ctypes.byref(out_order),
-            ctypes.byref(out_err),
+    if gph_c.shape != (n_gen, dim):
+        raise ValueError(f"gen_phases must have shape {(n_gen, dim)}.")
+    if gc_c.shape != (n_gen,):
+        raise ValueError(f"gen_chars must have shape {(n_gen,)}.")
+    if max_group_order < 1:
+        raise ValueError("max_group_order must be >= 1.")
+
+    # Bound initial upfront allocation (e.g. 16 MiB) and grow geometrically on overflow
+    # so large max_group_order limits never trigger multi-GB allocations for small groups.
+    bytes_per_element = max(dim * 20 + 24, 1)
+    budget_cap = max(n_gen + 1, _CLOSURE_INITIAL_BUDGET_BYTES // bytes_per_element)
+    cap = min(max_group_order, max(min(64, max_group_order), budget_cap))
+    while True:
+        out_perms = np.empty((cap, dim), dtype=np.int32)
+        out_phases = np.empty((cap, dim), dtype=np.complex128)
+        out_chars = np.empty((cap,), dtype=np.complex128)
+        out_parent = np.empty((cap,), dtype=np.int32)
+        out_gen = np.empty((cap,), dtype=np.int32)
+        out_order = _I32(0)
+        out_err = _I32(0)
+        status = ComputeStatus(
+            library["phx_compute_lattice_group_closure"](
+                dim,
+                n_gen,
+                _ptr(gp_c),
+                _ptr(gph_c),
+                _ptr(gc_c),
+                tolerance,
+                cap,
+                _ptr(out_perms),
+                _ptr(out_phases),
+                _ptr(out_chars),
+                _ptr(out_parent),
+                _ptr(out_gen),
+                ctypes.byref(out_order),
+                ctypes.byref(out_err),
+            )
         )
-    )
-    if status is not ComputeStatus.OK:
-        _raise_for_call(status, "phx_compute_lattice_group_closure")
-    order = out_order.value
-    return NativeLatticeClosureOutput(
-        perms=out_perms[:order].copy(),
-        phases=out_phases[:order].copy(),
-        chars=out_chars[:order].copy(),
-        word_parent=out_parent[:order].copy(),
-        word_gen=out_gen[:order].copy(),
-        group_order=order,
-        error_code=out_err.value,
-    )
+        if status is not ComputeStatus.OK:
+            _raise_for_call(status, "phx_compute_lattice_group_closure")
+        if out_err.value == 1 and cap < max_group_order:
+            cap = min(max_group_order, max(cap + 1, cap * 2))
+            continue
+        order = out_order.value
+        return NativeLatticeClosureOutput(
+            perms=out_perms[:order].copy(),
+            phases=out_phases[:order].copy(),
+            chars=out_chars[:order].copy(),
+            word_parent=out_parent[:order].copy(),
+            word_gen=out_gen[:order].copy(),
+            group_order=order,
+            error_code=out_err.value,
+        )
 
 
 def lattice_orbit_projector(
@@ -582,7 +689,15 @@ def lattice_orbit_projector(
     p_c = np.ascontiguousarray(perms, dtype=np.int32)
     ph_c = np.ascontiguousarray(phases, dtype=np.complex128)
     ch_c = np.ascontiguousarray(chars, dtype=np.complex128)
+    if p_c.ndim != 2:
+        raise ValueError("perms must be a 2D array of shape (group_order, dim).")
     group_order, dim = p_c.shape
+    if ph_c.shape != (group_order, dim):
+        raise ValueError(f"phases must have shape {(group_order, dim)}.")
+    if ch_c.shape != (group_order,):
+        raise ValueError(f"chars must have shape {(group_order,)}.")
+    if max_orbit_dim < 1:
+        raise ValueError("max_orbit_dim must be >= 1.")
     out_r2o = np.empty((dim,), dtype=np.int32)
     out_emb = np.empty((dim,), dtype=np.complex128)
     cap = min(max_orbit_dim, dim)
@@ -630,7 +745,11 @@ def lattice_product_table(
     library = _load_library()
     p_c = np.ascontiguousarray(perms, dtype=np.int32)
     ph_c = np.ascontiguousarray(phases, dtype=np.complex128)
+    if p_c.ndim != 2:
+        raise ValueError("perms must be a 2D array of shape (group_order, dim).")
     group_order, dim = p_c.shape
+    if ph_c.shape != (group_order, dim):
+        raise ValueError(f"phases must have shape {(group_order, dim)}.")
     out_table = np.empty((group_order, group_order), dtype=np.int32)
     out_ok = _I32(0)
     status = ComputeStatus(
@@ -662,7 +781,15 @@ def lattice_irrep_cocycle(
     mt_c = np.ascontiguousarray(mult_table, dtype=np.int32)
     mat_c = np.ascontiguousarray(matrices, dtype=np.complex128)
     anti_c = np.ascontiguousarray(antiunitary_flags, dtype=np.uint8)
+    if mat_c.ndim != 3 or mat_c.shape[1] != mat_c.shape[2]:
+        raise ValueError(
+            "matrices must be a 3D array of shape (group_order, irrep_dim, irrep_dim)."
+        )
     group_order, irrep_dim, _ = mat_c.shape
+    if mt_c.shape != (group_order, group_order):
+        raise ValueError(f"mult_table must have shape {(group_order, group_order)}.")
+    if anti_c.shape != (group_order,):
+        raise ValueError(f"antiunitary_flags must have shape {(group_order,)}.")
     out_cocycle = np.empty((group_order, group_order), dtype=np.complex128)
     out_max_res = _F64(0.0)
     out_max_mod = _F64(0.0)
@@ -704,6 +831,10 @@ def lattice_gram_schmidt(
     """Deterministic column-pivoted Gram-Schmidt with positive-real gauge."""
     library = _load_library()
     proj_c = np.ascontiguousarray(projector, dtype=np.complex128)
+    if proj_c.ndim != 2 or proj_c.shape[0] != proj_c.shape[1]:
+        raise ValueError("projector must be a square 2D array of shape (dim, dim).")
+    if multiplicity < 1:
+        raise ValueError("multiplicity must be >= 1.")
     dim = proj_c.shape[0]
     out_seeds = np.empty((dim, multiplicity), dtype=np.complex128)
     out_pivots = np.empty((multiplicity,), dtype=np.int32)

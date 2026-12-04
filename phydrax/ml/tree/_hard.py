@@ -382,6 +382,8 @@ def _build_tree(
     if (
         x.shape[0] > 0
         and feature_count > 0
+        and not jnp.iscomplexobj(x)
+        and not jnp.iscomplexobj(hessian if newton else weight)
         and _native_ml.ml_compute_available()
         and _native_ml.is_concrete_cpu(
             x,
@@ -398,6 +400,8 @@ def _build_tree(
                 key_words = (int(raw_key[0]), int(raw_key[1]))
             else:
                 can_use_native = False
+        elif split_search == "random" or selected_feature_count < feature_count:
+            can_use_native = False
         if can_use_native:
             kinds_arr = np.asarray(
                 [1 if k in {"categorical", "boolean"} else 0 for k in feature_kinds],
@@ -609,8 +613,11 @@ def _build_tree(
                     & jnp.isfinite(gain)
                 )
                 if monotonic != 0:
-                    ordering = left_value[:, 0] <= right_value[:, 0]
-                    valid = valid & (ordering if monotonic > 0 else ~ordering)
+                    valid = valid & (
+                        (left_value[:, 0] <= right_value[:, 0])
+                        if monotonic > 0
+                        else (left_value[:, 0] >= right_value[:, 0])
+                    )
                 scores = jnp.where(valid, gain, -jnp.inf)
                 local_index = jnp.argmax(scores)
                 local_gain = scores[local_index]

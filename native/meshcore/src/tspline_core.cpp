@@ -9,6 +9,7 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <utility>
 #include <vector>
 
@@ -51,8 +52,7 @@ bool bernstein_cubic_values(const WideRat<N>& t, std::array<WideRat<N>, 4>& out)
 
 template <std::size_t N>
 bool differentiate_net(const std::vector<WideRat<N>>& net, int32_t rows, int32_t cols, int32_t axis,
-                       std::vector<WideRat<N>>& out, int32_t& out_rows,
-                       int32_t& out_cols) noexcept {
+                       std::vector<WideRat<N>>& out, int32_t& out_rows, int32_t& out_cols) {
   if (axis == 0) {
     const int32_t deg = rows - 1;
     if (deg <= 0) {
@@ -109,7 +109,7 @@ bool differentiate_net(const std::vector<WideRat<N>>& net, int32_t rows, int32_t
 template <std::size_t N>
 bool extract_boundary_line(const std::array<WideRat<N>, 16>& coeffs, int32_t normal_axis,
                            int32_t side, int32_t deriv_order, const WideRat<N>& inv_width_pow,
-                           std::array<WideRat<N>, 4>& out_line) noexcept {
+                           std::array<WideRat<N>, 4>& out_line) {
   std::vector<WideRat<N>> net(coeffs.begin(), coeffs.end());
   int32_t rows = 4;
   int32_t cols = 4;
@@ -172,6 +172,10 @@ int32_t verify_trace_continuity_impl(int64_t piece_count, int32_t continuity_ord
   }
   const int64_t total_rows = piece_row_offsets[pc];
   if (total_rows < 0) return PHX_MC_INVALID_ARGUMENT;
+  if (!addressable(total_rows, 1, sizeof(int32_t)) ||
+      !addressable(total_rows, kPieceWidth, stride)) {
+    return PHX_MC_RANGE_ERROR;
+  }
   if (total_rows > 0 && (anchor_rows == nullptr || ops_num == nullptr || ops_den == nullptr)) {
     return PHX_MC_INVALID_ARGUMENT;
   }
@@ -378,7 +382,7 @@ int32_t verify_trace_continuity_impl(int64_t piece_count, int32_t continuity_ord
 }
 
 template <std::size_t N>
-bool binomial_table_small(int32_t max_n, std::vector<WideInt<N>>& out) noexcept {
+bool binomial_table_small(int32_t max_n, std::vector<WideInt<N>>& out) {
   const std::size_t stride = static_cast<std::size_t>(max_n + 1);
   out.assign(stride * stride, WideInt<N>{});
   for (int32_t n = 0; n <= max_n; ++n) {
@@ -401,7 +405,7 @@ template <std::size_t N>
 bool bernstein_product_2d_rats(const std::vector<WideRat<N>>& left, int32_t lu, int32_t lv,
                                const std::vector<WideRat<N>>& right, int32_t ru, int32_t rv,
                                const std::vector<WideInt<N>>& binom, int32_t binom_stride,
-                               std::vector<WideRat<N>>& out) noexcept {
+                               std::vector<WideRat<N>>& out) {
   const int32_t ou = lu + ru;
   const int32_t ov = lv + rv;
   const std::size_t bs = static_cast<std::size_t>(binom_stride);
@@ -780,8 +784,10 @@ int32_t tspline_junction_extensions(int64_t vertex_count, const int64_t* vertex_
 
   const std::size_t vc = static_cast<std::size_t>(vertex_count);
   const std::size_t ec = static_cast<std::size_t>(edge_count);
-  if (!addressable(vertex_count, 2, sizeof(int64_t)) ||
-      !addressable(edge_count, 2, sizeof(int32_t))) {
+  if (vertex_count > std::numeric_limits<int32_t>::max() ||
+      !addressable(vertex_count, 2, sizeof(int64_t)) ||
+      !addressable(edge_count, 2, sizeof(int32_t)) ||
+      !addressable(max_extensions, 1, sizeof(phx_mc_tspline_extension))) {
     return PHX_MC_RANGE_ERROR;
   }
 
@@ -986,6 +992,12 @@ int32_t tspline_verify_trace_continuity(int64_t piece_count, int32_t continuity_
     *out_continuous = 1;
     return PHX_MC_OK;
   }
+  if (word_limbs != 4 && word_limbs != 8 && word_limbs != 16) return PHX_MC_INVALID_ARGUMENT;
+  const std::size_t stride = static_cast<std::size_t>(word_limbs) * 8;
+  if (piece_count == std::numeric_limits<int64_t>::max() ||
+      !addressable(piece_count + 1, 1, sizeof(int64_t)) || !addressable(piece_count, 4, stride)) {
+    return PHX_MC_RANGE_ERROR;
+  }
   switch (word_limbs) {
     case 4:
       return verify_trace_continuity_impl<4>(piece_count, continuity_order, piece_bounds_num,
@@ -1027,6 +1039,14 @@ int32_t tspline_piece_jacobian_bounds(int64_t piece_count, int32_t ambient_dim, 
       out_deriv_upper_num == nullptr || out_deriv_upper_den == nullptr) {
     return PHX_MC_INVALID_ARGUMENT;
   }
+  if (word_limbs != 4 && word_limbs != 8 && word_limbs != 16) return PHX_MC_INVALID_ARGUMENT;
+  const std::size_t stride = static_cast<std::size_t>(word_limbs) * 8;
+  const int64_t comps = static_cast<int64_t>(ambient_dim) + 1;
+  if (!addressable(16, comps, stride) || !addressable(piece_count, 16 * comps, stride) ||
+      !addressable(piece_count, 2, stride) ||
+      !addressable(piece_count, static_cast<int64_t>(ambient_dim) * 2, stride)) {
+    return PHX_MC_RANGE_ERROR;
+  }
   switch (word_limbs) {
     case 4:
       return piece_jacobian_bounds_impl<4>(
@@ -1067,6 +1087,12 @@ int32_t tspline_solve_local_transfer(int32_t rows, int32_t cols, int32_t rhs_cou
   }
   if (cols > 0 && rhs_count > 0 && (out_x_num == nullptr || out_x_den == nullptr)) {
     return PHX_MC_INVALID_ARGUMENT;
+  }
+  if (word_limbs != 4 && word_limbs != 8 && word_limbs != 16) return PHX_MC_INVALID_ARGUMENT;
+  const std::size_t stride = static_cast<std::size_t>(word_limbs) * 8;
+  if (!addressable(rows, cols, stride) || !addressable(rows, rhs_count, stride) ||
+      !addressable(cols, rhs_count, stride)) {
+    return PHX_MC_RANGE_ERROR;
   }
   switch (word_limbs) {
     case 4:

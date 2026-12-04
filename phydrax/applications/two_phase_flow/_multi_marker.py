@@ -163,23 +163,20 @@ def _resolve_colors(
     if coloring_compute_available():
         slot_ids = np.asarray(ids, dtype=np.int64)
         initial_colors = np.asarray(colors, dtype=np.int32)
-        pair_first = np.asarray([pair[0] for pair in pairs], dtype=np.int32)
-        pair_second = np.asarray([pair[1] for pair in pairs], dtype=np.int32)
-        merge_keep = np.asarray([pair[0] for pair in merge_pairs], dtype=np.int64)
-        merge_absorb = np.asarray([pair[1] for pair in merge_pairs], dtype=np.int64)
-        exempt_first = np.asarray([pair[0] for pair in exempt_pairs], dtype=np.int64)
-        exempt_second = np.asarray([pair[1] for pair in exempt_pairs], dtype=np.int64)
+        pair_arr = np.asarray(pairs, dtype=np.int32).reshape((-1, 2))
+        merge_arr = np.asarray(merge_pairs, dtype=np.int64).reshape((-1, 2))
+        exempt_arr = np.asarray(exempt_pairs, dtype=np.int64).reshape((-1, 2))
         resolved, feasible = color_incremental_markers(
             slot_ids,
             initial_colors,
-            pair_first,
-            pair_second,
+            pair_arr[:, 0],
+            pair_arr[:, 1],
             marker_capacity=marker_capacity,
             atmosphere_id=ATMOSPHERE_ID,
-            merge_keep=merge_keep,
-            merge_absorb=merge_absorb,
-            exempt_first=exempt_first,
-            exempt_second=exempt_second,
+            merge_keep=merge_arr[:, 0],
+            merge_absorb=merge_arr[:, 1],
+            exempt_first=exempt_arr[:, 0],
+            exempt_second=exempt_arr[:, 1],
         )
         return resolved.tolist() if feasible else None
 

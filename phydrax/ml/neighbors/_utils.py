@@ -117,11 +117,13 @@ def blocked_case_top_k(
     if (
         isinstance(metric, str)
         and metric in _native_ml.METRIC_CODES
-        and count > 0
+        and 0 < count <= n
         and cases > 0
         and q > 0
         and n > 0
         and p > 0
+        and not jnp.iscomplexobj(x)
+        and not jnp.iscomplexobj(support)
         and _native_ml.ml_compute_available()
         and _native_ml.is_concrete_cpu(x, support, mask)
     ):
@@ -218,6 +220,11 @@ def blocked_radius_sum(
         and n > 0
         and p > 0
         and channels > 0
+        and not jnp.iscomplexobj(x)
+        and not jnp.iscomplexobj(support)
+        and not jnp.iscomplexobj(values)
+        and not jnp.iscomplexobj(weight)
+        and not jnp.iscomplexobj(radius)
         and _native_ml.ml_compute_available()
         and _native_ml.is_concrete_cpu(x, support, mask, weight, values, radius)
     ):

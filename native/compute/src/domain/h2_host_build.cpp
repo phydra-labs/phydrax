@@ -16,6 +16,7 @@
 #include <complex>
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 #include <limits>
 #include <memory>
 #include <numeric>
@@ -78,6 +79,20 @@ namespace {
 constexpr double kPi = 3.141592653589793238462643383279502884;
 constexpr double kInvFourPi = 1.0 / (4.0 * kPi);
 constexpr int64_t kAcaProbeLimit = 4;
+
+bool addressable_factors(std::initializer_list<int64_t> factors, std::size_t item_bytes) noexcept {
+  if (item_bytes == 0) return false;
+  const std::size_t limit =
+      static_cast<std::size_t>(std::numeric_limits<std::ptrdiff_t>::max()) / item_bytes;
+  std::size_t prod = 1;
+  for (int64_t f : factors) {
+    if (f < 0) return false;
+    if (f == 0) return true;
+    if (!phx::compute::checked_mul_size(prod, static_cast<std::size_t>(f), prod)) return false;
+    if (prod > limit) return false;
+  }
+  return true;
+}
 
 // ======================================================== Scalar Traits & BLAS
 
@@ -230,7 +245,9 @@ bool one_sided_jacobi_svd(int32_t r, const Scalar* a_col_major, std::vector<Scal
   }
 
   constexpr int kMaxSweeps = 64;
-  constexpr double kTol = 1.0e-15;
+  const double tol =
+      std::max(1.0e-15, static_cast<double>(r) * std::numeric_limits<double>::epsilon());
+  bool converged = false;
   for (int sweep = 0; sweep < kMaxSweeps; ++sweep) {
     bool rotated = false;
     for (int32_t p = 0; p < r; ++p) {
@@ -246,8 +263,9 @@ bool one_sided_jacobi_svd(int32_t r, const Scalar* a_col_major, std::vector<Scal
           g += Traits::conj(bp) * bq;
         }
         const double abs_g = Traits::abs_val(g);
+        if (!std::isfinite(abs_g) || !std::isfinite(a_pp) || !std::isfinite(a_qq)) return false;
         if (!(abs_g > 0.0) || !(a_pp > 0.0) || !(a_qq > 0.0)) continue;
-        if (abs_g <= kTol * std::sqrt(a_pp * a_qq)) continue;
+        if (abs_g <= tol * (std::sqrt(a_pp) * std::sqrt(a_qq))) continue;
 
         rotated = true;
         const double tau = (a_qq - a_pp) / (2.0 * abs_g);
@@ -280,8 +298,12 @@ bool one_sided_jacobi_svd(int32_t r, const Scalar* a_col_major, std::vector<Scal
         }
       }
     }
-    if (!rotated) break;
+    if (!rotated) {
+      converged = true;
+      break;
+    }
   }
+  if (!converged) return false;
 
   s_vals.resize(rs);
   order.resize(rs);
@@ -1080,7 +1102,13 @@ int32_t assemble_extended_sparse_impl(
   auto valid_idx = [ext32](int32_t idx) noexcept -> bool { return idx >= 0 && idx < ext32; };
 
   std::vector<CooEntry<Scalar>> entries;
-  entries.reserve(static_cast<std::size_t>(extended_size) * 4);
+  {
+    std::size_t reserve_cap = 0;
+    if (phx::compute::checked_mul_size(static_cast<std::size_t>(extended_size), std::size_t{4},
+                                       reserve_cap)) {
+      entries.reserve(reserve_cap);
+    }
+  }
 
   // 1. Near blocks.
   for (int64_t b = 0; b < num_near; ++b) {
@@ -1099,6 +1127,10 @@ int32_t assemble_extended_sparse_impl(
     if (!phx::compute::checked_mul_size(static_cast<std::size_t>(m), static_cast<std::size_t>(n),
                                         mn_sz) ||
         static_cast<int64_t>(mn_sz) != v1 - v0) {
+      return PHX_COMPUTE_INVALID_ARGUMENT;
+    }
+    if ((m > 0 && near_rows == nullptr) || (n > 0 && near_cols == nullptr) ||
+        (mn_sz > 0 && near_vals == nullptr)) {
       return PHX_COMPUTE_INVALID_ARGUMENT;
     }
     for (int64_t i = 0; i < m; ++i) {
@@ -1147,10 +1179,20 @@ int32_t assemble_extended_sparse_impl(
     const int64_t dof_count = d1 - d0;
     if (dof_count % ch != 0) return PHX_COMPUTE_INVALID_ARGUMENT;
     const int64_t m_pts = dof_count / ch;
-    if (q1 - q0 != m_pts * static_cast<int64_t>(rank)) return PHX_COMPUTE_INVALID_ARGUMENT;
+    std::size_t q_span = 0;
+    if (!phx::compute::checked_mul_size(static_cast<std::size_t>(m_pts),
+                                        static_cast<std::size_t>(rank), q_span) ||
+        static_cast<int64_t>(q_span) != q1 - q0) {
+      return PHX_COMPUTE_INVALID_ARGUMENT;
+    }
+    if ((dof_count > 0 && leaf_dofs == nullptr) || (q_span > 0 && leaf_q == nullptr)) {
+      return PHX_COMPUTE_INVALID_ARGUMENT;
+    }
     if (l_start < 0 || m_start < 0 ||
-        static_cast<int64_t>(l_start) + static_cast<int64_t>(rank) * ch > extended_size ||
-        static_cast<int64_t>(m_start) + static_cast<int64_t>(rank) * ch > extended_size) {
+        static_cast<int64_t>(l_start) + static_cast<int64_t>(rank) * static_cast<int64_t>(ch) >
+            extended_size ||
+        static_cast<int64_t>(m_start) + static_cast<int64_t>(rank) * static_cast<int64_t>(ch) >
+            extended_size) {
       return PHX_COMPUTE_INDEX_RANGE_ERROR;
     }
 
@@ -1196,15 +1238,23 @@ int32_t assemble_extended_sparse_impl(
     const int32_t r_p = transfer_r_p[idx];
     const int64_t t0 = transfer_t_offsets[idx];
     const int64_t t1 = transfer_t_offsets[idx + 1];
+    std::size_t t_span = 0;
     if (r_c < 0 || r_p < 0 || t0 < 0 || t1 < t0 ||
-        t1 - t0 != static_cast<int64_t>(r_c) * static_cast<int64_t>(r_p)) {
+        !phx::compute::checked_mul_size(static_cast<std::size_t>(r_c),
+                                        static_cast<std::size_t>(r_p), t_span) ||
+        static_cast<int64_t>(t_span) != t1 - t0) {
       return PHX_COMPUTE_INVALID_ARGUMENT;
     }
+    if (t_span > 0 && transfer_t == nullptr) return PHX_COMPUTE_INVALID_ARGUMENT;
     if (m_c < 0 || l_c < 0 || m_p < 0 || l_p < 0 ||
-        static_cast<int64_t>(m_c) + static_cast<int64_t>(r_c) * ch > extended_size ||
-        static_cast<int64_t>(l_c) + static_cast<int64_t>(r_c) * ch > extended_size ||
-        static_cast<int64_t>(m_p) + static_cast<int64_t>(r_p) * ch > extended_size ||
-        static_cast<int64_t>(l_p) + static_cast<int64_t>(r_p) * ch > extended_size) {
+        static_cast<int64_t>(m_c) + static_cast<int64_t>(r_c) * static_cast<int64_t>(ch) >
+            extended_size ||
+        static_cast<int64_t>(l_c) + static_cast<int64_t>(r_c) * static_cast<int64_t>(ch) >
+            extended_size ||
+        static_cast<int64_t>(m_p) + static_cast<int64_t>(r_p) * static_cast<int64_t>(ch) >
+            extended_size ||
+        static_cast<int64_t>(l_p) + static_cast<int64_t>(r_p) * static_cast<int64_t>(ch) >
+            extended_size) {
       return PHX_COMPUTE_INDEX_RANGE_ERROR;
     }
     // -T_lift^T: (m_p, m_c)
@@ -1243,8 +1293,15 @@ int32_t assemble_extended_sparse_impl(
   if (num_m2l > 0) {
     if (k_nodes <= 0) return PHX_COMPUTE_INVALID_ARGUMENT;
     const std::size_t kn = static_cast<std::size_t>(k_nodes);
-    const std::size_t kc = kn * static_cast<std::size_t>(ch);
-    const std::size_t m2l_block_elems = kc * kc;
+    const std::size_t chu = static_cast<std::size_t>(ch);
+    std::size_t kc = 0;
+    std::size_t m2l_block_elems = 0;
+    if (!phx::compute::checked_mul_size(kn, chu, kc) ||
+        !phx::compute::checked_mul_size(kc, kc, m2l_block_elems) ||
+        !addressable_factors({num_m2l, static_cast<int64_t>(kc), static_cast<int64_t>(kc)},
+                             sizeof(double) * Traits::kStride)) {
+      return PHX_COMPUTE_INDEX_RANGE_ERROR;
+    }
     std::vector<Scalar> tmp;
     for (int64_t idx = 0; idx < num_m2l; ++idx) {
       const int32_t l_start = m2l_l_starts[idx];
@@ -1255,30 +1312,55 @@ int32_t assemble_extended_sparse_impl(
       const int64_t rt1 = m2l_rt_offsets[idx + 1];
       const int64_t rs0 = m2l_rs_offsets[idx];
       const int64_t rs1 = m2l_rs_offsets[idx + 1];
-      if (r_t < 0 || r_s < 0 || rt0 < 0 || rs0 < 0 ||
-          rt1 - rt0 != static_cast<int64_t>(r_t) * k_nodes ||
-          rs1 - rs0 != static_cast<int64_t>(r_s) * k_nodes) {
+      std::size_t rt_span = 0;
+      std::size_t rs_span = 0;
+      if (r_t < 0 || r_s < 0 || rt0 < 0 || rt1 < rt0 || rs0 < 0 || rs1 < rs0 ||
+          !phx::compute::checked_mul_size(static_cast<std::size_t>(r_t), kn, rt_span) ||
+          !phx::compute::checked_mul_size(static_cast<std::size_t>(r_s), kn, rs_span) ||
+          static_cast<int64_t>(rt_span) != rt1 - rt0 ||
+          static_cast<int64_t>(rs_span) != rs1 - rs0) {
+        return PHX_COMPUTE_INVALID_ARGUMENT;
+      }
+      if ((rt_span > 0 && m2l_rt == nullptr) || (rs_span > 0 && m2l_rs == nullptr)) {
         return PHX_COMPUTE_INVALID_ARGUMENT;
       }
       if (l_start < 0 || m_start < 0 ||
-          static_cast<int64_t>(l_start) + static_cast<int64_t>(r_t) * ch > extended_size ||
-          static_cast<int64_t>(m_start) + static_cast<int64_t>(r_s) * ch > extended_size) {
+          static_cast<int64_t>(l_start) + static_cast<int64_t>(r_t) * static_cast<int64_t>(ch) >
+              extended_size ||
+          static_cast<int64_t>(m_start) + static_cast<int64_t>(r_s) * static_cast<int64_t>(ch) >
+              extended_size) {
         return PHX_COMPUTE_INDEX_RANGE_ERROR;
       }
-      const double* rt_ptr = m2l_rt + rt0;
-      const double* rs_ptr = m2l_rs + rs0;
+      const double* rt_ptr = (rt_span > 0) ? (m2l_rt + rt0) : nullptr;
+      const double* rs_ptr = (rs_span > 0) ? (m2l_rs + rs0) : nullptr;
       const std::size_t c_base = static_cast<std::size_t>(idx) * m2l_block_elems;
+      // Validate finiteness of rt, rs, and full M2L coupling block before skipping zeros.
+      for (std::size_t i = 0; i < rt_span; ++i) {
+        if (!std::isfinite(rt_ptr[i])) return PHX_COMPUTE_NONFINITE_INPUT;
+      }
+      for (std::size_t i = 0; i < rs_span; ++i) {
+        if (!std::isfinite(rs_ptr[i])) return PHX_COMPUTE_NONFINITE_INPUT;
+      }
+      for (std::size_t i = 0; i < m2l_block_elems; ++i) {
+        if (!Traits::is_finite(Traits::read(m2l_c, c_base + i))) {
+          return PHX_COMPUTE_NONFINITE_INPUT;
+        }
+      }
       const std::size_t rtu = static_cast<std::size_t>(r_t);
       const std::size_t rsu = static_cast<std::size_t>(r_s);
-      const std::size_t chu = static_cast<std::size_t>(ch);
+      if (rtu == 0 || rsu == 0) continue;
 
+      std::size_t tmp_size = 0;
+      if (!phx::compute::checked_mul_size(rtu, chu, tmp_size) ||
+          !phx::compute::checked_mul_size(tmp_size, kc, tmp_size)) {
+        return PHX_COMPUTE_INDEX_RANGE_ERROR;
+      }
       // Stage 1: tmp[a, o, b, j] = sum_k rt[a, k] * c[(k*ch + o) * kc + (b*ch + j)]
-      tmp.assign(rtu * chu * kc, Traits::zero());
+      tmp.assign(tmp_size, Traits::zero());
       for (std::size_t a = 0; a < rtu; ++a) {
         const double* rt_row = rt_ptr + a * kn;
         for (std::size_t k = 0; k < kn; ++k) {
           const double r_ak = rt_row[k];
-          if (!std::isfinite(r_ak)) return PHX_COMPUTE_NONFINITE_INPUT;
           if (r_ak == 0.0) continue;
           const Scalar s_ak = Traits::from_real(r_ak);
           for (std::size_t o = 0; o < chu; ++o) {
@@ -1303,7 +1385,6 @@ int32_t assemble_extended_sparse_impl(
               Scalar acc = Traits::zero();
               for (std::size_t b = 0; b < kn; ++b) {
                 const double r_lb = rs_row[b];
-                if (!std::isfinite(r_lb)) return PHX_COMPUTE_NONFINITE_INPUT;
                 acc += t_row[b * chu + j] * Traits::from_real(r_lb);
               }
               const Scalar neg_acc = Traits::zero() - acc;
@@ -1335,10 +1416,12 @@ PHX_COMPUTE_API int32_t phx_compute_h2_kdtree_build(
     if (out_summary == nullptr || out_result == nullptr) return PHX_COMPUTE_INVALID_ARGUMENT;
     *out_result = nullptr;
     *out_summary = phx_h2_kdtree_summary{};
-    if (num_points <= 0 || dim <= 0 || points == nullptr || leaf_size <= 0 || maximum_depth < 0) {
+    if (num_points <= 0 || dim <= 0 || points == nullptr || leaf_size <= 0 || maximum_depth < 0 ||
+        quad_points_per_item < 0) {
       return PHX_COMPUTE_INVALID_ARGUMENT;
     }
-    if (regular_points != nullptr && quad_points_per_item <= 0) {
+    if ((regular_points != nullptr && quad_points_per_item <= 0) ||
+        (regular_points == nullptr && quad_points_per_item > 0)) {
       return PHX_COMPUTE_INVALID_ARGUMENT;
     }
     if (num_points > static_cast<int64_t>(std::numeric_limits<int32_t>::max()) ||
@@ -1356,7 +1439,7 @@ PHX_COMPUTE_API int32_t phx_compute_h2_kdtree_build(
       if (!phx::compute::checked_mul_size(static_cast<std::size_t>(quad_points_per_item), d,
                                           q_stride) ||
           !phx::compute::checked_mul_size(n, q_stride, q_total) ||
-          !phx::compute::addressable(num_points, quad_points_per_item * dim, sizeof(double))) {
+          !addressable_factors({num_points, quad_points_per_item, dim}, sizeof(double))) {
         return PHX_COMPUTE_INDEX_RANGE_ERROR;
       }
       for (std::size_t i = 0; i < q_total; ++i) {
@@ -1456,6 +1539,12 @@ PHX_COMPUTE_API int32_t phx_compute_h2_block_partition(
     }
     if (!std::isfinite(admissibility)) return PHX_COMPUTE_NONFINITE_INPUT;
     if (admissibility <= 0.0) return PHX_COMPUTE_RANGE_ERROR;
+    if (target_cluster_count > static_cast<int64_t>(std::numeric_limits<int32_t>::max()) ||
+        source_cluster_count > static_cast<int64_t>(std::numeric_limits<int32_t>::max()) ||
+        !phx::compute::addressable(target_cluster_count, dim, sizeof(double)) ||
+        !phx::compute::addressable(source_cluster_count, dim, sizeof(double))) {
+      return PHX_COMPUTE_INDEX_RANGE_ERROR;
+    }
     if (target_root < 0 || static_cast<int64_t>(target_root) >= target_cluster_count ||
         source_root < 0 || static_cast<int64_t>(source_root) >= source_cluster_count) {
       return PHX_COMPUTE_INDEX_RANGE_ERROR;
@@ -1482,6 +1571,9 @@ PHX_COMPUTE_API int32_t phx_compute_h2_block_partition(
         if (offsets[i + 1] < offsets[i]) return PHX_COMPUTE_INVALID_ARGUMENT;
       }
       const int64_t total = offsets[count];
+      if (!phx::compute::addressable(total, 1, sizeof(int32_t))) {
+        return PHX_COMPUTE_INDEX_RANGE_ERROR;
+      }
       if (total > 0 && children == nullptr) return PHX_COMPUTE_INVALID_ARGUMENT;
       for (int64_t k = 0; k < total; ++k) {
         const int32_t c = children[k];
@@ -1500,9 +1592,13 @@ PHX_COMPUTE_API int32_t phx_compute_h2_block_partition(
       }
       return true;
     };
-    if (!all_finite(target_diameters, target_cluster_count) ||
-        !all_finite(source_diameters, source_cluster_count)) {
-      return PHX_COMPUTE_NONFINITE_INPUT;
+    for (int64_t i = 0; i < target_cluster_count; ++i) {
+      if (!std::isfinite(target_diameters[i])) return PHX_COMPUTE_NONFINITE_INPUT;
+      if (target_diameters[i] < 0.0) return PHX_COMPUTE_RANGE_ERROR;
+    }
+    for (int64_t i = 0; i < source_cluster_count; ++i) {
+      if (!std::isfinite(source_diameters[i])) return PHX_COMPUTE_NONFINITE_INPUT;
+      if (source_diameters[i] < 0.0) return PHX_COMPUTE_RANGE_ERROR;
     }
     const int64_t t_coords = target_cluster_count * static_cast<int64_t>(dim);
     const int64_t s_coords = source_cluster_count * static_cast<int64_t>(dim);
@@ -1587,8 +1683,11 @@ PHX_COMPUTE_API int32_t phx_compute_h2_chebyshev_pack(
     if (points == nullptr || cluster_lower == nullptr || cluster_upper == nullptr) {
       return PHX_COMPUTE_INVALID_ARGUMENT;
     }
-    if (leaf_count > 0 && (leaf_cluster_ids == nullptr || leaf_sizes == nullptr ||
-                           leaf_point_indices == nullptr || out_leaf_bases == nullptr)) {
+    if (leaf_count > 0 && (leaf_cluster_ids == nullptr || leaf_sizes == nullptr)) {
+      return PHX_COMPUTE_INVALID_ARGUMENT;
+    }
+    if (leaf_count > 0 && max_leaf_size > 0 &&
+        (leaf_point_indices == nullptr || out_leaf_bases == nullptr)) {
       return PHX_COMPUTE_INVALID_ARGUMENT;
     }
     if (edge_count > 0 &&
@@ -1596,13 +1695,42 @@ PHX_COMPUTE_API int32_t phx_compute_h2_chebyshev_pack(
       return PHX_COMPUTE_INVALID_ARGUMENT;
     }
 
-    int64_t k_nodes = 1;
+    std::size_t kn = 1;
     for (int32_t d = 0; d < dim; ++d) {
-      k_nodes *= static_cast<int64_t>(order);
+      if (!phx::compute::checked_mul_size(kn, static_cast<std::size_t>(order), kn)) {
+        return PHX_COMPUTE_INDEX_RANGE_ERROR;
+      }
     }
-    const std::size_t kn = static_cast<std::size_t>(k_nodes);
+    if (kn > static_cast<std::size_t>(std::numeric_limits<int64_t>::max())) {
+      return PHX_COMPUTE_INDEX_RANGE_ERROR;
+    }
+    const int64_t k_nodes = static_cast<int64_t>(kn);
+    if (!phx::compute::addressable(point_count, dim, sizeof(double)) ||
+        !phx::compute::addressable(cluster_count, dim, sizeof(double)) ||
+        !addressable_factors({leaf_count, max_leaf_size}, sizeof(int32_t)) ||
+        !addressable_factors({leaf_count, max_leaf_size, k_nodes}, sizeof(double)) ||
+        !addressable_factors({edge_count, k_nodes, k_nodes}, sizeof(double))) {
+      return PHX_COMPUTE_INDEX_RANGE_ERROR;
+    }
     const std::size_t du = static_cast<std::size_t>(dim);
     const std::size_t ord = static_cast<std::size_t>(order);
+    for (std::size_t i = 0; i < static_cast<std::size_t>(point_count) * du; ++i) {
+      if (!std::isfinite(points[i])) return PHX_COMPUTE_NONFINITE_INPUT;
+    }
+    for (std::size_t i = 0; i < static_cast<std::size_t>(cluster_count) * du; ++i) {
+      if (!std::isfinite(cluster_lower[i]) || !std::isfinite(cluster_upper[i])) {
+        return PHX_COMPUTE_NONFINITE_INPUT;
+      }
+    }
+    if (leaf_count > 0 && max_leaf_size == 0) {
+      for (int64_t pos = 0; pos < leaf_count; ++pos) {
+        const int32_t cid = leaf_cluster_ids[pos];
+        const int32_t m = leaf_sizes[pos];
+        if (cid < 0 || static_cast<int64_t>(cid) >= cluster_count || m != 0) {
+          return PHX_COMPUTE_INDEX_RANGE_ERROR;
+        }
+      }
+    }
 
     std::vector<double> nodes_1d;
     std::vector<double> weights_1d;
@@ -1790,8 +1918,17 @@ PHX_COMPUTE_API int32_t phx_compute_aca_bem_galerkin_block(
     }
     if (!std::isfinite(tolerance)) return PHX_COMPUTE_NONFINITE_INPUT;
     if (tolerance <= 0.0) return PHX_COMPUTE_RANGE_ERROR;
-    if (target_count > static_cast<int64_t>(std::numeric_limits<int32_t>::max()) ||
-        source_count > static_cast<int64_t>(std::numeric_limits<int32_t>::max())) {
+    if (face_count > static_cast<int64_t>(std::numeric_limits<int32_t>::max()) ||
+        target_count > static_cast<int64_t>(std::numeric_limits<int32_t>::max()) ||
+        source_count > static_cast<int64_t>(std::numeric_limits<int32_t>::max()) ||
+        !addressable_factors({face_count, quad_count, 3}, sizeof(double)) ||
+        !phx::compute::addressable(face_count, 1, sizeof(double)) ||
+        !phx::compute::addressable(exception_count, 1, sizeof(int64_t))) {
+      return PHX_COMPUTE_INDEX_RANGE_ERROR;
+    }
+    const int64_t rank_cap = std::min({target_count, source_count, maximum_rank});
+    if (!phx::compute::addressable(target_count, rank_cap, sizeof(double)) ||
+        !phx::compute::addressable(source_count, rank_cap, sizeof(double))) {
       return PHX_COMPUTE_INDEX_RANGE_ERROR;
     }
 
@@ -1805,8 +1942,24 @@ PHX_COMPUTE_API int32_t phx_compute_aca_bem_galerkin_block(
         return PHX_COMPUTE_INDEX_RANGE_ERROR;
       }
     }
-
+    for (int64_t i = 0; i < face_count; ++i) {
+      if (!std::isfinite(areas[i])) return PHX_COMPUTE_NONFINITE_INPUT;
+      if (strong_formulation != 0 && !(areas[i] > 0.0)) return PHX_COMPUTE_RANGE_ERROR;
+    }
     const std::size_t q = static_cast<std::size_t>(quad_count);
+    const std::size_t fq = static_cast<std::size_t>(face_count) * q;
+    for (std::size_t i = 0; i < fq * 3; ++i) {
+      if (!std::isfinite(regular_points[i])) return PHX_COMPUTE_NONFINITE_INPUT;
+    }
+    for (std::size_t i = 0; i < fq; ++i) {
+      if (!std::isfinite(regular_weights[i])) return PHX_COMPUTE_NONFINITE_INPUT;
+    }
+    for (int64_t i = 0; i < exception_count; ++i) {
+      if (!std::isfinite(exception_values[i])) return PHX_COMPUTE_NONFINITE_INPUT;
+      if (i > 0 && exception_keys[i] < exception_keys[i - 1]) {
+        return PHX_COMPUTE_INVALID_ARGUMENT;
+      }
+    }
     const auto lookup_exception = [&](int64_t key, double& out_val) noexcept -> bool {
       if (exception_count == 0) return false;
       const int64_t* begin = exception_keys;
@@ -1934,26 +2087,24 @@ PHX_COMPUTE_API int32_t phx_compute_h2_extended_sparse_assemble(
     }
     if (entry_drop_tolerance < 0.0) return PHX_COMPUTE_RANGE_ERROR;
 
-    if (num_near > 0 &&
-        (near_row_offsets == nullptr || near_rows == nullptr || near_col_offsets == nullptr ||
-         near_cols == nullptr || near_val_offsets == nullptr || near_vals == nullptr)) {
+    if (num_near > 0 && (near_row_offsets == nullptr || near_col_offsets == nullptr ||
+                         near_val_offsets == nullptr)) {
       return PHX_COMPUTE_INVALID_ARGUMENT;
     }
     if (num_active_leaves > 0 &&
-        (leaf_dof_offsets == nullptr || leaf_dofs == nullptr || leaf_l_starts == nullptr ||
-         leaf_m_starts == nullptr || leaf_ranks == nullptr || leaf_q_offsets == nullptr ||
-         leaf_q == nullptr)) {
+        (leaf_dof_offsets == nullptr || leaf_l_starts == nullptr || leaf_m_starts == nullptr ||
+         leaf_ranks == nullptr || leaf_q_offsets == nullptr)) {
       return PHX_COMPUTE_INVALID_ARGUMENT;
     }
     if (num_transfers > 0 &&
         (transfer_m_c == nullptr || transfer_l_c == nullptr || transfer_m_p == nullptr ||
          transfer_l_p == nullptr || transfer_r_c == nullptr || transfer_r_p == nullptr ||
-         transfer_t_offsets == nullptr || transfer_t == nullptr)) {
+         transfer_t_offsets == nullptr)) {
       return PHX_COMPUTE_INVALID_ARGUMENT;
     }
     if (num_m2l > 0 && (m2l_l_starts == nullptr || m2l_m_starts == nullptr || m2l_r_t == nullptr ||
-                        m2l_r_s == nullptr || m2l_rt_offsets == nullptr || m2l_rt == nullptr ||
-                        m2l_rs_offsets == nullptr || m2l_rs == nullptr || m2l_c == nullptr)) {
+                        m2l_r_s == nullptr || m2l_rt_offsets == nullptr ||
+                        m2l_rs_offsets == nullptr || m2l_c == nullptr)) {
       return PHX_COMPUTE_INVALID_ARGUMENT;
     }
 

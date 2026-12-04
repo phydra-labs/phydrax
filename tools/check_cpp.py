@@ -752,13 +752,19 @@ def lint_diagnostics(
                 )
             )
 
-    if run_compute and (root / "native/compute/CMakeLists.txt").is_file():
+    if run_compute:
+        compute_cmake = root / "native/compute/CMakeLists.txt"
         compute_selected = (
             None
             if selected_files is None
             else {path for path in selected_files if path.startswith("native/compute/")}
         )
-        if compute_selected is None or compute_selected:
+        if not compute_cmake.is_file():
+            if target == "compute" or compute_selected:
+                raise SystemExit(
+                    f"Target 'compute' requires {compute_cmake}, which does not exist."
+                )
+        elif compute_selected is None or compute_selected:
             resolved_compute = ensure_compute_compile_commands(
                 root, compute_build_dir, reconfigure=reconfigure
             )
@@ -769,7 +775,8 @@ def lint_diagnostics(
                 )
             )
 
-    if run_libcint and (root / "native/libcint_ffi/CMakeLists.txt").is_file():
+    if run_libcint:
+        libcint_cmake = root / "native/libcint_ffi/CMakeLists.txt"
         libcint_selected = (
             None
             if selected_files is None
@@ -777,7 +784,12 @@ def lint_diagnostics(
                 path for path in selected_files if path.startswith("native/libcint_ffi/")
             }
         )
-        if libcint_selected is None or libcint_selected:
+        if not libcint_cmake.is_file():
+            if target == "libcint" or libcint_selected:
+                raise SystemExit(
+                    f"Target 'libcint' requires {libcint_cmake}, which does not exist."
+                )
+        elif libcint_selected is None or libcint_selected:
             resolved_libcint = ensure_libcint_compile_commands(
                 root, libcint_build_dir, reconfigure=reconfigure
             )

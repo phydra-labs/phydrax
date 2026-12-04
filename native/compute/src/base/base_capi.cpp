@@ -4,18 +4,9 @@
 // Layer 0 C ABI: library identity, deterministic IEEE-754 floating-point
 // self-test, BLAS/LAPACK dispatch registration, FFI discovery, and parallel
 // chunk execution.
-#include <atomic>
 #include <bit>
 #include <cstdint>
 #include <limits>
-
-#if defined(_MSC_VER)
-#include <float.h>
-#elif defined(__x86_64__) || defined(__i386__)
-#include <xmmintrin.h>
-#elif !defined(__aarch64__)
-#include <cfenv>
-#endif
 
 #include "base/blas_dispatch.hpp"
 #include "base/capi_guard.hpp"
@@ -35,76 +26,6 @@
 #endif
 
 namespace {
-
-#if defined(_MSC_VER)
-using FloatingPointMode = unsigned int;
-constexpr FloatingPointMode kFloatingPointModeFields = _MCW_DN | _MCW_RC;
-constexpr FloatingPointMode kGradualNearestMode = _DN_SAVE | _RC_NEAR;
-FloatingPointMode read_fp_mode() noexcept {
-  unsigned int control = 0;
-  _controlfp_s(&control, 0, 0);
-  return control & kFloatingPointModeFields;
-}
-void write_fp_mode(FloatingPointMode mode) noexcept {
-  unsigned int control = 0;
-  _controlfp_s(&control, mode, kFloatingPointModeFields);
-}
-#elif defined(__x86_64__) || defined(__i386__)
-using FloatingPointMode = unsigned int;
-constexpr FloatingPointMode kFloatingPointModeFields = (1u << 6) | (3u << 13) | (1u << 15);
-constexpr FloatingPointMode kGradualNearestMode = 0;
-FloatingPointMode read_fp_mode() noexcept { return _mm_getcsr() & kFloatingPointModeFields; }
-void write_fp_mode(FloatingPointMode mode) noexcept {
-  _mm_setcsr((_mm_getcsr() & ~kFloatingPointModeFields) | (mode & kFloatingPointModeFields));
-}
-#elif defined(__aarch64__)
-using FloatingPointMode = std::uint64_t;
-constexpr FloatingPointMode kFloatingPointModeFields =
-    (std::uint64_t{1} << 0) | (std::uint64_t{1} << 1) | (std::uint64_t{3} << 22) |
-    (std::uint64_t{1} << 24);
-constexpr FloatingPointMode kGradualNearestMode = 0;
-FloatingPointMode read_fp_mode() noexcept {
-  std::uint64_t control = 0;
-  __asm__ __volatile__("mrs %0, fpcr" : "=r"(control) : : "memory");
-  return control & kFloatingPointModeFields;
-}
-void write_fp_mode(FloatingPointMode mode) noexcept {
-  std::uint64_t control = 0;
-  __asm__ __volatile__("mrs %0, fpcr" : "=r"(control) : : "memory");
-  control = (control & ~kFloatingPointModeFields) | (mode & kFloatingPointModeFields);
-  __asm__ __volatile__("msr fpcr, %0" : : "r"(control) : "memory");
-}
-#else
-using FloatingPointMode = int;
-constexpr FloatingPointMode kGradualNearestMode = FE_TONEAREST;
-FloatingPointMode read_fp_mode() noexcept { return std::fegetround(); }
-void write_fp_mode(FloatingPointMode mode) noexcept { std::fesetround(mode); }
-#endif
-
-void set_fp_mode(FloatingPointMode mode) noexcept {
-  std::atomic_signal_fence(std::memory_order_seq_cst);
-  write_fp_mode(mode);
-  std::atomic_signal_fence(std::memory_order_seq_cst);
-}
-
-class GradualNearestScope final {
- public:
-  GradualNearestScope() noexcept : saved_(read_fp_mode()) {
-    if (saved_ != kGradualNearestMode) {
-      set_fp_mode(kGradualNearestMode);
-    }
-  }
-  ~GradualNearestScope() {
-    if (saved_ != kGradualNearestMode) {
-      set_fp_mode(saved_);
-    }
-  }
-  GradualNearestScope(const GradualNearestScope&) = delete;
-  GradualNearestScope& operator=(const GradualNearestScope&) = delete;
-
- private:
-  FloatingPointMode saved_;
-};
 
 int32_t run_fp_and_prng_self_test() noexcept {
   // Operands are volatile so checks exercise this thread's live binary64
@@ -175,7 +96,6 @@ int32_t phx_compute_self_test(int32_t* failed_check) {
     return PHX_COMPUTE_INVALID_ARGUMENT;
   }
   *failed_check = 0;
-  const GradualNearestScope mode;
   const int32_t failure = run_fp_and_prng_self_test();
   *failed_check = failure;
   return failure == 0 ? PHX_COMPUTE_OK : PHX_COMPUTE_INTERNAL_ERROR;

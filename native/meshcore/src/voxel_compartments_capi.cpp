@@ -30,7 +30,7 @@ PHX_MC_API int32_t phx_mc_voxel_observed_pairs(int64_t nx, int64_t ny, int64_t n
                                                const int32_t* compartment_code,
                                                const uint8_t* valid_mask, int64_t max_pairs,
                                                int64_t* out_pair_count, int32_t* out_pairs) {
-  return phx::mc::guarded([&]() {
+  return phx::mc::guarded([&]() -> int32_t {
     return phx::mc::multiregion::voxel_observed_pairs(nx, ny, nz, compartment_code, valid_mask,
                                                       max_pairs, out_pair_count, out_pairs);
   });
@@ -43,8 +43,9 @@ PHX_MC_API int32_t phx_mc_voxel_compartment_extract(
     int64_t max_triangles, int64_t* out_total_vertices, int64_t* out_total_triangles,
     int64_t* out_vertex_offsets, int64_t* out_triangle_offsets, int64_t* out_lower_face_counts,
     double* out_index_coords, int64_t* out_triangles) {
-  return phx::mc::guarded([&]() {
+  return phx::mc::guarded([&]() -> int32_t {
     const phx::mc::GradualNearestScope fp_mode;
+    if (!fp_mode.established()) return PHX_MC_INTERNAL_ERROR;
     return phx::mc::multiregion::voxel_compartment_extract(
         nx, ny, nz, compartment_code, valid_mask, interface_count, interface_first_code,
         interface_second_code, reflected_world_frame, max_vertices, max_triangles,

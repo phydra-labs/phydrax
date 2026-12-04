@@ -743,6 +743,129 @@ void test_extended_sparse_and_coo_merge() {
   phx_compute_h2_extended_sparse_free(eres);
 }
 
+void test_audit_regressions_bem_h2() {
+  const double nan_v = std::numeric_limits<double>::quiet_NaN();
+
+  // M1: BEM complex resident_bytes uses 16 bytes per complex128 exception value.
+  {
+    const Mesh tet = make_tetrahedron();
+    phx_bem_surface_pairs_summary sum_real{}, sum_cplx{};
+    phx_bem_surface_pairs_result* r_real = nullptr;
+    phx_bem_surface_pairs_result* r_cplx = nullptr;
+    PHX_CHECK(phx_compute_bem_prepare_surface_pairs_3d(
+                  tet.num_vertices(), tet.vertices.data(), tet.num_faces(), tet.faces.data(),
+                  PHX_BEM_KERNEL_LAPLACE_SINGLE, 0.0, 2, 2, 2, 1.0, 2, 1.0e-2, 1.0e-2, 100, 0, 0, 1,
+                  1, &sum_real, &r_real) == PHX_COMPUTE_OK);
+    PHX_CHECK(phx_compute_bem_prepare_surface_pairs_3d(
+                  tet.num_vertices(), tet.vertices.data(), tet.num_faces(), tet.faces.data(),
+                  PHX_BEM_KERNEL_HELMHOLTZ_SINGLE, 0.5, 2, 2, 2, 1.0, 2, 1.0e-2, 1.0e-2, 100, 0, 0,
+                  1, 1, &sum_cplx, &r_cplx) == PHX_COMPUTE_OK);
+    PHX_CHECK(sum_real.exception_count == sum_cplx.exception_count);
+    PHX_CHECK(sum_cplx.resident_bytes - sum_real.resident_bytes ==
+              sum_cplx.exception_count * static_cast<int64_t>(sizeof(double)));
+    phx_compute_bem_surface_pairs_free(r_real);
+    phx_compute_bem_surface_pairs_free(r_cplx);
+  }
+
+  // M1: BEM distinct faces sharing all 3 vertices (opposite winding) classified as coincident (0),
+  // order + 2 overflow rejected, and NaN vertices rejected even when num_faces == 0.
+  {
+    const std::vector<double> verts = {0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0};
+    const std::vector<int32_t> dup_faces = {0, 1, 2, 0, 2, 1};
+    phx_bem_surface_pairs_summary sum{};
+    phx_bem_surface_pairs_result* res = nullptr;
+    PHX_CHECK(phx_compute_bem_prepare_surface_pairs_3d(
+                  3, verts.data(), 2, dup_faces.data(), PHX_BEM_KERNEL_LAPLACE_SINGLE, 0.0, 2, 2, 2,
+                  1.0, 2, 1.0e-2, 1.0e-2, 100, 0, 0, 1, 1, &sum, &res) == PHX_COMPUTE_OK);
+    PHX_CHECK(sum.counts[0] == 4 && sum.counts[1] == 0 && sum.counts[2] == 0 &&
+              sum.counts[3] == 0 && sum.counts[4] == 0);
+    std::vector<double> vals(4);
+    PHX_CHECK(phx_compute_bem_surface_pairs_copy(res, nullptr, nullptr, nullptr, nullptr,
+                                                 vals.data(), nullptr, nullptr) == PHX_COMPUTE_OK);
+    PHX_CHECK_NEAR(vals[0], vals[1], 1.0e-13);
+    PHX_CHECK_NEAR(vals[0], vals[2], 1.0e-13);
+    PHX_CHECK_NEAR(vals[0], vals[3], 1.0e-13);
+    phx_compute_bem_surface_pairs_free(res);
+
+    // Order INT32_MAX overflow guard.
+    res = nullptr;
+    PHX_CHECK(phx_compute_bem_prepare_surface_pairs_3d(
+                  3, verts.data(), 1, dup_faces.data(), PHX_BEM_KERNEL_LAPLACE_SINGLE, 0.0,
+                  std::numeric_limits<int32_t>::max(), 2, 2, 1.0, 2, 1.0e-2, 1.0e-2, 100, 0, 0, 1,
+                  1, &sum, &res) == PHX_COMPUTE_INDEX_RANGE_ERROR);
+    PHX_CHECK(res == nullptr);
+
+    // NaN vertex rejected even with num_faces == 0.
+    const std::vector<double> nan_verts = {nan_v, 0.0, 0.0};
+    PHX_CHECK(phx_compute_bem_prepare_surface_pairs_3d(
+                  1, nan_verts.data(), 0, nullptr, PHX_BEM_KERNEL_LAPLACE_SINGLE, 0.0, 2, 2, 2, 1.0,
+                  2, 1.0e-2, 1.0e-2, 100, 0, 0, 1, 1, &sum, &res) == PHX_COMPUTE_NONFINITE_INPUT);
+  }
+
+  // M2: H2 block partition rejects negative diameters; Chebyshev rejects NaN points;
+  // ACA BEM Galerkin rejects zero area in strong formulation; extended sparse allows nullptr
+  // flat arrays for rank-0 blocks and rejects NaN in m2l_c even when m2l_rt has 0 entries.
+  {
+    const double centers[3] = {0.0, 0.0, 0.0};
+    const double neg_diam[1] = {-1.0};
+    const int64_t off[2] = {0, 0};
+    phx_h2_block_partition_summary bsum{};
+    phx_h2_block_partition_result* bres = nullptr;
+    PHX_CHECK(phx_compute_h2_block_partition(3, PHX_H2_ADMISSIBILITY_SPHERE, 1.0, 16, 1, 0, centers,
+                                             nullptr, nullptr, neg_diam, off, nullptr, 1, 0,
+                                             centers, nullptr, nullptr, neg_diam, off, nullptr,
+                                             &bsum, &bres) == PHX_COMPUTE_RANGE_ERROR);
+
+    const double nan_pts[3] = {nan_v, 0.0, 0.0};
+    const double lo[3] = {0.0, 0.0, 0.0}, hi[3] = {1.0, 1.0, 1.0};
+    PHX_CHECK(phx_compute_h2_chebyshev_pack(3, 2, 1, nan_pts, 1, lo, hi, 0, 0, nullptr, nullptr,
+                                            nullptr, 0, nullptr, nullptr, nullptr,
+                                            nullptr) == PHX_COMPUTE_NONFINITE_INPUT);
+
+    // ACA BEM Galerkin: zero area rejected under strong_formulation=1.
+    const double rpts[6] = {0.0, 0.0, 0.0, 2.0, 0.0, 0.0};
+    const double rwts[2] = {1.0, 1.0};
+    const double zero_areas[2] = {0.0, 1.0};
+    const int32_t ti[1] = {0}, si[1] = {1};
+    phx_aca_summary asum{};
+    phx_aca_result* ares = nullptr;
+    PHX_CHECK(phx_compute_aca_bem_galerkin_block(2, 1, rpts, rwts, 0, nullptr, nullptr, zero_areas,
+                                                 1, 1, ti, 1, si, 1e-6, 2, 1, &asum,
+                                                 &ares) == PHX_COMPUTE_RANGE_ERROR);
+
+    // Extended sparse: rank-0 active leaf & transfer & M2L allow nullptr flat arrays.
+    const int64_t nr_off[2] = {0, 0}, nc_off[2] = {0, 0}, nv_off[2] = {0, 0};
+    const int64_t ld_off[2] = {0, 0}, lq_off[2] = {0, 0};
+    const int32_t l_ls[1] = {2}, l_ms[1] = {2}, l_rk[1] = {0};
+    const int32_t t_z[1] = {0}, t_s[1] = {2};
+    const int64_t tt_off[2] = {0, 0};
+    const int32_t m_s[1] = {2}, m_r[1] = {0};
+    const int64_t m_off[2] = {0, 0};
+    const double m_c_ok[1] = {1.0};
+    phx_h2_extended_sparse_summary esum{};
+    phx_h2_extended_sparse_result* eres = nullptr;
+    PHX_CHECK(phx_compute_h2_extended_sparse_assemble(
+                  2, 2, 1, 0, 1.0, 0.0, 0.0, 1, nr_off, nullptr, nc_off, nullptr, nv_off, nullptr,
+                  1, ld_off, nullptr, l_ls, l_ms, l_rk, lq_off, nullptr, 1, t_s, t_s, t_s, t_s, t_z,
+                  t_z, tt_off, nullptr, 1, 1, m_s, m_s, m_r, m_r, m_off, nullptr, m_off, nullptr,
+                  m_c_ok, &esum, &eres) == PHX_COMPUTE_OK);
+    PHX_CHECK(esum.nnz == 2);
+    phx_compute_h2_extended_sparse_free(eres);
+
+    // Extended sparse: NaN in m2l_c must NOT be masked by r_ak == 0.0!
+    const int32_t m_l1[1] = {2}, m_m1[1] = {2}, m_r1[1] = {1};
+    const int64_t m_off1[2] = {0, 1};
+    const double rt_zero[1] = {0.0}, rs_one[1] = {1.0}, mc_nan[1] = {nan_v};
+    eres = nullptr;
+    PHX_CHECK(phx_compute_h2_extended_sparse_assemble(
+                  3, 2, 1, 0, 0.0, 0.0, 0.0, 0, nullptr, nullptr, nullptr, nullptr, nullptr,
+                  nullptr, 0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0,
+                  nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 1, 1,
+                  m_l1, m_m1, m_r1, m_r1, m_off1, rt_zero, m_off1, rs_one, mc_nan, &esum,
+                  &eres) == PHX_COMPUTE_NONFINITE_INPUT);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -753,6 +876,7 @@ int main() {
   test_kdtree_block_partition_and_chebyshev();
   test_aca_real_complex_and_tiebreak();
   test_extended_sparse_and_coo_merge();
+  test_audit_regressions_bem_h2();
 
   // Register fallback BLAS table and re-verify ACA QR/SVD path through table dispatch.
   const phx_blas_table table = phx::compute::fallback_blas_table();

@@ -289,14 +289,26 @@ bool gmsh_parse_nodes_msh4(const char* data, int64_t length, bool binary, bool b
         const int64_t tag = static_cast<int64_t>(t_raw);
         out.node_tags.push_back(tag);
         const char* row_p = val_ptr + k * stride * 8U;
-        out.node_coords.push_back(read_endian<double>(row_p + 0, big_endian));
-        out.node_coords.push_back(read_endian<double>(row_p + 8, big_endian));
-        out.node_coords.push_back(read_endian<double>(row_p + 16, big_endian));
+        const double x = read_endian<double>(row_p + 0, big_endian);
+        const double y = read_endian<double>(row_p + 8, big_endian);
+        const double z = read_endian<double>(row_p + 16, big_endian);
+        if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) {
+          return set_gmsh_err(out, PHX_MC_IO_ERR_MALFORMED,
+                              "Binary MSH 4.1 $Nodes contains non-finite coordinates.");
+        }
+        out.node_coords.push_back(x);
+        out.node_coords.push_back(y);
+        out.node_coords.push_back(z);
         if (p_dim > 0) {
           out.param_tags.push_back(tag);
           for (int32_t d = 0; d < p_dim; ++d) {
-            out.param_values.push_back(
-                read_endian<double>(row_p + static_cast<std::size_t>(3 + d) * 8U, big_endian));
+            const double pv =
+                read_endian<double>(row_p + static_cast<std::size_t>(3 + d) * 8U, big_endian);
+            if (!std::isfinite(pv)) {
+              return set_gmsh_err(out, PHX_MC_IO_ERR_MALFORMED,
+                                  "Binary MSH 4.1 $Nodes contains non-finite parametric coord.");
+            }
+            out.param_values.push_back(pv);
           }
         }
       }
@@ -311,6 +323,10 @@ bool gmsh_parse_nodes_msh4(const char* data, int64_t length, bool binary, bool b
         out.param_blocks.push_back(pb);
       }
       pos += static_cast<int64_t>(total_block_bytes);
+    }
+    if (static_cast<uint64_t>(out.node_tags.size()) != n_nodes) {
+      return set_gmsh_err(out, PHX_MC_IO_ERR_MALFORMED,
+                          "MSH 4.1 $Nodes parsed node count disagrees with header.");
     }
     return validate_unique_positive_tags(out.node_tags, out);
   }
@@ -373,7 +389,8 @@ bool gmsh_parse_nodes_msh4(const char* data, int64_t length, bool binary, bool b
       double x = 0.0;
       double y = 0.0;
       double z = 0.0;
-      if (!cur.next_double(x) || !cur.next_double(y) || !cur.next_double(z)) {
+      if (!cur.next_double(x) || !cur.next_double(y) || !cur.next_double(z) || !std::isfinite(x) ||
+          !std::isfinite(y) || !std::isfinite(z)) {
         return set_gmsh_err(out, PHX_MC_IO_ERR_MALFORMED, "Malformed MSH 4.1 node coordinates.");
       }
       out.node_coords.push_back(x);
@@ -383,7 +400,7 @@ bool gmsh_parse_nodes_msh4(const char* data, int64_t length, bool binary, bool b
         out.param_tags.push_back(out.node_tags[tag_start + static_cast<std::size_t>(k)]);
         for (int32_t d = 0; d < p_dim; ++d) {
           double pv = 0.0;
-          if (!cur.next_double(pv)) {
+          if (!cur.next_double(pv) || !std::isfinite(pv)) {
             return set_gmsh_err(out, PHX_MC_IO_ERR_MALFORMED,
                                 "Malformed MSH 4.1 parametric coord.");
           }
@@ -401,6 +418,10 @@ bool gmsh_parse_nodes_msh4(const char* data, int64_t length, bool binary, bool b
       pb.value_offset = pval_off;
       out.param_blocks.push_back(pb);
     }
+  }
+  if (static_cast<int64_t>(out.node_tags.size()) != n_nodes) {
+    return set_gmsh_err(out, PHX_MC_IO_ERR_MALFORMED,
+                        "MSH 4.1 $Nodes parsed node count disagrees with header.");
   }
   return validate_unique_positive_tags(out.node_tags, out);
 }
@@ -440,12 +461,16 @@ bool gmsh_parse_nodes_msh2(const char* data, int64_t length, bool binary, bool b
       const char* rec = data + pos + i * 28;
       out.node_tags[static_cast<std::size_t>(i)] =
           static_cast<int64_t>(read_endian<int32_t>(rec + 0, big_endian));
-      out.node_coords[static_cast<std::size_t>(i) * 3U + 0U] =
-          read_endian<double>(rec + 4, big_endian);
-      out.node_coords[static_cast<std::size_t>(i) * 3U + 1U] =
-          read_endian<double>(rec + 12, big_endian);
-      out.node_coords[static_cast<std::size_t>(i) * 3U + 2U] =
-          read_endian<double>(rec + 20, big_endian);
+      const double x = read_endian<double>(rec + 4, big_endian);
+      const double y = read_endian<double>(rec + 12, big_endian);
+      const double z = read_endian<double>(rec + 20, big_endian);
+      if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) {
+        return set_gmsh_err(out, PHX_MC_IO_ERR_MALFORMED,
+                            "Binary MSH 2.2 $Nodes contains non-finite coordinates.");
+      }
+      out.node_coords[static_cast<std::size_t>(i) * 3U + 0U] = x;
+      out.node_coords[static_cast<std::size_t>(i) * 3U + 1U] = y;
+      out.node_coords[static_cast<std::size_t>(i) * 3U + 2U] = z;
     }
     return validate_unique_positive_tags(out.node_tags, out);
   }
@@ -473,6 +498,7 @@ bool gmsh_parse_nodes_msh2(const char* data, int64_t length, bool binary, bool b
     const char* extra_b = nullptr;
     const char* extra_e = nullptr;
     if (!lc.next_i64(tag) || !lc.next_double(x) || !lc.next_double(y) || !lc.next_double(z) ||
+        !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) ||
         lc.next_token(extra_b, extra_e)) {
       return set_gmsh_err(out, PHX_MC_IO_ERR_MALFORMED, "Malformed MSH 2.2 node line.");
     }
@@ -842,6 +868,10 @@ bool gmsh_parse_entities_msh4(const char* data, int64_t length, bool binary, boo
       row.tag = read_endian<int32_t>(data + pos, big_endian);
       for (int a = 0; a < 3; ++a) {
         const double c = read_endian<double>(data + pos + 4 + a * 8, big_endian);
+        if (!std::isfinite(c)) {
+          return set_gmsh_err(out, PHX_MC_IO_ERR_MALFORMED,
+                              "Binary MSH 4.1 $Entities contains non-finite coordinates.");
+        }
         row.bounds_min[a] = c;
         row.bounds_max[a] = c;
       }
@@ -871,8 +901,14 @@ bool gmsh_parse_entities_msh4(const char* data, int64_t length, bool binary, boo
         row.dimension = dim;
         row.tag = read_endian<int32_t>(data + pos, big_endian);
         for (int a = 0; a < 3; ++a) {
-          row.bounds_min[a] = read_endian<double>(data + pos + 4 + a * 8, big_endian);
-          row.bounds_max[a] = read_endian<double>(data + pos + 28 + a * 8, big_endian);
+          const double bmin = read_endian<double>(data + pos + 4 + a * 8, big_endian);
+          const double bmax = read_endian<double>(data + pos + 28 + a * 8, big_endian);
+          if (!std::isfinite(bmin) || !std::isfinite(bmax)) {
+            return set_gmsh_err(out, PHX_MC_IO_ERR_MALFORMED,
+                                "Binary MSH 4.1 $Entities contains non-finite bounds.");
+          }
+          row.bounds_min[a] = bmin;
+          row.bounds_max[a] = bmax;
         }
         const uint64_t n_phys = read_endian<uint64_t>(data + pos + 52, big_endian);
         pos += 60;
@@ -936,7 +972,9 @@ bool gmsh_parse_entities_msh4(const char* data, int64_t length, bool binary, boo
     int64_t n_phys = 0;
     if (!cur.next_i32(row.tag) || !cur.next_double(row.bounds_min[0]) ||
         !cur.next_double(row.bounds_min[1]) || !cur.next_double(row.bounds_min[2]) ||
-        !cur.next_i64(n_phys) || n_phys < 0 || n_phys > cur.remaining()) {
+        !std::isfinite(row.bounds_min[0]) || !std::isfinite(row.bounds_min[1]) ||
+        !std::isfinite(row.bounds_min[2]) || !cur.next_i64(n_phys) || n_phys < 0 ||
+        n_phys > cur.remaining()) {
       return set_gmsh_err(out, PHX_MC_IO_ERR_MALFORMED, "Malformed MSH 4.1 point entity.");
     }
     for (int a = 0; a < 3; ++a)
@@ -963,7 +1001,10 @@ bool gmsh_parse_entities_msh4(const char* data, int64_t length, bool binary, boo
       if (!cur.next_i32(row.tag) || !cur.next_double(row.bounds_min[0]) ||
           !cur.next_double(row.bounds_min[1]) || !cur.next_double(row.bounds_min[2]) ||
           !cur.next_double(row.bounds_max[0]) || !cur.next_double(row.bounds_max[1]) ||
-          !cur.next_double(row.bounds_max[2]) || !cur.next_i64(n_phys) || n_phys < 0 ||
+          !cur.next_double(row.bounds_max[2]) || !std::isfinite(row.bounds_min[0]) ||
+          !std::isfinite(row.bounds_min[1]) || !std::isfinite(row.bounds_min[2]) ||
+          !std::isfinite(row.bounds_max[0]) || !std::isfinite(row.bounds_max[1]) ||
+          !std::isfinite(row.bounds_max[2]) || !cur.next_i64(n_phys) || n_phys < 0 ||
           n_phys > cur.remaining()) {
         return set_gmsh_err(out, PHX_MC_IO_ERR_MALFORMED, "Malformed MSH 4.1 entity.");
       }

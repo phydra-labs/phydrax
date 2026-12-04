@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 #include "base/capi_guard.hpp"
@@ -20,10 +21,22 @@ namespace {
 
 using C128 = std::complex<double>;
 using phx::compute::addressable;
+using phx::compute::checked_mul_size;
 using phx::compute::flat_hash_combine;
 using phx::compute::flat_hash_mix64;
 using phx::compute::FlatHashMap;
 using phx::compute::guarded;
+
+bool addressable3(int64_t a, int64_t b, int64_t c, std::size_t item_bytes) noexcept {
+  if (a < 0 || b < 0 || c < 0 || item_bytes == 0) return false;
+  if (a == 0 || b == 0 || c == 0) return true;
+  std::size_t ab = 0;
+  if (!checked_mul_size(static_cast<std::size_t>(a), static_cast<std::size_t>(b), ab)) {
+    return false;
+  }
+  if (ab > static_cast<std::size_t>(std::numeric_limits<int64_t>::max())) return false;
+  return addressable(static_cast<int64_t>(ab), c, item_bytes);
+}
 
 struct Int32VecKey {
   const int32_t* data = nullptr;
@@ -77,11 +90,26 @@ PHX_COMPUTE_API int32_t phx_compute_lattice_generator_table(
       return PHX_COMPUTE_INVALID_ARGUMENT;
     }
     if (n_fermions > 0 && fermionic_sites == nullptr) return PHX_COMPUTE_INVALID_ARGUMENT;
-    if (!addressable(dim, n_sites, sizeof(int32_t))) return PHX_COMPUTE_INDEX_RANGE_ERROR;
+    if (dim > std::numeric_limits<int32_t>::max() || !addressable(dim, n_sites, sizeof(int32_t)) ||
+        !addressable(dim, 2, sizeof(double))) {
+      return PHX_COMPUTE_INDEX_RANGE_ERROR;
+    }
 
     *out_error_code = 0;
     const std::size_t d_u = static_cast<std::size_t>(dim);
     const std::size_t ns = static_cast<std::size_t>(n_sites);
+
+    std::vector<uint8_t> site_seen(ns, 0);
+    for (std::size_t s = 0; s < ns; ++s) {
+      const int32_t dst = site_perm[s];
+      if (dst < 0 || dst >= n_sites) return PHX_COMPUTE_INDEX_RANGE_ERROR;
+      if (site_seen[static_cast<std::size_t>(dst)]) return PHX_COMPUTE_INVALID_ARGUMENT;
+      site_seen[static_cast<std::size_t>(dst)] = 1;
+    }
+    if (local_map_offsets[0] < 0) return PHX_COMPUTE_INVALID_ARGUMENT;
+    for (std::size_t s = 0; s < ns; ++s) {
+      if (local_map_offsets[s + 1] < local_map_offsets[s]) return PHX_COMPUTE_INVALID_ARGUMENT;
+    }
 
     FlatHashMap<Int32VecKey, int32_t, Int32VecKeyHash> coord_to_rank;
     for (std::size_t r = 0; r < d_u; ++r) {
@@ -92,7 +120,9 @@ PHX_COMPUTE_API int32_t phx_compute_lattice_generator_table(
 
     std::vector<int32_t> target_order(ns, -1);
     for (int32_t ord = 0; ord < n_fermions; ++ord) {
-      target_order[static_cast<std::size_t>(fermionic_sites[ord])] = ord;
+      const int32_t fs = fermionic_sites[ord];
+      if (fs < 0 || fs >= n_sites) return PHX_COMPUTE_INDEX_RANGE_ERROR;
+      target_order[static_cast<std::size_t>(fs)] = ord;
     }
 
     std::vector<int32_t> target(ns, 0);
@@ -106,6 +136,8 @@ PHX_COMPUTE_API int32_t phx_compute_lattice_generator_table(
       for (std::size_t src = 0; src < ns; ++src) {
         const int32_t state = coord[src];
         const int32_t base = local_map_offsets[src];
+        const int32_t span = local_map_offsets[src + 1] - base;
+        if (state < 0 || state >= span) return PHX_COMPUTE_INDEX_RANGE_ERROR;
         const int32_t dst_site = site_perm[src];
         target[static_cast<std::size_t>(dst_site)] = local_maps[base + state];
         const std::size_t p_idx = static_cast<std::size_t>(base + state) * 2;
@@ -140,8 +172,8 @@ PHX_COMPUTE_API int32_t phx_compute_lattice_generator_table(
         return PHX_COMPUTE_OK;
       }
       seen[static_cast<std::size_t>(dst_rank)] = 1;
-      if (std::abs(std::abs(phase) - 1.0) > 2.0e-12) {
-        *out_error_code = 3;  // not unitary
+      if (!(std::abs(std::abs(phase) - 1.0) <= 2.0e-12)) {
+        *out_error_code = 3;  // not unitary (also fails closed on NaN)
         return PHX_COMPUTE_OK;
       }
       out_perm[r] = dst_rank;
@@ -165,13 +197,23 @@ PHX_COMPUTE_API int32_t phx_compute_lattice_group_closure(
         out_group_order == nullptr || out_error_code == nullptr) {
       return PHX_COMPUTE_INVALID_ARGUMENT;
     }
-    if (!addressable(static_cast<int64_t>(max_group_order), dim * 2, sizeof(double))) {
+    if (dim > std::numeric_limits<int32_t>::max() ||
+        !addressable3(static_cast<int64_t>(max_group_order), dim, 2, sizeof(double)) ||
+        !addressable3(static_cast<int64_t>(n_generators), dim, 2, sizeof(double))) {
       return PHX_COMPUTE_INDEX_RANGE_ERROR;
     }
 
     *out_error_code = 0;
     const std::size_t d_u = static_cast<std::size_t>(dim);
     const std::size_t ng = static_cast<std::size_t>(n_generators);
+    for (std::size_t g = 0; g < ng; ++g) {
+      const int32_t* g_perm = gen_perms + g * d_u;
+      for (std::size_t i = 0; i < d_u; ++i) {
+        if (g_perm[i] < 0 || static_cast<int64_t>(g_perm[i]) >= dim) {
+          return PHX_COMPUTE_INDEX_RANGE_ERROR;
+        }
+      }
+    }
 
     // Store group elements directly in caller output buffers (stable pointers!).
     // Identity element at index 0.
@@ -277,8 +319,18 @@ PHX_COMPUTE_API int32_t phx_compute_lattice_orbit_projector(
         out_error_code == nullptr) {
       return PHX_COMPUTE_INVALID_ARGUMENT;
     }
+    if (dim > std::numeric_limits<int32_t>::max() ||
+        !addressable3(static_cast<int64_t>(group_order), dim, 2, sizeof(double)) ||
+        !addressable(dim, 2, sizeof(double))) {
+      return PHX_COMPUTE_INDEX_RANGE_ERROR;
+    }
     const std::size_t d_u = static_cast<std::size_t>(dim);
     const std::size_t g_u = static_cast<std::size_t>(group_order);
+    for (std::size_t idx = 0; idx < g_u * d_u; ++idx) {
+      if (perms[idx] < 0 || static_cast<int64_t>(perms[idx]) >= dim) {
+        return PHX_COMPUTE_INDEX_RANGE_ERROR;
+      }
+    }
     *out_error_code = 0;
     *out_orbit_dim = 0;
     std::fill(out_raw_to_orbit, out_raw_to_orbit + d_u, -1);
@@ -322,7 +374,7 @@ PHX_COMPUTE_API int32_t phx_compute_lattice_orbit_projector(
       for (int32_t t : touched)
         norm_sq += std::norm(acc[static_cast<std::size_t>(t)]);
       const double norm = std::sqrt(norm_sq);
-      if (norm <= tolerance) continue;
+      if (!(norm > tolerance)) continue;
 
       if (orbit_dim >= max_orbit_dim) {
         *out_orbit_dim = orbit_dim;
@@ -366,8 +418,19 @@ PHX_COMPUTE_API int32_t phx_compute_lattice_product_table(int64_t dim, int32_t g
         out_unique_ok == nullptr) {
       return PHX_COMPUTE_INVALID_ARGUMENT;
     }
+    if (dim > std::numeric_limits<int32_t>::max() ||
+        !addressable3(static_cast<int64_t>(group_order), dim, 2, sizeof(double)) ||
+        !addressable(static_cast<int64_t>(group_order), static_cast<int64_t>(group_order),
+                     sizeof(int32_t))) {
+      return PHX_COMPUTE_INDEX_RANGE_ERROR;
+    }
     const std::size_t d_u = static_cast<std::size_t>(dim);
     const std::size_t g_u = static_cast<std::size_t>(group_order);
+    for (std::size_t idx = 0; idx < g_u * d_u; ++idx) {
+      if (perms[idx] < 0 || static_cast<int64_t>(perms[idx]) >= dim) {
+        return PHX_COMPUTE_INDEX_RANGE_ERROR;
+      }
+    }
     *out_unique_ok = 1;
 
     FlatHashMap<Int32VecKey, std::vector<int32_t>, Int32VecKeyHash> buckets;
@@ -429,9 +492,20 @@ PHX_COMPUTE_API int32_t phx_compute_lattice_irrep_cocycle(
         out_error_code == nullptr) {
       return PHX_COMPUTE_INVALID_ARGUMENT;
     }
+    if (!addressable3(static_cast<int64_t>(group_order), static_cast<int64_t>(group_order), 2,
+                      sizeof(double)) ||
+        !addressable3(static_cast<int64_t>(group_order), static_cast<int64_t>(irrep_dim),
+                      static_cast<int64_t>(irrep_dim), 2 * sizeof(double))) {
+      return PHX_COMPUTE_INDEX_RANGE_ERROR;
+    }
     const std::size_t g_u = static_cast<std::size_t>(group_order);
     const std::size_t d_u = static_cast<std::size_t>(irrep_dim);
     const std::size_t d2 = d_u * d_u;
+    for (std::size_t idx = 0; idx < g_u * g_u; ++idx) {
+      if (mult_table[idx] < 0 || mult_table[idx] >= group_order) {
+        return PHX_COMPUTE_INDEX_RANGE_ERROR;
+      }
+    }
     *out_error_code = 0;
     *out_max_residual = 0.0;
     *out_max_modulus_error = 0.0;
@@ -473,27 +547,31 @@ PHX_COMPUTE_API int32_t phx_compute_lattice_irrep_cocycle(
         }
         C128 phase = tr / static_cast<double>(irrep_dim);
         const double pabs = std::abs(phase);
-        if (pabs <= tolerance) {
+        if (!(pabs > tolerance)) {
           *out_error_code = 2;
           return PHX_COMPUTE_OK;
         }
+        const double mod_err = std::abs(pabs - 1.0);
+        if (!(mod_err <= max_mod_err)) max_mod_err = mod_err;
         phase /= pabs;
         double diff_sq = 0.0;
         for (std::size_t i = 0; i < d2; ++i) {
           diff_sq += std::norm(prod[i] - phase * mt[i]);
         }
         const double residual = std::sqrt(diff_sq);
-        if (residual > max_res) max_res = residual;
-        const double mod_err = std::abs(std::abs(phase) - 1.0);
-        if (mod_err > max_mod_err) max_mod_err = mod_err;
+        if (!(residual <= max_res)) max_res = residual;
         cocycle[l * g_u + r] = phase;
 
         if (is_projective == 0 &&
-            (residual > tolerance || std::abs(phase - C128(1.0, 0.0)) > tolerance)) {
+            (!(residual <= tolerance) || !(std::abs(phase - C128(1.0, 0.0)) <= tolerance))) {
+          *out_max_residual = max_res;
+          *out_max_modulus_error = max_mod_err;
           *out_error_code = 3;
           return PHX_COMPUTE_OK;
         }
-        if (is_projective != 0 && residual > tolerance) {
+        if (is_projective != 0 && !(residual <= tolerance)) {
+          *out_max_residual = max_res;
+          *out_max_modulus_error = max_mod_err;
           *out_error_code = 4;
           return PHX_COMPUTE_OK;
         }
@@ -512,14 +590,14 @@ PHX_COMPUTE_API int32_t phx_compute_lattice_irrep_cocycle(
           const C128 cbc = anti_a ? std::conj(cocycle[b * g_u + c]) : cocycle[b * g_u + c];
           const C128 rhs = cbc * cocycle[a * g_u + bc];
           const double d = std::abs(lhs - rhs);
-          if (d > cocycle_res) cocycle_res = d;
+          if (!(d <= cocycle_res)) cocycle_res = d;
         }
       }
     }
     *out_max_residual = max_res;
     *out_max_modulus_error = max_mod_err;
     *out_cocycle_residual = cocycle_res;
-    if (cocycle_res > 10.0 * tolerance) {
+    if (!(cocycle_res <= 10.0 * tolerance)) {
       *out_error_code = 5;
     }
     return PHX_COMPUTE_OK;
@@ -536,8 +614,8 @@ PHX_COMPUTE_API int32_t phx_compute_lattice_gram_schmidt(int64_t dim, int32_t mu
         out_found == nullptr) {
       return PHX_COMPUTE_INVALID_ARGUMENT;
     }
-    if (!addressable(dim, dim * 2, sizeof(double)) ||
-        !addressable(dim, static_cast<int64_t>(multiplicity) * 2, sizeof(double))) {
+    if (dim > std::numeric_limits<int32_t>::max() || !addressable3(dim, dim, 2, sizeof(double)) ||
+        !addressable3(dim, static_cast<int64_t>(multiplicity), 2, sizeof(double))) {
       return PHX_COMPUTE_INDEX_RANGE_ERROR;
     }
     const std::size_t d_u = static_cast<std::size_t>(dim);
@@ -553,18 +631,21 @@ PHX_COMPUTE_API int32_t phx_compute_lattice_gram_schmidt(int64_t dim, int32_t mu
       for (std::size_t r = 0; r < d_u; ++r) {
         work[r] = proj[r * d_u + pivot];
       }
-      for (const auto& bv : vecs) {
-        C128 dot(0.0, 0.0);
-        for (std::size_t r = 0; r < d_u; ++r)
-          dot += std::conj(bv[r]) * work[r];
-        for (std::size_t r = 0; r < d_u; ++r)
-          work[r] -= dot * bv[r];
+      // Two-pass classical modified Gram-Schmidt re-orthogonalization.
+      for (int pass = 0; pass < 2; ++pass) {
+        for (const auto& bv : vecs) {
+          C128 dot(0.0, 0.0);
+          for (std::size_t r = 0; r < d_u; ++r)
+            dot += std::conj(bv[r]) * work[r];
+          for (std::size_t r = 0; r < d_u; ++r)
+            work[r] -= dot * bv[r];
+        }
       }
       double norm_sq = 0.0;
       for (std::size_t r = 0; r < d_u; ++r)
         norm_sq += std::norm(work[r]);
       const double norm = std::sqrt(norm_sq);
-      if (norm <= tolerance) continue;
+      if (!(norm > tolerance)) continue;
       for (std::size_t r = 0; r < d_u; ++r)
         work[r] /= norm;
 

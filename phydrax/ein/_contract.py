@@ -577,27 +577,31 @@ def _greedy_ssa_path(
             dim_to_keys[dim].discard(k2)
 
         ssa_path.append((id1, id2))
-        new_id = len(ssa_keys)
-        ssa_keys.append(k12)
+        active_key = k12
+        active_id = len(ssa_keys)
+        ssa_keys.append(active_key)
 
-        existing_id = remaining.get(k12)
-        if existing_id is not None:
-            ssa_path.append((min(existing_id, new_id), max(existing_id, new_id)))
+        while (existing_id := remaining.get(active_key)) is not None:
+            del remaining[active_key]
+            for dim in active_key - effective_output:
+                dim_to_keys[dim].discard(active_key)
+            ssa_path.append((min(existing_id, active_id), max(existing_id, active_id)))
+            active_key = frozenset(
+                dim for dim in active_key if dim in effective_output or dim_to_keys[dim]
+            )
             active_id = len(ssa_keys)
-            ssa_keys.append(k12)
-            remaining[k12] = active_id
-        else:
-            active_id = new_id
-            remaining[k12] = active_id
-            for dim in k12 - effective_output:
-                dim_to_keys[dim].add(k12)
-            footprints[k12] = _size_of_indices(k12, size_dict)
+            ssa_keys.append(active_key)
+
+        remaining[active_key] = active_id
+        for dim in active_key - effective_output:
+            dim_to_keys[dim].add(active_key)
+        footprints[active_key] = _size_of_indices(active_key, size_dict)
 
         _update_dim_ref_counts(dim_to_keys, ref2, ref3, either - effective_output)
-        neighbors = _greedy_neighbors(k12, effective_output, dim_to_keys)
+        neighbors = _greedy_neighbors(active_key, effective_output, dim_to_keys)
         if neighbors:
             _push_best_neighbor(
-                k12,
+                active_key,
                 active_id,
                 neighbors,
                 remaining,

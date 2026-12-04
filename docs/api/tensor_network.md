@@ -60,9 +60,10 @@ changes the native default.
 `"hypergraph"` (recursive hypergraph-partitioning path search), while
 `suggest_slice_labels` selects contraction indices to meet a target peak
 intermediate-tensor size. When `phydrax[compute]` (`phydrax-compute`) is
-installed, hypergraph path planning, automatic slice-label selection, Abelian
-sector planning, and SU(2) Clebsch–Gordan/Wigner evaluations are accelerated
-natively with deterministic pure-Python fallbacks when absent.
+installed, hypergraph path planning and automatic slice-label selection are
+accelerated natively with deterministic pure-Python fallbacks when absent
+(Abelian hash-join sector planning and cached Racah SU(2) Clebsch–Gordan/Wigner
+evaluations are pure-Python optimizations).
 
 Prepared slice bindings retain dynamic operands and one admitted residual
 executor. Native host checkpoint/placement orchestration is not a JAX transform:

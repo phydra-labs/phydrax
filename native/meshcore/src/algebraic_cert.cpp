@@ -31,6 +31,8 @@ using phx::mc::remesh::subtract;
 constexpr double kInf = std::numeric_limits<double>::infinity();
 constexpr int64_t kMaxSmaleVisits = 500000;
 constexpr int32_t kMaxExactFactorialOrder = 12;
+constexpr int32_t kMaxDegree = 1 << 20;
+constexpr int64_t kMaxPowerTableEntries = int64_t{1} << 24;
 
 inline Interval whole_line() noexcept { return {-kInf, kInf}; }
 
@@ -198,21 +200,26 @@ struct PowerTable {
   std::vector<int64_t> offsets;
   std::vector<Interval> table;
 
-  void build(int32_t variable_count, int64_t term_count, const int32_t* exponents,
-             const double* box_lo, const double* box_hi) {
+  int32_t build(int32_t variable_count, int64_t term_count, const int32_t* exponents,
+                const double* box_lo, const double* box_hi) {
     max_exp.assign(static_cast<std::size_t>(variable_count), 0);
     for (int64_t t = 0; t < term_count; ++t) {
       const int32_t* row = exponents + t * variable_count;
       for (int32_t j = 0; j < variable_count; ++j) {
-        if (row[j] > max_exp[static_cast<std::size_t>(j)]) {
-          max_exp[static_cast<std::size_t>(j)] = row[j];
+        const int32_t e = row[j];
+        if (e < 0 || e > kMaxDegree) return PHX_MC_INVALID_ARGUMENT;
+        if (e > max_exp[static_cast<std::size_t>(j)]) {
+          max_exp[static_cast<std::size_t>(j)] = e;
         }
       }
     }
     offsets.resize(static_cast<std::size_t>(variable_count) + 1, 0);
     for (int32_t j = 0; j < variable_count; ++j) {
-      offsets[static_cast<std::size_t>(j) + 1] =
-          offsets[static_cast<std::size_t>(j)] + max_exp[static_cast<std::size_t>(j)] + 1;
+      const int64_t span = static_cast<int64_t>(max_exp[static_cast<std::size_t>(j)]) + 1;
+      if (span > kMaxPowerTableEntries - offsets[static_cast<std::size_t>(j)]) {
+        return PHX_MC_RANGE_ERROR;
+      }
+      offsets[static_cast<std::size_t>(j) + 1] = offsets[static_cast<std::size_t>(j)] + span;
     }
     table.resize(static_cast<std::size_t>(offsets.back()));
     for (int32_t j = 0; j < variable_count; ++j) {
@@ -222,6 +229,7 @@ struct PowerTable {
         table[static_cast<std::size_t>(base + e)] = interval_power(x, e);
       }
     }
+    return PHX_MC_OK;
   }
 
   Interval get(int32_t j, int32_t e) const noexcept {
@@ -423,10 +431,14 @@ int32_t poly_eval_interval(int32_t equation_count, int32_t variable_count, int64
   if (term_count == 0) return PHX_MC_OK;
 
   PowerTable value_powers;
-  value_powers.build(variable_count, term_count, exponents, value_lower, value_upper);
+  const int32_t val_tbl_st =
+      value_powers.build(variable_count, term_count, exponents, value_lower, value_upper);
+  if (val_tbl_st != PHX_MC_OK) return val_tbl_st;
   PowerTable deriv_powers;
   if (want_jac || want_hess) {
-    deriv_powers.build(variable_count, term_count, exponents, deriv_lower, deriv_upper);
+    const int32_t deriv_tbl_st =
+        deriv_powers.build(variable_count, term_count, exponents, deriv_lower, deriv_upper);
+    if (deriv_tbl_st != PHX_MC_OK) return deriv_tbl_st;
   }
 
   std::vector<std::pair<int32_t, int32_t>> active;
@@ -491,8 +503,9 @@ int32_t poly_eval_interval(int32_t equation_count, int32_t variable_count, int64
         const auto [var_a, pow_a] = active[a];
         // Diagonal second derivative d^2 / dx_a^2.
         if (pow_a >= 2) {
-          Interval prod = iv_scale(static_cast<double>(pow_a) * static_cast<double>(pow_a - 1),
-                                   iv_mul_safe(coeff, deriv_powers.get(var_a, pow_a - 2)));
+          Interval prod = iv_mul_safe(coeff, deriv_powers.get(var_a, pow_a - 2));
+          prod = iv_scale(static_cast<double>(pow_a), prod);
+          prod = iv_scale(static_cast<double>(pow_a - 1), prod);
           for (std::size_t k = 0; k < m; ++k) {
             if (k != a) prod = iv_mul_safe(prod, factors[k]);
           }
@@ -504,7 +517,8 @@ int32_t poly_eval_interval(int32_t equation_count, int32_t variable_count, int64
         // Off-diagonal second derivatives d^2 / (dx_a dx_b), a < b (symmetric).
         for (std::size_t b = a + 1; b < m; ++b) {
           const auto [var_b, pow_b] = active[b];
-          Interval prod = iv_scale(static_cast<double>(pow_a) * static_cast<double>(pow_b), coeff);
+          Interval prod = iv_scale(static_cast<double>(pow_a), coeff);
+          prod = iv_scale(static_cast<double>(pow_b), prod);
           prod = iv_mul_safe(prod, deriv_powers.get(var_a, pow_a - 1));
           prod = iv_mul_safe(prod, deriv_powers.get(var_b, pow_b - 1));
           for (std::size_t k = 0; k < m; ++k) {
@@ -558,18 +572,22 @@ int32_t smale_alpha_cert(int32_t n, int64_t term_count, const int32_t* equation_
   for (int64_t t = 0; t < term_count; ++t) {
     const int32_t* exp_row = exponents + t * n;
     int64_t term_visits = 1;
-    int32_t degree = 0;
+    int64_t degree = 0;
     for (int32_t j = 0; j < n; ++j) {
       const int32_t e = exp_row[j];
+      if (e < 0 || e > kMaxDegree) {
+        return PHX_MC_INVALID_ARGUMENT;
+      }
       if (e > max_exp[static_cast<std::size_t>(j)]) max_exp[static_cast<std::size_t>(j)] = e;
+      if (e > kMaxExactFactorialOrder || degree > kMaxExactFactorialOrder - e) {
+        return PHX_MC_OK;  // order!^2 exceeds exact double integer range -> escalate
+      }
       degree += e;
-      if (e + 1 > kMaxSmaleVisits / term_visits) {
+      const int64_t choices = static_cast<int64_t>(e) + 1;
+      if (choices > kMaxSmaleVisits / term_visits) {
         return PHX_MC_OK;  // UNDECIDED -> escalate to exact rational
       }
-      term_visits *= static_cast<int64_t>(e + 1);
-    }
-    if (degree > kMaxExactFactorialOrder) {
-      return PHX_MC_OK;  // order!^2 exceeds exact double integer range -> escalate
+      term_visits *= choices;
     }
     total_visits += term_visits;
     if (total_visits > kMaxSmaleVisits) {
@@ -1044,46 +1062,65 @@ int32_t krawczyk_cert(int32_t n, int64_t term_count, const int32_t* equation_ind
   return PHX_MC_OK;
 }
 
-int32_t continuation_tube(int32_t equation_count, int64_t term_count,
-                          const int32_t* equation_indices, const int32_t* exponents,
-                          const double* coeff_lower, const double* coeff_upper,
-                          const int32_t* unknown_columns, int32_t param_column, double param_lower,
-                          double param_upper, const double* box_lower, const double* box_upper,
-                          const double* precond_lower, const double* precond_upper,
-                          int32_t* decision, double* theta_lower, double* theta_upper,
-                          double* out_image_lower, double* out_image_upper) {
+int32_t continuation_tube_enclosed(
+    int32_t equation_count, int64_t term_count, const int32_t* equation_indices,
+    const int32_t* exponents, const double* coeff_lower, const double* coeff_upper,
+    const int32_t* unknown_columns, int32_t param_column, double param_lower, double param_upper,
+    const double* box_lower, const double* box_upper, const double* center_lower,
+    const double* center_upper, const double* radius_lower, const double* radius_upper,
+    const double* weight_lower, const double* weight_upper, const double* precond_lower,
+    const double* precond_upper, int32_t* decision, double* theta_lower, double* theta_upper,
+    double* out_image_lower, double* out_image_upper) {
   *decision = PHX_MC_CERT_UNDECIDED;
   *theta_lower = 0.0;
   *theta_upper = kInf;
+  if (equation_count < 1 || equation_count >= std::numeric_limits<int32_t>::max()) {
+    return PHX_MC_INVALID_ARGUMENT;
+  }
   const auto n = static_cast<std::size_t>(equation_count);
-  const auto vars = n + 1;
+  const int64_t vars64 = static_cast<int64_t>(equation_count) + 1;
+  const auto vars = static_cast<std::size_t>(vars64);
   for (std::size_t i = 0; i < n; ++i) {
     out_image_lower[i] = -kInf;
     out_image_upper[i] = kInf;
   }
 
-  // Enclose center = (lo + hi) / 2 and radius = (hi - lo) / 2 outward.
+  // Enclose center = (lo + hi) / 2, radius = (hi - lo) / 2, and contraction weights
+  // (weight = radius if radius > 0 else 1). When caller-supplied exact rational
+  // enclosures are provided, use them directly so outward-rounded box endpoints
+  // cannot corrupt zero-radius coordinates or narrow rational radii.
   std::vector<double> center_lo(n), center_hi(n);
   std::vector<double> rad_lo(n), rad_hi(n);
   std::vector<double> w_lo(n), w_hi(n);
-  for (std::size_t i = 0; i < n; ++i) {
-    if (box_lower[i] == box_upper[i]) {
-      center_lo[i] = center_hi[i] = box_lower[i];
-      rad_lo[i] = rad_hi[i] = 0.0;
-      w_lo[i] = w_hi[i] = 1.0;
-    } else {
-      const Interval s = exact_add_interval(box_lower[i], box_upper[i]);
-      const Interval d = exact_diff_interval(box_upper[i], box_lower[i]);
-      center_lo[i] = next_down(0.5 * s.lower);
-      center_hi[i] = next_up(0.5 * s.upper);
-      rad_lo[i] = std::fmax(next_down(0.5 * d.lower), 0.0);
-      rad_hi[i] = next_up(0.5 * d.upper);
-      if (!std::isfinite(center_lo[i]) || !std::isfinite(center_hi[i]) ||
-          !std::isfinite(rad_hi[i])) {
-        return PHX_MC_OK;
+  if (center_lower != nullptr) {
+    for (std::size_t i = 0; i < n; ++i) {
+      center_lo[i] = center_lower[i];
+      center_hi[i] = center_upper[i];
+      rad_lo[i] = radius_lower[i];
+      rad_hi[i] = radius_upper[i];
+      w_lo[i] = weight_lower[i];
+      w_hi[i] = weight_upper[i];
+    }
+  } else {
+    for (std::size_t i = 0; i < n; ++i) {
+      if (box_lower[i] == box_upper[i]) {
+        center_lo[i] = center_hi[i] = box_lower[i];
+        rad_lo[i] = rad_hi[i] = 0.0;
+        w_lo[i] = w_hi[i] = 1.0;
+      } else {
+        const Interval s = exact_add_interval(box_lower[i], box_upper[i]);
+        const Interval d = exact_diff_interval(box_upper[i], box_lower[i]);
+        center_lo[i] = next_down(0.5 * s.lower);
+        center_hi[i] = next_up(0.5 * s.upper);
+        rad_lo[i] = std::fmax(next_down(0.5 * d.lower), 0.0);
+        rad_hi[i] = next_up(0.5 * d.upper);
+        if (!std::isfinite(center_lo[i]) || !std::isfinite(center_hi[i]) ||
+            !std::isfinite(rad_hi[i])) {
+          return PHX_MC_OK;
+        }
+        w_lo[i] = rad_lo[i];
+        w_hi[i] = rad_hi[i];
       }
-      w_lo[i] = rad_lo[i] > 0.0 ? rad_lo[i] : 0.0;
-      w_hi[i] = rad_hi[i] > 0.0 ? rad_hi[i] : 1.0;
     }
   }
 
@@ -1102,17 +1139,18 @@ int32_t continuation_tube(int32_t equation_count, int64_t term_count,
   state_var_lo[static_cast<std::size_t>(param_column)] = param_lower;
   state_var_hi[static_cast<std::size_t>(param_column)] = param_upper;
 
-  // Evaluate [F](center, param_interval) and [J](box, param_interval).
+  // Evaluate [F](center, [param_lower, param_upper]) and [J](box, [param_lower, param_upper]).
   std::vector<double> val_lo(n), val_hi(n);
   std::vector<double> full_jac_lo(n * vars), full_jac_hi(n * vars);
   const int32_t st = poly_eval_interval(
-      equation_count, equation_count + 1, term_count, equation_indices, exponents, coeff_lower,
-      coeff_upper, center_var_lo.data(), center_var_hi.data(), state_var_lo.data(),
+      equation_count, static_cast<int32_t>(vars64), term_count, equation_indices, exponents,
+      coeff_lower, coeff_upper, center_var_lo.data(), center_var_hi.data(), state_var_lo.data(),
       state_var_hi.data(), val_lo.data(), val_hi.data(), full_jac_lo.data(), full_jac_hi.data(),
       nullptr, nullptr);
   if (st != PHX_MC_OK) return st;
 
   // Extract unknown Jacobian J_x in unknown_columns order, compute mid and radius upper bound.
+  std::vector<double> state_jx_lo(n * n), state_jx_hi(n * n);
   std::vector<double> a_mid(n * n), da_hi(n * n);
   for (std::size_t i = 0; i < n; ++i) {
     for (std::size_t j = 0; j < n; ++j) {
@@ -1120,6 +1158,8 @@ int32_t continuation_tube(int32_t equation_count, int64_t term_count,
       const double lo = full_jac_lo[i * vars + col];
       const double hi = full_jac_hi[i * vars + col];
       if (!std::isfinite(lo) || !std::isfinite(hi)) return PHX_MC_OK;
+      state_jx_lo[i * n + j] = lo;
+      state_jx_hi[i * n + j] = hi;
       const double mid = 0.5 * lo + 0.5 * hi;
       a_mid[i * n + j] = mid;
       da_hi[i * n + j] = std::fmax(next_up(hi - mid), next_up(mid - lo));
@@ -1170,7 +1210,7 @@ int32_t continuation_tube(int32_t equation_count, int64_t term_count,
   }
   *theta_upper = t_hi;
 
-  // Compute outer shift = [R] * [F](center, param_interval) and outer image.
+  // Compute outer shift = [R] * [F](center, [param_lower, param_upper]) and outer image.
   std::vector<double> shift_lo(n), shift_hi(n);
   interval_matmul(equation_count, equation_count, 1, precond_lower, precond_upper, val_lo.data(),
                   val_hi.data(), shift_lo.data(), shift_hi.data());
@@ -1190,53 +1230,59 @@ int32_t continuation_tube(int32_t equation_count, int64_t term_count,
     out_image_lower[i] = next_down(next_down(center_lo[i] - shift_hi[i]) - spread_hi);
     out_image_upper[i] = next_up(next_up(center_hi[i] - shift_lo[i]) + spread_hi);
     const double shift_mag = std::fmax(std::fabs(shift_lo[i]), std::fabs(shift_hi[i]));
-    if (!(next_up(shift_mag + spread_hi) <= rad_lo[i])) {
+    const double total_shift_hi =
+        (shift_mag == 0.0 && spread_hi == 0.0) ? 0.0 : next_up(shift_mag + spread_hi);
+    if (!(total_shift_hi <= rad_lo[i])) {
       certified_true = false;
     }
   }
 
-  // Rigorous lower bound on exact majorant M_exact via point evaluation at
-  // (center, param_mid) in box x [param_lower, param_upper]:
-  // Since J(center, param_mid) in [J_exact], |I - R J(center, param_mid)| <= M_exact entrywise,
-  // and F(center, param_mid) in [F_exact](center, param_interval).
-  const double param_mid = 0.5 * param_lower + 0.5 * param_upper;
-  std::vector<double> mid_var_lo(vars), mid_var_hi(vars);
-  for (std::size_t i = 0; i < n; ++i) {
-    const auto col = static_cast<std::size_t>(unknown_columns[i]);
-    mid_var_lo[col] = center_lo[i];
-    mid_var_hi[col] = center_hi[i];
-  }
-  mid_var_lo[static_cast<std::size_t>(param_column)] = param_mid;
-  mid_var_hi[static_cast<std::size_t>(param_column)] = param_mid;
+  // Rigorous lower bound on exact majorant M_exact over the ENTIRE parameter
+  // interval [param_lower, param_upper] (never sampling a midpoint that could
+  // fall outside a narrow exact rational interval):
+  //   1. Exact midpoint A_mid lies in [J_exact](box, T) <= [J_outer](box, [p_lo, p_hi]),
+  //      so M_exact >= |I - R A_mid| >= mignitude(I - [R][J_outer](box, [p_lo, p_hi])).
+  //   2. For any exact t* in T <= [p_lo, p_hi], center in box implies
+  //      J_x(center, t*) in [J_exact](box, T), so by triangle inequality
+  //      M_exact >= |I - R J_x(center, t*)| >= mignitude(I - [R][J_outer](center, [p_lo, p_hi])).
+  std::vector<double> ctr_val_lo(n), ctr_val_hi(n);
+  std::vector<double> ctr_jac_lo(n * vars), ctr_jac_hi(n * vars);
+  const int32_t ctr_st = poly_eval_interval(
+      equation_count, static_cast<int32_t>(vars64), term_count, equation_indices, exponents,
+      coeff_lower, coeff_upper, center_var_lo.data(), center_var_hi.data(), center_var_lo.data(),
+      center_var_hi.data(), ctr_val_lo.data(), ctr_val_hi.data(), ctr_jac_lo.data(),
+      ctr_jac_hi.data(), nullptr, nullptr);
+  if (ctr_st != PHX_MC_OK) return ctr_st;
 
-  std::vector<double> pt_val_lo(n), pt_val_hi(n);
-  std::vector<double> pt_jac_lo(n * vars), pt_jac_hi(n * vars);
-  const int32_t pt_st = poly_eval_interval(
-      equation_count, equation_count + 1, term_count, equation_indices, exponents, coeff_lower,
-      coeff_upper, mid_var_lo.data(), mid_var_hi.data(), mid_var_lo.data(), mid_var_hi.data(),
-      pt_val_lo.data(), pt_val_hi.data(), pt_jac_lo.data(), pt_jac_hi.data(), nullptr, nullptr);
-  if (pt_st != PHX_MC_OK) return pt_st;
-
-  std::vector<double> pt_jx_lo(n * n), pt_jx_hi(n * n);
+  std::vector<double> ctr_jx_lo(n * n), ctr_jx_hi(n * n);
   for (std::size_t i = 0; i < n; ++i) {
     for (std::size_t j = 0; j < n; ++j) {
       const auto col = static_cast<std::size_t>(unknown_columns[j]);
-      pt_jx_lo[i * n + j] = pt_jac_lo[i * vars + col];
-      pt_jx_hi[i * n + j] = pt_jac_hi[i * vars + col];
+      ctr_jx_lo[i * n + j] = ctr_jac_lo[i * vars + col];
+      ctr_jx_hi[i * n + j] = ctr_jac_hi[i * vars + col];
     }
   }
-  std::vector<double> pt_rj_lo(n * n), pt_rj_hi(n * n);
+  std::vector<double> ctr_rj_lo(n * n), ctr_rj_hi(n * n);
   interval_matmul(equation_count, equation_count, equation_count, precond_lower, precond_upper,
-                  pt_jx_lo.data(), pt_jx_hi.data(), pt_rj_lo.data(), pt_rj_hi.data());
+                  ctr_jx_lo.data(), ctr_jx_hi.data(), ctr_rj_lo.data(), ctr_rj_hi.data());
+  std::vector<double> state_rj_lo(n * n), state_rj_hi(n * n);
+  interval_matmul(equation_count, equation_count, equation_count, precond_lower, precond_upper,
+                  state_jx_lo.data(), state_jx_hi.data(), state_rj_lo.data(), state_rj_hi.data());
 
   std::vector<double> m_lower(n * n, 0.0);
   for (std::size_t i = 0; i < n; ++i) {
     for (std::size_t j = 0; j < n; ++j) {
       const std::size_t idx = i * n + j;
       const double id_val = (i == j) ? 1.0 : 0.0;
-      const double d_lo = next_down(id_val - pt_rj_hi[idx]);
-      const double d_hi = next_up(id_val - pt_rj_lo[idx]);
-      m_lower[idx] = std::isfinite(d_lo) && std::isfinite(d_hi) ? mignitude({d_lo, d_hi}) : 0.0;
+      const double cd_lo = next_down(id_val - ctr_rj_hi[idx]);
+      const double cd_hi = next_up(id_val - ctr_rj_lo[idx]);
+      const double cm =
+          std::isfinite(cd_lo) && std::isfinite(cd_hi) ? mignitude({cd_lo, cd_hi}) : 0.0;
+      const double sd_lo = next_down(id_val - state_rj_hi[idx]);
+      const double sd_hi = next_up(id_val - state_rj_lo[idx]);
+      const double sm =
+          std::isfinite(sd_lo) && std::isfinite(sd_hi) ? mignitude({sd_lo, sd_hi}) : 0.0;
+      m_lower[idx] = std::fmax(cm, sm);
     }
   }
 
@@ -1245,30 +1291,37 @@ int32_t continuation_tube(int32_t equation_count, int64_t term_count,
   for (std::size_t i = 0; i < n; ++i) {
     double row_sum = 0.0;
     for (std::size_t j = 0; j < n; ++j) {
-      row_sum = std::fmax(
-          next_down(row_sum + directed_nonneg_mul_down(m_lower[i * n + j], w_lo[j])), 0.0);
+      const double term = directed_nonneg_mul_down(m_lower[i * n + j], w_lo[j]);
+      if (term > 0.0) {
+        row_sum = row_sum == 0.0 ? term : std::fmax(next_down(row_sum + term), 0.0);
+      }
     }
-    if (std::isfinite(w_hi[i]) && w_hi[i] > 0.0 && std::isfinite(row_sum)) {
+    if (std::isfinite(w_hi[i]) && w_hi[i] > 0.0 && std::isfinite(row_sum) && row_sum > 0.0) {
       t_lo = std::fmax(t_lo, std::fmax(next_down(row_sum / w_hi[i]), 0.0));
     }
   }
   *theta_lower = t_lo;
 
-  std::vector<double> pt_shift_lo(n), pt_shift_hi(n);
-  interval_matmul(equation_count, equation_count, 1, precond_lower, precond_upper, pt_val_lo.data(),
-                  pt_val_hi.data(), pt_shift_lo.data(), pt_shift_hi.data());
-
+  // Rigorous lower bound on |shift_exact| over the ENTIRE parameter interval
+  // [param_lower, param_upper]: every element of R * [F_exact](center, T) lies
+  // in [shift_lo, shift_hi], so max(|s_lo|, |s_hi|) >= mignitude([shift_lo, shift_hi]).
   bool certified_false = (t_lo >= 1.0);
   for (std::size_t i = 0; i < n && !certified_false; ++i) {
     double spread_lo = 0.0;
     for (std::size_t j = 0; j < n; ++j) {
-      spread_lo = std::fmax(
-          next_down(spread_lo + directed_nonneg_mul_down(m_lower[i * n + j], rad_lo[j])), 0.0);
+      const double term = directed_nonneg_mul_down(m_lower[i * n + j], rad_lo[j]);
+      if (term > 0.0) {
+        spread_lo = spread_lo == 0.0 ? term : std::fmax(next_down(spread_lo + term), 0.0);
+      }
     }
-    const double shift_mig = std::isfinite(pt_shift_lo[i]) && std::isfinite(pt_shift_hi[i])
-                                 ? mignitude({pt_shift_lo[i], pt_shift_hi[i]})
+    const double shift_mig = std::isfinite(shift_lo[i]) && std::isfinite(shift_hi[i])
+                                 ? mignitude({shift_lo[i], shift_hi[i]})
                                  : 0.0;
-    if (std::isfinite(rad_hi[i]) && next_down(shift_mig + spread_lo) > rad_hi[i]) {
+    const double total_lo =
+        (spread_lo == 0.0)
+            ? shift_mig
+            : (shift_mig == 0.0 ? spread_lo : std::fmax(next_down(shift_mig + spread_lo), 0.0));
+    if (std::isfinite(rad_hi[i]) && total_lo > rad_hi[i]) {
       certified_false = true;
     }
   }
@@ -1281,6 +1334,21 @@ int32_t continuation_tube(int32_t equation_count, int64_t term_count,
     *decision = PHX_MC_CERT_UNDECIDED;
   }
   return PHX_MC_OK;
+}
+
+int32_t continuation_tube(int32_t equation_count, int64_t term_count,
+                          const int32_t* equation_indices, const int32_t* exponents,
+                          const double* coeff_lower, const double* coeff_upper,
+                          const int32_t* unknown_columns, int32_t param_column, double param_lower,
+                          double param_upper, const double* box_lower, const double* box_upper,
+                          const double* precond_lower, const double* precond_upper,
+                          int32_t* decision, double* theta_lower, double* theta_upper,
+                          double* out_image_lower, double* out_image_upper) {
+  return continuation_tube_enclosed(
+      equation_count, term_count, equation_indices, exponents, coeff_lower, coeff_upper,
+      unknown_columns, param_column, param_lower, param_upper, box_lower, box_upper, nullptr,
+      nullptr, nullptr, nullptr, nullptr, nullptr, precond_lower, precond_upper, decision,
+      theta_lower, theta_upper, out_image_lower, out_image_upper);
 }
 
 }  // namespace phx::mc::algebraic

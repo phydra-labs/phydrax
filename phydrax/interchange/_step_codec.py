@@ -551,7 +551,9 @@ def _raise_step_parse_error(ast: Any, data: bytes | bytearray | memoryview, /) -
         label_ast = (
             ast
             if len(ast.entities) > 0
-            else step_parse_native(memoryview(data), validate_graph=False)
+            else step_parse_native(
+                memoryview(data), validate_graph=False, include_packed_counts=False
+            )
         )
         if label_ast.ok or len(label_ast.entities) > 0:
             label_types = label_ast.type_names
@@ -598,10 +600,12 @@ def _extract_step_bulk_banks(
     dict[int, np.ndarray] | None,
     dict[int, np.ndarray] | None,
 ]:
+    from .._meshcore._cad_brep import NativeEntityInputError
+
     bulk_points: dict[int, np.ndarray] | None = None
     try:
         cp = doc.extract_cartesian_points("CARTESIAN_POINT")
-    except ValueError:
+    except NativeEntityInputError:
         cp = None
     if cp is not None and cp.entity_ids.size > 0:
         bulk_points = {}
@@ -619,7 +623,7 @@ def _extract_step_bulk_banks(
     for entity_kind in ("COORDINATES_LIST", "CARTESIAN_POINT_LIST_3D"):
         try:
             extracted = doc.extract_cartesian_points(entity_kind)
-        except ValueError:
+        except NativeEntityInputError:
             continue
         ids_arr = extracted.entity_ids
         if ids_arr.size == 0:
@@ -634,7 +638,7 @@ def _extract_step_bulk_banks(
     bulk_pnindex: dict[int, np.ndarray] | None = None
     try:
         pn = doc.extract_entity_int_lists("TRIANGULATED_FACE", 5, value_mode=0)
-    except ValueError:
+    except NativeEntityInputError:
         pn = None
     if pn is not None and pn.entity_ids.size > 0:
         bulk_pnindex = {}
@@ -652,7 +656,7 @@ def _extract_step_bulk_banks(
     bulk_triangles: dict[int, np.ndarray] | None = None
     try:
         tr = doc.extract_entity_int_lists("TRIANGULATED_FACE", 6, value_mode=0)
-    except ValueError:
+    except NativeEntityInputError:
         tr = None
     if tr is not None and tr.entity_ids.size > 0:
         bulk_triangles = {}

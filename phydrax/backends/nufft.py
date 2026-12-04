@@ -24,6 +24,7 @@ from ._types import (
     BackendAvailability,
     BackendCapabilities,
     BackendDistributionCapabilities,
+    BackendUnavailableError,
 )
 
 
@@ -48,7 +49,6 @@ CUFINUFFT_CAPABILITIES = BackendCapabilities(
     problem_kinds=(
         "spectral.nufft.type1",
         "spectral.nufft.type2",
-        "spectral.nufft.type3",
     ),
     execution="device",
     host_only=False,
@@ -66,7 +66,9 @@ CUFINUFFT_CAPABILITIES = BackendCapabilities(
 )
 
 _FINUFFT_REQUIREMENT = "install phydrax[nufft]"
-_CUFINUFFT_REQUIREMENT = "install phydrax[nufft] with cufinufft on a CUDA JAX runtime"
+_CUFINUFFT_REQUIREMENT = (
+    "install phydrax[nufft] with cufinufft and cupy on a CUDA JAX runtime"
+)
 _SOURCE_AXES = ("x", "y", "z")
 _TARGET_AXES = ("s", "t", "u")
 _TWO_PI = 2.0 * math.pi
@@ -83,15 +85,39 @@ def nufft_availability() -> BackendAvailability:
 
 
 def cufinufft_availability() -> BackendAvailability:
-    """Probe GPU ``cufinufft`` lazily while respecting the CUDA environment gate."""
-    return probe_backend(
+    """Probe GPU ``cufinufft`` + ``cupy`` lazily while respecting the CUDA gate."""
+    availability = probe_backend(
         CUFINUFFT_CAPABILITIES,
         module="cufinufft",
         requirement=_CUFINUFFT_REQUIREMENT,
-        distributions=("cufinufft",),
+        distributions=("cufinufft", "cupy"),
         device_platform="cuda",
         cuda_libraries=lambda: module_native_libraries("cufinufft"),
     )
+    if not availability.available:
+        return availability
+    if importlib.util.find_spec("cupy") is None:
+        return BackendAvailability(
+            capabilities=CUFINUFFT_CAPABILITIES,
+            available=False,
+            requirement=_CUFINUFFT_REQUIREMENT,
+            reason="required module 'cupy' is not installed",
+            versions=availability.versions,
+        )
+    try:
+        importlib.import_module("cupy")
+    except (ModuleNotFoundError, ImportError, OSError) as error:
+        return BackendAvailability(
+            capabilities=CUFINUFFT_CAPABILITIES,
+            available=False,
+            requirement=_CUFINUFFT_REQUIREMENT,
+            reason=(
+                "required module 'cupy' could not be imported: "
+                f"{type(error).__name__}: {error}"
+            ),
+            versions=availability.versions,
+        )
+    return availability
 
 
 class FINUFFTBackend(AbstractExternalBackend):
@@ -137,10 +163,12 @@ def require_cufinufft(capability: str = "spectral.nufft.type1", /) -> ModuleType
 def resolve_nufft_module(
     capability: str, /, *, prefer_gpu: bool = False
 ) -> tuple[ModuleType, bool]:
-    """Select ``cufinufft`` on CUDA when available, otherwise require ``finufft``."""
+    """Select ``cufinufft`` on CUDA when available for ``capability``, else ``finufft``."""
     if prefer_gpu:
         gpu_availability = cufinufft_availability()
-        if gpu_availability.available:
+        if gpu_availability.available and gpu_availability.capabilities.supports(
+            capability
+        ):
             return (
                 import_backend_module(gpu_availability, capability, "cufinufft"),
                 True,
@@ -160,16 +188,26 @@ def _precision_dtypes(
 
 
 def _wrap_periodic(points: np.ndarray, real_dtype: np.dtype[Any], /) -> np.ndarray:
-    shifted = np.asarray(points, dtype=real_dtype) + real_dtype.type(math.pi)
-    wrapped = np.mod(shifted, real_dtype.type(_TWO_PI)) - real_dtype.type(math.pi)
-    return np.ascontiguousarray(wrapped, dtype=real_dtype)
+    arr = np.asarray(points, dtype=real_dtype)
+    pi = real_dtype.type(math.pi)
+    two_pi = real_dtype.type(_TWO_PI)
+    outside = (arr < -pi) | (arr >= pi)
+    wrapped = np.mod(arr + pi, two_pi) - pi
+    return np.ascontiguousarray(np.where(outside, wrapped, arr), dtype=real_dtype)
 
 
 def _prepare_device_transfer(
-    arrays: tuple[np.ndarray, ...], use_gpu: bool, /
+    arrays: tuple[np.ndarray, ...], use_gpu: bool, capability: str, /
 ) -> tuple[tuple[Any, ...], ModuleType | None]:
-    if not use_gpu or importlib.util.find_spec("cupy") is None:
+    if not use_gpu:
         return arrays, None
+    if importlib.util.find_spec("cupy") is None:
+        raise BackendUnavailableError(
+            "cufinufft",
+            capability,
+            _CUFINUFFT_REQUIREMENT,
+            "required module 'cupy' is not installed",
+        )
     cupy = importlib.import_module("cupy")
     return tuple(cupy.asarray(array) for array in arrays), cupy
 
@@ -179,6 +217,7 @@ def _coord_kwargs(
     axis_names: tuple[str, ...],
     real_dtype: np.dtype[Any],
     use_gpu: bool,
+    capability: str,
     /,
 ) -> tuple[dict[str, Any], ModuleType | None]:
     dimension = points.shape[1]
@@ -186,7 +225,7 @@ def _coord_kwargs(
         np.ascontiguousarray(points[:, axis], dtype=real_dtype)
         for axis in range(dimension)
     )
-    transferred, cupy = _prepare_device_transfer(columns, use_gpu)
+    transferred, cupy = _prepare_device_transfer(columns, use_gpu, capability)
     return (
         {axis_names[axis]: transferred[axis] for axis in range(dimension)},
         cupy,
@@ -209,18 +248,19 @@ def execute_nufft_type1(
     payload = strengths.shape[1:]
     n_trans = math.prod(payload)
     point_count = points.shape[0]
+    capability = "spectral.nufft.type1"
+    module, use_gpu = resolve_nufft_module(capability, prefer_gpu=prefer_gpu)
     if n_trans == 0 or point_count == 0:
         return np.zeros((*mode_shape, *payload), dtype=complex_dtype)
-    module, use_gpu = resolve_nufft_module("spectral.nufft.type1", prefer_gpu=prefer_gpu)
     wrapped = _wrap_periodic(points, real_dtype)
-    coords, cupy = _coord_kwargs(wrapped, _SOURCE_AXES, real_dtype, use_gpu)
+    coords, cupy = _coord_kwargs(wrapped, _SOURCE_AXES, real_dtype, use_gpu, capability)
     flat = np.asarray(strengths, dtype=complex_dtype).reshape((point_count, n_trans))
     batched = (
         np.ascontiguousarray(flat[:, 0], dtype=complex_dtype)
         if n_trans == 1
         else np.ascontiguousarray(flat.T, dtype=complex_dtype)
     )
-    (device_data,), _ = _prepare_device_transfer((batched,), use_gpu)
+    (device_data,), _ = _prepare_device_transfer((batched,), use_gpu, capability)
     modeord = 0 if centered else 1
     plan = module.Plan(
         1,
@@ -257,18 +297,19 @@ def execute_nufft_type2(
     payload = coefficients.shape[dimension:]
     n_trans = math.prod(payload)
     point_count = points.shape[0]
+    capability = "spectral.nufft.type2"
+    module, use_gpu = resolve_nufft_module(capability, prefer_gpu=prefer_gpu)
     if n_trans == 0 or point_count == 0:
         return np.zeros((point_count, *payload), dtype=complex_dtype)
-    module, use_gpu = resolve_nufft_module("spectral.nufft.type2", prefer_gpu=prefer_gpu)
     wrapped = _wrap_periodic(points, real_dtype)
-    coords, cupy = _coord_kwargs(wrapped, _SOURCE_AXES, real_dtype, use_gpu)
+    coords, cupy = _coord_kwargs(wrapped, _SOURCE_AXES, real_dtype, use_gpu, capability)
     values = np.asarray(coefficients, dtype=complex_dtype).reshape((*mode_shape, n_trans))
     batched = (
         np.ascontiguousarray(values[..., 0], dtype=complex_dtype)
         if n_trans == 1
         else np.ascontiguousarray(np.moveaxis(values, -1, 0), dtype=complex_dtype)
     )
-    (device_data,), _ = _prepare_device_transfer((batched,), use_gpu)
+    (device_data,), _ = _prepare_device_transfer((batched,), use_gpu, capability)
     modeord = 0 if centered else 1
     plan = module.Plan(
         2,
@@ -298,25 +339,33 @@ def execute_nufft_type3(
     tolerance: float,
     prefer_gpu: bool = False,
 ) -> np.ndarray:
-    """Execute FINUFFT/cuFINUFFT Type-3 transform with trailing payload batching."""
+    """Execute CPU FINUFFT Type-3 transform with trailing payload batching."""
     real_dtype, complex_dtype, dtype_name = _precision_dtypes(strengths.dtype)
     dimension = sources.shape[1]
     source_count = sources.shape[0]
     target_count = targets.shape[0]
     payload = strengths.shape[1:]
     n_trans = math.prod(payload)
+    capability = "spectral.nufft.type3"
+    if prefer_gpu:
+        raise BackendUnavailableError(
+            "cufinufft",
+            capability,
+            _CUFINUFFT_REQUIREMENT,
+            "cufinufft does not support Type-3 nonuniform Fourier transforms; "
+            "use CPU finufft (prefer_gpu=False).",
+        )
+    module = require_finufft(capability)
     if n_trans == 0 or source_count == 0 or target_count == 0:
         return np.zeros((target_count, *payload), dtype=complex_dtype)
-    module, use_gpu = resolve_nufft_module("spectral.nufft.type3", prefer_gpu=prefer_gpu)
-    src_coords, cupy = _coord_kwargs(sources, _SOURCE_AXES, real_dtype, use_gpu)
-    tgt_coords, _ = _coord_kwargs(targets, _TARGET_AXES, real_dtype, use_gpu)
+    src_coords, _ = _coord_kwargs(sources, _SOURCE_AXES, real_dtype, False, capability)
+    tgt_coords, _ = _coord_kwargs(targets, _TARGET_AXES, real_dtype, False, capability)
     flat = np.asarray(strengths, dtype=complex_dtype).reshape((source_count, n_trans))
     batched = (
         np.ascontiguousarray(flat[:, 0], dtype=complex_dtype)
         if n_trans == 1
         else np.ascontiguousarray(flat.T, dtype=complex_dtype)
     )
-    (device_data,), _ = _prepare_device_transfer((batched,), use_gpu)
     plan = module.Plan(
         3,
         dimension,
@@ -326,8 +375,8 @@ def execute_nufft_type3(
         dtype=dtype_name,
     )
     plan.setpts(**src_coords, **tgt_coords)
-    raw = plan.execute(device_data)
-    host = np.asarray(cupy.asnumpy(raw) if cupy is not None else raw, dtype=complex_dtype)
+    raw = plan.execute(batched)
+    host = np.asarray(raw, dtype=complex_dtype)
     if n_trans == 1:
         return np.ascontiguousarray(host.reshape((target_count, *payload)))
     reordered = np.moveaxis(host.reshape((n_trans, target_count)), 0, -1)

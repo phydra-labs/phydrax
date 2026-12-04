@@ -372,6 +372,11 @@ def _ptr(array: np.ndarray, /) -> int:
     return array.ctypes.data if array.size else 0
 
 
+def _require_real(array: np.ndarray, name: str, /) -> None:
+    if np.iscomplexobj(array):
+        raise TypeError(f"{name} must be a real-valued array, not complex.")
+
+
 def _default_parallelism() -> int:
     cpus = os.cpu_count() or 1
     return min(4, max(1, cpus))
@@ -550,8 +555,13 @@ def bem_prepare_surface_pairs_3d(
 ) -> BemSurfacePairsOutput:
     """Classify and integrate 3D triangular surface pairs via native C++ BVH + Duffy."""
     library = _load_library()
+    _require_real(vertices, "vertices")
     verts_c = np.ascontiguousarray(vertices, dtype=np.float64)
     faces_c = np.ascontiguousarray(faces, dtype=np.int32)
+    if verts_c.ndim != 2 or verts_c.shape[1] != 3:
+        raise ValueError("vertices must have shape (num_vertices, 3).")
+    if faces_c.ndim != 2 or faces_c.shape[1] != 3:
+        raise ValueError("faces must have shape (num_faces, 3).")
     workers = _default_parallelism() if parallelism is None else parallelism
     summary = _BemSurfacePairsSummary()
     handle = _P(0)
@@ -662,13 +672,19 @@ def h2_kdtree_build(
 ) -> H2KdTreeOutput:
     """Build a deterministic host KD-tree via longest-axis lexsort split."""
     library = _load_library()
+    _require_real(points, "points")
     pts_c = np.ascontiguousarray(points, dtype=np.float64)
+    if pts_c.ndim != 2:
+        raise ValueError("points must have shape (num_points, dim).")
     n_pts, dim = pts_c.shape
-    reg_c = (
-        None
-        if regular_points is None
-        else np.ascontiguousarray(regular_points, dtype=np.float64)
-    )
+    reg_c: npt.NDArray[np.float64] | None = None
+    if regular_points is not None:
+        _require_real(regular_points, "regular_points")
+        reg_c = np.ascontiguousarray(regular_points, dtype=np.float64)
+        if reg_c.ndim != 3 or reg_c.shape[0] != n_pts or reg_c.shape[2] != dim:
+            raise ValueError(
+                "regular_points must have shape (num_points, quad_count, dim)."
+            )
     quad_count = 0 if reg_c is None else reg_c.shape[1]
     summary = _H2KdTreeSummary()
     handle = _P(0)
@@ -773,42 +789,60 @@ def h2_block_partition(
 ]:
     """Run deterministic dual-tree preorder block partition natively."""
     library = _load_library()
+    _require_real(target_diameters, "target_diameters")
+    _require_real(source_diameters, "source_diameters")
     t_diam = np.ascontiguousarray(target_diameters, dtype=np.float64)
     s_diam = np.ascontiguousarray(source_diameters, dtype=np.float64)
     t_off = np.ascontiguousarray(target_child_offsets, dtype=np.int64)
     s_off = np.ascontiguousarray(source_child_offsets, dtype=np.int64)
     t_ch = np.ascontiguousarray(target_children, dtype=np.int32)
     s_ch = np.ascontiguousarray(source_children, dtype=np.int32)
-    t_cen = (
-        None
-        if target_centers is None
-        else np.ascontiguousarray(target_centers, dtype=np.float64)
-    )
-    s_cen = (
-        None
-        if source_centers is None
-        else np.ascontiguousarray(source_centers, dtype=np.float64)
-    )
-    t_lo = (
-        None
-        if target_lower is None
-        else np.ascontiguousarray(target_lower, dtype=np.float64)
-    )
-    t_hi = (
-        None
-        if target_upper is None
-        else np.ascontiguousarray(target_upper, dtype=np.float64)
-    )
-    s_lo = (
-        None
-        if source_lower is None
-        else np.ascontiguousarray(source_lower, dtype=np.float64)
-    )
-    s_hi = (
-        None
-        if source_upper is None
-        else np.ascontiguousarray(source_upper, dtype=np.float64)
-    )
+    if t_diam.ndim != 1 or s_diam.ndim != 1:
+        raise ValueError("target_diameters and source_diameters must be 1D arrays.")
+    t_count = t_diam.shape[0]
+    s_count = s_diam.shape[0]
+    if t_off.shape != (t_count + 1,) or s_off.shape != (s_count + 1,):
+        raise ValueError("child offsets must have shape (cluster_count + 1,).")
+    if t_ch.ndim != 1 or s_ch.ndim != 1:
+        raise ValueError("target_children and source_children must be 1D arrays.")
+    if int(t_off[-1]) > t_ch.size or int(s_off[-1]) > s_ch.size:
+        raise ValueError("child offsets exceed child index array length.")
+    t_cen: npt.NDArray[np.float64] | None = None
+    if target_centers is not None:
+        _require_real(target_centers, "target_centers")
+        t_cen = np.ascontiguousarray(target_centers, dtype=np.float64)
+        if t_cen.shape != (t_count, dim):
+            raise ValueError("target_centers must have shape (target_count, dim).")
+    s_cen: npt.NDArray[np.float64] | None = None
+    if source_centers is not None:
+        _require_real(source_centers, "source_centers")
+        s_cen = np.ascontiguousarray(source_centers, dtype=np.float64)
+        if s_cen.shape != (s_count, dim):
+            raise ValueError("source_centers must have shape (source_count, dim).")
+    t_lo: npt.NDArray[np.float64] | None = None
+    if target_lower is not None:
+        _require_real(target_lower, "target_lower")
+        t_lo = np.ascontiguousarray(target_lower, dtype=np.float64)
+        if t_lo.shape != (t_count, dim):
+            raise ValueError("target_lower must have shape (target_count, dim).")
+    t_hi: npt.NDArray[np.float64] | None = None
+    if target_upper is not None:
+        _require_real(target_upper, "target_upper")
+        t_hi = np.ascontiguousarray(target_upper, dtype=np.float64)
+        if t_hi.shape != (t_count, dim):
+            raise ValueError("target_upper must have shape (target_count, dim).")
+    s_lo: npt.NDArray[np.float64] | None = None
+    if source_lower is not None:
+        _require_real(source_lower, "source_lower")
+        s_lo = np.ascontiguousarray(source_lower, dtype=np.float64)
+        if s_lo.shape != (s_count, dim):
+            raise ValueError("source_lower must have shape (source_count, dim).")
+    s_hi: npt.NDArray[np.float64] | None = None
+    if source_upper is not None:
+        _require_real(source_upper, "source_upper")
+        s_hi = np.ascontiguousarray(source_upper, dtype=np.float64)
+        if s_hi.shape != (s_count, dim):
+            raise ValueError("source_upper must have shape (source_count, dim).")
 
     summary = _H2BlockPartitionSummary()
     handle = _P(0)
@@ -877,6 +911,9 @@ def h2_chebyshev_pack(
 ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]:
     """Pack Chebyshev Lagrange leaf bases and child-to-parent transfer matrices."""
     library = _load_library()
+    _require_real(points, "points")
+    _require_real(cluster_lower, "cluster_lower")
+    _require_real(cluster_upper, "cluster_upper")
     pts_c = np.ascontiguousarray(points, dtype=np.float64)
     lo_c = np.ascontiguousarray(cluster_lower, dtype=np.float64)
     hi_c = np.ascontiguousarray(cluster_upper, dtype=np.float64)
@@ -885,9 +922,25 @@ def h2_chebyshev_pack(
     l_pts = np.ascontiguousarray(leaf_point_indices, dtype=np.int32)
     e_ch = np.ascontiguousarray(edge_children, dtype=np.int32)
     e_pa = np.ascontiguousarray(edge_parents, dtype=np.int32)
+    if pts_c.ndim != 2:
+        raise ValueError("points must have shape (point_count, dim).")
     n_pts, dim = pts_c.shape
-    k_nodes = order**dim
+    if dim < 1 or dim > 3 or order <= 0:
+        raise ValueError("dim must be in [1, 3] and order must be positive.")
+    if lo_c.ndim != 2 or hi_c.shape != lo_c.shape or lo_c.shape[1] != dim:
+        raise ValueError(
+            "cluster_lower and cluster_upper must have shape (cluster_count, dim)."
+        )
+    if l_pts.ndim != 2:
+        raise ValueError("leaf_point_indices must have shape (leaf_count, max_leaf).")
     leaf_count, max_leaf = l_pts.shape
+    if l_ids.shape != (leaf_count,) or l_sz.shape != (leaf_count,):
+        raise ValueError("leaf_cluster_ids and leaf_sizes must have shape (leaf_count,).")
+    if e_ch.ndim != 1 or e_pa.shape != e_ch.shape:
+        raise ValueError(
+            "edge_children and edge_parents must be 1D arrays of equal length."
+        )
+    k_nodes = order**dim
     edge_count = e_ch.shape[0]
     out_leaf_bases = np.empty((leaf_count, max_leaf, k_nodes), dtype=np.float64)
     out_transfers = np.empty((edge_count, k_nodes, k_nodes), dtype=np.float64)
@@ -975,16 +1028,21 @@ def aca_partial(
     work_dtype = np.dtype(np.complex128 if is_complex else np.float64)
     row_bytes = cols * work_dtype.itemsize
     col_bytes = rows * work_dtype.itemsize
-    row0_c = (
-        None
-        if initial_row0 is None
-        else np.ascontiguousarray(initial_row0, dtype=work_dtype)
-    )
+    row0_c: np.ndarray | None = None
+    if initial_row0 is not None:
+        if not is_complex:
+            _require_real(initial_row0, "initial_row0")
+        row0_c = np.ascontiguousarray(initial_row0, dtype=work_dtype)
+        if row0_c.shape != (cols,):
+            raise ValueError("initial_row0 must have shape (cols,).")
     callback_error: list[BaseException] = []
 
     def row_cb(_ctx: object, index: int, out_ptr: int) -> int:
         try:
-            raw = np.ascontiguousarray(evaluate_row(index), dtype=work_dtype)
+            raw_in = np.asarray(evaluate_row(index))
+            if not is_complex and np.iscomplexobj(raw_in):
+                raise TypeError("Real ACA row evaluation returned complex data.")
+            raw = np.ascontiguousarray(raw_in, dtype=work_dtype)
             if raw.shape != (cols,) or not np.all(np.isfinite(raw)):
                 raise ValueError(
                     "ACA row evaluation returned invalid or non-finite data."
@@ -998,7 +1056,10 @@ def aca_partial(
 
     def col_cb(_ctx: object, index: int, out_ptr: int) -> int:
         try:
-            raw = np.ascontiguousarray(evaluate_column(index), dtype=work_dtype)
+            raw_in = np.asarray(evaluate_column(index))
+            if not is_complex and np.iscomplexobj(raw_in):
+                raise TypeError("Real ACA column evaluation returned complex data.")
+            raw = np.ascontiguousarray(raw_in, dtype=work_dtype)
             if raw.shape != (rows,) or not np.all(np.isfinite(raw)):
                 raise ValueError(
                     "ACA column evaluation returned invalid or non-finite data."
@@ -1062,6 +1123,10 @@ def aca_bem_galerkin_block(
 ) -> AcaNativeOutput:
     """Execute zero-callback native partially-pivoted ACA on a Laplace Galerkin block."""
     library = _load_library()
+    _require_real(regular_points, "regular_points")
+    _require_real(regular_weights, "regular_weights")
+    _require_real(exception_values, "exception_values")
+    _require_real(areas, "areas")
     rp_c = np.ascontiguousarray(regular_points, dtype=np.float64)
     rw_c = np.ascontiguousarray(regular_weights, dtype=np.float64)
     ek_c = np.ascontiguousarray(exception_keys, dtype=np.int64)
@@ -1069,6 +1134,18 @@ def aca_bem_galerkin_block(
     ar_c = np.ascontiguousarray(areas, dtype=np.float64)
     ti_c = np.ascontiguousarray(target_indices, dtype=np.int32)
     si_c = np.ascontiguousarray(source_indices, dtype=np.int32)
+    if rp_c.ndim != 3 or rp_c.shape[2] != 3:
+        raise ValueError("regular_points must have shape (face_count, quad_count, 3).")
+    if rw_c.shape != rp_c.shape[:2]:
+        raise ValueError("regular_weights must have shape (face_count, quad_count).")
+    if ek_c.ndim != 1 or ev_c.shape != ek_c.shape:
+        raise ValueError(
+            "exception_keys and exception_values must be 1D arrays of equal length."
+        )
+    if ar_c.shape != (rp_c.shape[0],):
+        raise ValueError("areas must have shape (face_count,).")
+    if ti_c.ndim != 1 or si_c.ndim != 1:
+        raise ValueError("target_indices and source_indices must be 1D arrays.")
 
     summary = _AcaSummary()
     handle = _P(0)
@@ -1182,6 +1259,13 @@ def h2_extended_sparse_assemble(
 ) -> ExtendedSparseOutput:
     """Assemble the ExtendedSparseFormPreconditioner sparse matrix natively."""
     library = _load_library()
+    _require_real(leaf_q, "leaf_q")
+    _require_real(transfer_t, "transfer_t")
+    _require_real(m2l_rt, "m2l_rt")
+    _require_real(m2l_rs, "m2l_rs")
+    if not is_complex:
+        _require_real(near_vals, "near_vals")
+        _require_real(m2l_c, "m2l_c")
     val_dtype = np.dtype(np.complex128 if is_complex else np.float64)
     nr_off = np.ascontiguousarray(near_row_offsets, dtype=np.int64)
     nr = np.ascontiguousarray(near_rows, dtype=np.int32)
@@ -1217,7 +1301,75 @@ def h2_extended_sparse_assemble(
     mrs = np.ascontiguousarray(m2l_rs, dtype=np.float64)
     mc = np.ascontiguousarray(m2l_c, dtype=val_dtype)
 
+    if (
+        nr_off.ndim != 1
+        or nc_off.ndim != 1
+        or nv_off.ndim != 1
+        or nr.ndim != 1
+        or nc.ndim != 1
+        or nv.ndim != 1
+    ):
+        raise ValueError("Near-block offset and flat arrays must be 1D.")
+    num_near = max(nr_off.shape[0] - 1, 0)
+    if num_near > 0:
+        if nc_off.shape != (num_near + 1,) or nv_off.shape != (num_near + 1,):
+            raise ValueError("Near-block offset arrays must have matching lengths.")
+        if (
+            int(nr_off[-1]) > nr.size
+            or int(nc_off[-1]) > nc.size
+            or int(nv_off[-1]) > nv.size
+        ):
+            raise ValueError("Near-block offsets exceed flat array lengths.")
+    if ll_s.ndim != 1 or ld.ndim != 1 or lq.ndim != 1:
+        raise ValueError("Leaf arrays must be 1D.")
+    num_leaves = ll_s.shape[0]
+    if num_leaves > 0:
+        if (
+            ld_off.shape != (num_leaves + 1,)
+            or lm_s.shape != (num_leaves,)
+            or lr.shape != (num_leaves,)
+            or lq_off.shape != (num_leaves + 1,)
+        ):
+            raise ValueError("Leaf metadata/offset shapes are inconsistent.")
+        if int(ld_off[-1]) > ld.size or int(lq_off[-1]) > lq.size:
+            raise ValueError("Leaf offsets exceed flat array lengths.")
+    if tmc.ndim != 1 or tt.ndim != 1:
+        raise ValueError("Transfer arrays must be 1D.")
+    num_transfers = tmc.shape[0]
+    if num_transfers > 0:
+        if (
+            tlc.shape != (num_transfers,)
+            or tmp.shape != (num_transfers,)
+            or tlp.shape != (num_transfers,)
+            or trc.shape != (num_transfers,)
+            or trp.shape != (num_transfers,)
+            or tt_off.shape != (num_transfers + 1,)
+        ):
+            raise ValueError("Transfer metadata/offset shapes are inconsistent.")
+        if int(tt_off[-1]) > tt.size:
+            raise ValueError("Transfer offsets exceed flat transfer array length.")
+    if ml.ndim != 1 or mrt.ndim != 1 or mrs.ndim != 1:
+        raise ValueError("M2L index and factor arrays must be 1D.")
+    num_m2l = ml.shape[0]
+    if num_m2l > 0:
+        if (
+            mm.shape != (num_m2l,)
+            or mrt_r.shape != (num_m2l,)
+            or mrs_r.shape != (num_m2l,)
+            or mrt_off.shape != (num_m2l + 1,)
+            or mrs_off.shape != (num_m2l + 1,)
+        ):
+            raise ValueError("M2L metadata/offset shapes are inconsistent.")
+        if int(mrt_off[-1]) > mrt.size or int(mrs_off[-1]) > mrs.size:
+            raise ValueError("M2L factor offsets exceed flat factor array lengths.")
+        if k_nodes <= 0 or channels <= 0 or mc.size < num_m2l * (k_nodes * channels) ** 2:
+            raise ValueError(
+                "M2L coupling buffer does not match (num_m2l, k_nodes, channels)."
+            )
+
     shift_c = complex(total_shift)
+    if not is_complex and shift_c.imag != 0.0:
+        raise TypeError("Real extended sparse assembly cannot take a complex shift.")
     summary = _H2ExtendedSparseSummary()
     handle = _P(0)
     status = ComputeStatus(
@@ -1296,6 +1448,8 @@ def coo_merge_csr(
     r_c = np.ascontiguousarray(rows, dtype=np.int32)
     c_c = np.ascontiguousarray(cols, dtype=np.int32)
     v_c = np.ascontiguousarray(vals, dtype=val_dtype)
+    if r_c.ndim != 1 or c_c.shape != r_c.shape or v_c.shape != r_c.shape:
+        raise ValueError("rows, cols, and vals must be 1D arrays of equal length.")
     summary = _H2ExtendedSparseSummary()
     handle = _P(0)
     status = ComputeStatus(

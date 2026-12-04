@@ -9,17 +9,20 @@ from __future__ import annotations
 import ctypes
 import importlib.metadata
 from pathlib import Path
+from typing import Any
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 
+import phydrax._compute as compute_pkg
 from phydrax._compute import (
     _runtime,
     compute_available,
     compute_identity,
     ComputeError,
+    ComputeLibrary,
     ComputeStatus,
     ComputeUnavailableError,
     load_compute,
@@ -75,8 +78,136 @@ def test_compute_raise_for_call_maps_status_contracts() -> None:
     assert timeout_info.value.status is ComputeStatus.TIMEOUT
 
 
+class _EmptyCDLL(ctypes.CDLL):
+    def __init__(self) -> None:
+        pass
+
+    def __getitem__(self, name_or_ordinal: str | int) -> Any:
+        raise AttributeError(str(name_or_ordinal))
+
+
+def _fake_compute_library(functions: dict[str, Any] | None = None) -> ComputeLibrary:
+    return ComputeLibrary(
+        _EmptyCDLL(),
+        {} if functions is None else functions,
+        Path("/virtual/libphydrax_compute.so"),
+        "0.2.2",
+        "0" * 64,
+        has_xla_ffi=False,
+        blas_registered=True,
+        ffi_handlers=(),
+    )
+
+
+def test_compute_library_getitem_missing_symbol_and_unknown_key() -> None:
+    library = _fake_compute_library()
+    with pytest.raises(KeyError, match="phx_compute_unregistered_symbol"):
+        _ = library["phx_compute_unregistered_symbol"]
+
+    missing_symbol = "phx_compute_test_missing_symbol_sentinel"
+    register_signatures({missing_symbol: (ctypes.c_int32, ())})
+    try:
+        with pytest.raises(
+            ComputeUnavailableError,
+            match=f"lacks C ABI symbol '{missing_symbol}'",
+        ):
+            _ = library[missing_symbol]
+    finally:
+        _runtime._SIGNATURES.pop(missing_symbol, None)
+
+
+def test_parallel_for_rejects_invalid_arguments_before_loading() -> None:
+    def noop(_begin: int, _end: int, _chunk: int) -> ComputeStatus:
+        return ComputeStatus.OK
+
+    with pytest.raises(TypeError, match="body must be callable"):
+        parallel_for(4, "not-callable")  # ty: ignore[invalid-argument-type]
+    with pytest.raises(TypeError, match="count must be an integer"):
+        parallel_for(True, noop)
+    with pytest.raises(ValueError, match="count must be nonnegative"):
+        parallel_for(-1, noop)
+    with pytest.raises(TypeError, match="chunk_size must be an integer"):
+        parallel_for(4, noop, chunk_size=True)
+    with pytest.raises(ValueError, match="chunk_size must be positive"):
+        parallel_for(4, noop, chunk_size=0)
+    with pytest.raises(ValueError, match="chunk_size must be nonnegative"):
+        parallel_for(4, noop, chunk_size=-2)
+    with pytest.raises(TypeError, match="parallelism must be an integer"):
+        parallel_for(4, noop, parallelism=False)
+    with pytest.raises(ValueError, match="parallelism must be positive"):
+        parallel_for(4, noop, parallelism=0)
+    with pytest.raises(ValueError, match="parallelism must be positive"):
+        parallel_for(4, noop, parallelism=-3)
+    with pytest.raises(OverflowError, match="parallelism exceeds the native int32 range"):
+        parallel_for(4, noop, parallelism=2**31)
+
+
+def test_parallel_for_propagates_callback_errors_and_non_ok_status(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fake_parallel_for(
+        count: int,
+        chunk_size: int,
+        _workers: int,
+        callback: Any,
+        _context: object,
+    ) -> int:
+        status = int(ComputeStatus.OK)
+        chunk_index = 0
+        for begin in range(0, count, chunk_size):
+            end = min(begin + chunk_size, count)
+            chunk_status = int(callback(None, begin, end, chunk_index))
+            if status == int(ComputeStatus.OK) and chunk_status != int(ComputeStatus.OK):
+                status = chunk_status
+            chunk_index += 1
+        return status
+
+    fake_lib = _fake_compute_library({"phx_compute_parallel_for": fake_parallel_for})
+    monkeypatch.setattr(compute_pkg, "load_compute", lambda: fake_lib)
+
+    # Returning None is treated as ComputeStatus.OK.
+    assert parallel_for(10, lambda _b, _e, _c: None, chunk_size=4, parallelism=2) is (
+        ComputeStatus.OK
+    )
+
+    # Returning a non-OK ComputeStatus propagates that exact status.
+    status = parallel_for(
+        10,
+        lambda _b, _e, chunk: ComputeStatus.TIMEOUT if chunk == 1 else ComputeStatus.OK,
+        chunk_size=4,
+        parallelism=2,
+    )
+    assert status is ComputeStatus.TIMEOUT
+
+    # Callback exceptions are captured and the lowest chunk_index exception is re-raised.
+    def failing_body(_begin: int, _end: int, chunk: int) -> ComputeStatus:
+        if chunk == 1:
+            raise RuntimeError("chunk-1-failed")
+        if chunk == 2:
+            raise ValueError("chunk-2-failed")
+        return ComputeStatus.OK
+
+    with pytest.raises(RuntimeError, match="chunk-1-failed"):
+        parallel_for(12, failing_body, chunk_size=4, parallelism=2)
+
+    # Returning a bool or non-status type raises TypeError.
+    with pytest.raises(
+        TypeError, match="parallel callback must return None or a compute status"
+    ):
+        parallel_for(4, lambda _b, _e, _c: True, chunk_size=4, parallelism=1)
+    with pytest.raises(
+        TypeError, match="parallel callback must return None or a compute status"
+    ):
+        parallel_for(
+            4,
+            lambda _b, _e, _c: "bad",  # ty: ignore[invalid-argument-type]
+            chunk_size=4,
+            parallelism=1,
+        )
+
+
 @pytest.mark.compute_native
-def test_compute_live_identity_blas_parallel_and_cpu_ffi() -> None:
+def test_compute_live_identity_blas_and_parallel_for() -> None:
     if not compute_available():
         pytest.skip("phydrax-compute native library is not available")
     library = load_compute()
@@ -97,14 +228,41 @@ def test_compute_live_identity_blas_parallel_and_cpu_ffi() -> None:
     covered = sorted(idx for begin, end in seen for idx in range(begin, end))
     assert covered == list(range(17))
 
-    if library.has_xla_ffi:
-        targets = register_cpu_ffi_targets()
-        assert "phydrax_cpu_compute_ping_f64" in targets
-        probe = jnp.asarray([1.25, -2.5, 4.0], dtype=jnp.float64)
-        ping = jax.jit(
-            jax.ffi.ffi_call(
-                "phydrax_cpu_compute_ping_f64",
-                jax.ShapeDtypeStruct(probe.shape, probe.dtype),
-            )
+    # Non-OK status and callback exceptions propagate through the live worker pool.
+    non_ok = parallel_for(
+        12,
+        lambda _b, _e, chunk: ComputeStatus.TIMEOUT if chunk == 1 else ComputeStatus.OK,
+        chunk_size=4,
+        parallelism=2,
+    )
+    assert non_ok is ComputeStatus.TIMEOUT
+
+    def live_boom(_begin: int, _end: int, chunk: int) -> ComputeStatus:
+        if chunk == 1:
+            raise RuntimeError("live-parallel-for-boom")
+        return ComputeStatus.OK
+
+    with pytest.raises(RuntimeError, match="live-parallel-for-boom"):
+        parallel_for(12, live_boom, chunk_size=4, parallelism=2)
+
+
+@pytest.mark.compute_native
+def test_compute_live_cpu_xla_ffi_ping() -> None:
+    if not compute_available():
+        pytest.skip("phydrax-compute native library is not available")
+    library = load_compute()
+    if not library.has_xla_ffi:
+        pytest.skip(
+            "phydrax-compute was built with PHX_COMPUTE_ENABLE_XLA_FFI=OFF; "
+            "CPU XLA FFI ping target is unavailable"
         )
-        np.testing.assert_array_equal(np.asarray(ping(probe)), np.asarray(probe) + 1.0)
+    targets = register_cpu_ffi_targets()
+    assert "phydrax_cpu_compute_ping_f64" in targets
+    probe = jnp.asarray([1.25, -2.5, 4.0], dtype=jnp.float64)
+    ping = jax.jit(
+        jax.ffi.ffi_call(
+            "phydrax_cpu_compute_ping_f64",
+            jax.ShapeDtypeStruct(probe.shape, probe.dtype),
+        )
+    )
+    np.testing.assert_array_equal(np.asarray(ping(probe)), np.asarray(probe) + 1.0)

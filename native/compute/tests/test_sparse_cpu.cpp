@@ -20,6 +20,7 @@
 #include "check.hpp"
 #include "phx_compute_base.h"
 #include "phx_sparse_cpu.h"
+#include "sparse/sparse_internal.hpp"
 
 namespace {
 
@@ -687,6 +688,355 @@ void test_amg_setup_and_galerkin_rap() {
   }
 }
 
+void test_ilut_nonfinite_preservation() {
+  // 3x3 tridiagonal matrix with non-finite off-diagonal at (0, 1):
+  //   [[4, NaN/Inf, 0], [1, 4, 1], [0, 1, 4]]
+  const int64_t indptr[4] = {0, 2, 5, 7};
+  const int64_t indices[7] = {0, 1, 0, 1, 2, 1, 2};
+  const int64_t perm[3] = {0, 1, 2};
+  phx_sparse_ilu_symbolic_caps caps{};
+  caps.batch_count = 1;
+  caps.value_itemsize = 8;
+  caps.index_itemsize = 4;
+  caps.base_bytes = 0;
+  caps.max_factor_nnz = 100;
+  caps.max_factor_bytes = 100000;
+  caps.max_symbolic_work = 100000;
+  caps.initial_symbolic_work = 0;
+
+  std::vector<int64_t> f_indptr(4), f_indices(16), f_rows(16), in_pos(16), f_diag(3);
+  std::vector<uint8_t> in_conj(16);
+  std::vector<int64_t> c_off(4), c_pos(16), l_indptr(4), l_idx(16), l_pos(16), u_indptr(4),
+      u_idx(16), u_pos(16);
+  phx_sparse_ilu_symbolic_out sym{};
+  sym.factor_capacity = 16;
+  sym.strictly_lower_capacity = 16;
+  sym.lower_capacity = 16;
+  sym.upper_capacity = 16;
+  sym.factor_indptr = f_indptr.data();
+  sym.factor_indices = f_indices.data();
+  sym.factor_rows = f_rows.data();
+  sym.input_positions = in_pos.data();
+  sym.input_conjugate = in_conj.data();
+  sym.diagonal_positions = f_diag.data();
+  sym.column_offsets = c_off.data();
+  sym.column_positions = c_pos.data();
+  sym.lower_indptr = l_indptr.data();
+  sym.lower_indices = l_idx.data();
+  sym.lower_positions = l_pos.data();
+  sym.upper_indptr = u_indptr.data();
+  sym.upper_indices = u_idx.data();
+  sym.upper_positions = u_pos.data();
+
+  PHX_CHECK(phx_compute_sparse_ilu_symbolic(3, indptr, indices, 7, perm, 0, 0, &caps, &sym) ==
+            PHX_COMPUTE_OK);
+  const double nan_v = std::numeric_limits<double>::quiet_NaN();
+  const double inf_v = std::numeric_limits<double>::infinity();
+  const double vals_nan[7] = {4.0, nan_v, 1.0, 4.0, 1.0, 1.0, 4.0};
+  const double vals_inf[7] = {4.0, inf_v, 1.0, 4.0, 1.0, 1.0, 4.0};
+  std::vector<double> out_vals(static_cast<std::size_t>(sym.factor_nnz), 0.0);
+  int32_t st = -1, rep = -1, rej = -1, drp = -1;
+  double minp = 0.0;
+
+  // Case 1: drop_tolerance > 0 prunes NaN off-diagonal, must still latch NONFINITE.
+  PHX_CHECK(phx_compute_sparse_csr_ilu(
+                PHX_SPARSE_F64, 1, 3, sym.factor_nnz, 7, sym.strictly_lower_nnz, f_indptr.data(),
+                f_indices.data(), f_rows.data(), f_diag.data(), in_pos.data(), in_conj.data(),
+                c_off.data(), c_pos.data(), vals_nan, 0.0, 0.0, 0.5, -1, 0, 1e-12, out_vals.data(),
+                &st, &minp, &rep, &rej, &drp) == PHX_COMPUTE_OK);
+  PHX_CHECK(st == PHX_SPARSE_FACTOR_NONFINITE);
+
+  // Case 2: maximum_fill_per_row == 0 drops every off-diagonal, must still latch NONFINITE.
+  PHX_CHECK(phx_compute_sparse_csr_ilu(
+                PHX_SPARSE_F64, 1, 3, sym.factor_nnz, 7, sym.strictly_lower_nnz, f_indptr.data(),
+                f_indices.data(), f_rows.data(), f_diag.data(), in_pos.data(), in_conj.data(),
+                c_off.data(), c_pos.data(), vals_nan, 0.0, 0.0, 0.0, 0, 0, 1e-12, out_vals.data(),
+                &st, &minp, &rep, &rej, &drp) == PHX_COMPUTE_OK);
+  PHX_CHECK(st == PHX_SPARSE_FACTOR_NONFINITE);
+
+  // Case 3: Inf with maximum_fill_per_row == 0 and pivot replacement enabled must stay NONFINITE.
+  PHX_CHECK(phx_compute_sparse_csr_ilu(
+                PHX_SPARSE_F64, 1, 3, sym.factor_nnz, 7, sym.strictly_lower_nnz, f_indptr.data(),
+                f_indices.data(), f_rows.data(), f_diag.data(), in_pos.data(), in_conj.data(),
+                c_off.data(), c_pos.data(), vals_inf, 0.0, 0.0, 0.0, 0, 1, 1e-6, out_vals.data(),
+                &st, &minp, &rep, &rej, &drp) == PHX_COMPUTE_OK);
+  PHX_CHECK(st == PHX_SPARSE_FACTOR_NONFINITE);
+
+  // Case 4: Cholesky IC(0) with NaN only in strict upper input triangle must latch NONFINITE.
+  phx_sparse_ilu_symbolic_out sym_ic = sym;
+  sym_ic.upper_capacity = 0;
+  sym_ic.upper_indptr = nullptr;
+  sym_ic.upper_indices = nullptr;
+  sym_ic.upper_positions = nullptr;
+  PHX_CHECK(phx_compute_sparse_ilu_symbolic(3, indptr, indices, 7, perm, 1, 0, &caps, &sym_ic) ==
+            PHX_COMPUTE_OK);
+  out_vals.assign(static_cast<std::size_t>(sym_ic.factor_nnz), 0.0);
+  PHX_CHECK(phx_compute_sparse_csr_ic(
+                PHX_SPARSE_F64, 1, 3, sym_ic.factor_nnz, 7, sym_ic.strictly_lower_nnz,
+                f_indptr.data(), f_indices.data(), f_rows.data(), f_diag.data(), in_pos.data(),
+                in_conj.data(), c_off.data(), c_pos.data(), vals_nan, 0.0, 0.0, 0.0, 0, 0, 1e-12,
+                out_vals.data(), &st, &minp, &rep, &rej, &drp) == PHX_COMPUTE_OK);
+  PHX_CHECK(st == PHX_SPARSE_FACTOR_NONFINITE);
+}
+
+void test_trsv_bounds_and_broadcast_validation() {
+  const int64_t ok_indptr[3] = {0, 1, 3};
+  const int64_t ok_indices[3] = {0, 0, 1};
+  const int64_t ok_diag[2] = {0, 2};
+  const double ok_vals[3] = {2.0, 1.0, 4.0};
+  const double ok_rhs[2] = {4.0, 10.0};
+  double sol[2] = {0.0, 0.0};
+  int32_t st = 0;
+  double minp = 0.0;
+  uint8_t fin = 0;
+
+  // Reject malformed indptr / indices / diagonal_positions in C API trsv.
+  const int64_t bad_start[3] = {1, 1, 3};
+  PHX_CHECK(phx_compute_sparse_csr_trsv(PHX_SPARSE_F64, 1, 2, 3, 1, bad_start, ok_indices, ok_diag,
+                                        ok_vals, ok_rhs, 0, 0, 0, 0.0, sol, &st, &minp,
+                                        &fin) == PHX_COMPUTE_INVALID_ARGUMENT);
+  const int64_t nonmono_indptr[3] = {0, 2, 1};
+  PHX_CHECK(phx_compute_sparse_csr_trsv(PHX_SPARSE_F64, 1, 2, 3, 1, nonmono_indptr, ok_indices,
+                                        ok_diag, ok_vals, ok_rhs, 0, 0, 0, 0.0, sol, &st, &minp,
+                                        &fin) == PHX_COMPUTE_INVALID_ARGUMENT);
+  const int64_t oob_indptr[3] = {0, 1, 5};
+  PHX_CHECK(phx_compute_sparse_csr_trsv(PHX_SPARSE_F64, 1, 2, 3, 1, oob_indptr, ok_indices, ok_diag,
+                                        ok_vals, ok_rhs, 0, 0, 0, 0.0, sol, &st, &minp,
+                                        &fin) == PHX_COMPUTE_INVALID_ARGUMENT);
+  const int64_t oob_indices[3] = {0, 0, 2};
+  PHX_CHECK(phx_compute_sparse_csr_trsv(PHX_SPARSE_F64, 1, 2, 3, 1, ok_indptr, oob_indices, ok_diag,
+                                        ok_vals, ok_rhs, 0, 0, 0, 0.0, sol, &st, &minp,
+                                        &fin) == PHX_COMPUTE_INVALID_ARGUMENT);
+  const int64_t oob_diag[2] = {0, 3};
+  PHX_CHECK(phx_compute_sparse_csr_trsv(PHX_SPARSE_F64, 1, 2, 3, 1, ok_indptr, ok_indices, oob_diag,
+                                        ok_vals, ok_rhs, 0, 0, 0, 0.0, sol, &st, &minp,
+                                        &fin) == PHX_COMPUTE_INVALID_ARGUMENT);
+
+  // Split-batch helper: valid broadcast (off_stride = 0, diag_stride = 0, rhs_stride = 2).
+  const double off_vals[3] = {0.0, 1.0, 0.0};
+  const double safe_diag[2] = {2.0, 4.0};
+  const double batch_rhs[4] = {4.0, 10.0, 6.0, 15.0};
+  double batch_sol[4] = {-99.0, -99.0, -99.0, -99.0};
+  phx::compute::sparse::sparse_csr_trsv_split_batch<double>(
+      2, 2, 3, 1, ok_indptr, ok_indices, off_vals, 0, safe_diag, 0, batch_rhs, 2, false, batch_sol);
+  // Batch 0: x0 = 4/2 = 2, x1 = (10 - 2)/4 = 2. Batch 1: x0 = 6/2 = 3, x1 = (15 - 3)/4 = 3.
+  PHX_CHECK_NEAR(batch_sol[0], 2.0, 1e-14);
+  PHX_CHECK_NEAR(batch_sol[1], 2.0, 1e-14);
+  PHX_CHECK_NEAR(batch_sol[2], 3.0, 1e-14);
+  PHX_CHECK_NEAR(batch_sol[3], 3.0, 1e-14);
+
+  // Split-batch helper refuses negative stride or invalid CSR bounds without writing.
+  double sentinel[4] = {-42.0, -42.0, -42.0, -42.0};
+  phx::compute::sparse::sparse_csr_trsv_split_batch<double>(
+      2, 2, 3, 1, ok_indptr, ok_indices, off_vals, -1, safe_diag, 0, batch_rhs, 2, false, sentinel);
+  PHX_CHECK_NEAR(sentinel[0], -42.0, 1e-15);
+  phx::compute::sparse::sparse_csr_trsv_split_batch<double>(2, 2, 3, 1, nonmono_indptr, ok_indices,
+                                                            off_vals, 0, safe_diag, 0, batch_rhs, 2,
+                                                            false, sentinel);
+  PHX_CHECK_NEAR(sentinel[0], -42.0, 1e-15);
+  phx::compute::sparse::sparse_csr_trsv_split_batch<double>(
+      2, 2, 3, 1, ok_indptr, oob_indices, off_vals, 0, safe_diag, 0, batch_rhs, 2, false, sentinel);
+  PHX_CHECK_NEAR(sentinel[0], -42.0, 1e-15);
+}
+
+void test_colamd_duplicate_columns() {
+  // Duplicate-heavy 4x4 CSR:
+  //   row 0: [2, 2] (only 1 unique col; must be skipped as row.size() < 2 after dedup)
+  //   row 1: 11 copies of col 0 plus col 1 (raw len=12 > dense_threshold(4), unique len=2)
+  //   row 2: [1, 2, 1]
+  //   row 3: [2, 3, 3]
+  const int64_t dup_indptr[5] = {0, 2, 14, 17, 20};
+  const int64_t dup_indices[20] = {2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 2, 1, 2, 3, 3};
+  const int64_t clean_indptr[5] = {0, 1, 3, 5, 7};
+  const int64_t clean_indices[7] = {2, 0, 1, 1, 2, 2, 3};
+
+  std::vector<int64_t> perm_dup(4, -1), perm_clean(4, -1);
+  int64_t work_dup = -1, work_clean = -1;
+  int32_t ref_dup = -1, ref_clean = -1;
+  PHX_CHECK(phx_compute_sparse_colamd(4, 4, dup_indptr, dup_indices, 20, -1, perm_dup.data(),
+                                      &work_dup, &ref_dup) == PHX_COMPUTE_OK);
+  PHX_CHECK(phx_compute_sparse_colamd(4, 4, clean_indptr, clean_indices, 7, -1, perm_clean.data(),
+                                      &work_clean, &ref_clean) == PHX_COMPUTE_OK);
+  PHX_CHECK(is_permutation(perm_dup, 4));
+  PHX_CHECK(perm_dup == perm_clean);
+  PHX_CHECK(work_dup == work_clean);
+}
+
+void test_amg_nan_and_validation_regressions() {
+  const double nan_v = std::numeric_limits<double>::quiet_NaN();
+  const double inf_v = std::numeric_limits<double>::infinity();
+
+  // 1. Arnoldi radius with finite diagonal and off-diagonal NaN must propagate NaN -> DEGENERATE.
+  const int64_t ptr2[3] = {0, 2, 4};
+  const int64_t idx2[4] = {0, 1, 0, 1};
+  const double nan_off[4] = {2.0, nan_v, 0.5, 2.0};
+  double radius = 123.0;
+  PHX_CHECK(phx_compute_amg_arnoldi_radius(PHX_SPARSE_F64, 2, ptr2, idx2, nan_off, 4, 15,
+                                           &radius) == PHX_COMPUTE_DEGENERATE_INPUT);
+
+  // 2. Arnoldi radius sums duplicate diagonal entries consistently: (1 + 1) on row 0 -> D^{-1}A =
+  // I.
+  const int64_t dup_diag_ptr[3] = {0, 2, 3};
+  const int64_t dup_diag_idx[3] = {0, 0, 1};
+  const double dup_diag_val[3] = {1.0, 1.0, 2.0};
+  PHX_CHECK(phx_compute_amg_arnoldi_radius(PHX_SPARSE_F64, 2, dup_diag_ptr, dup_diag_idx,
+                                           dup_diag_val, 3, 15, &radius) == PHX_COMPUTE_OK);
+  PHX_CHECK_NEAR(radius, 1.0, 1e-12);
+
+  // 3. Tentative prolongator rejects NaN/Inf candidates and invalid rank_tolerance.
+  const int64_t agg2[2] = {0, 0};
+  const double cand_nan[2] = {1.0, nan_v};
+  const double cand_inf[2] = {1.0, inf_v};
+  const double cand_ok[2] = {1.0, 1.0};
+  int64_t p_indptr[3] = {0, 0, 0};
+  int64_t p_indices[4] = {};
+  double p_vals[4] = {};
+  double coarse_cand[4] = {};
+  int64_t ranks[1] = {};
+  int64_t p_nnz = 0, coarse_size = 0;
+
+  PHX_CHECK(phx_compute_amg_tentative_prolongator(
+                PHX_SPARSE_F64, 2, 1, 1, agg2, cand_nan, 0, 0.0, 1, p_indptr, p_indices, p_vals,
+                &p_nnz, coarse_cand, &coarse_size, ranks) == PHX_COMPUTE_NONFINITE_INPUT);
+  PHX_CHECK(phx_compute_amg_tentative_prolongator(
+                PHX_SPARSE_F64, 2, 1, 1, agg2, cand_inf, 0, 0.0, 1, p_indptr, p_indices, p_vals,
+                &p_nnz, coarse_cand, &coarse_size, ranks) == PHX_COMPUTE_NONFINITE_INPUT);
+  PHX_CHECK(phx_compute_amg_tentative_prolongator(
+                PHX_SPARSE_F64, 2, 1, 1, agg2, cand_ok, 1, -1e-6, 1, p_indptr, p_indices, p_vals,
+                &p_nnz, coarse_cand, &coarse_size, ranks) == PHX_COMPUTE_INVALID_ARGUMENT);
+  PHX_CHECK(phx_compute_amg_tentative_prolongator(
+                PHX_SPARSE_F64, 2, 1, 1, agg2, cand_ok, 1, nan_v, 1, p_indptr, p_indices, p_vals,
+                &p_nnz, coarse_cand, &coarse_size, ranks) == PHX_COMPUTE_INVALID_ARGUMENT);
+
+  // 4. Galerkin two-matrix A @ P (r_indptr == nullptr) exact cancellation parity with drop_zeros.
+  //    A = [[1, 1], [1, -1]], P = [[1, 1], [-1, 1]] => A @ P = [[0, 2], [2, 0]].
+  const double a_val[4] = {1.0, 1.0, 1.0, -1.0};
+  const double p_val[4] = {1.0, 1.0, -1.0, 1.0};
+  int64_t out_ptr[3] = {};
+  int64_t out_idx[8] = {};
+  double out_val[8] = {};
+  int64_t out_nnz = 0;
+
+  PHX_CHECK(phx_compute_amg_galerkin_rap(PHX_SPARSE_F64, 0, 2, 2, 2, nullptr, nullptr, nullptr, 0,
+                                         ptr2, idx2, a_val, 4, ptr2, idx2, p_val, 4, 1, 1, 8,
+                                         out_ptr, out_idx, out_val, &out_nnz) == PHX_COMPUTE_OK);
+  PHX_CHECK(out_nnz == 2 && out_ptr[0] == 0 && out_ptr[1] == 1 && out_ptr[2] == 2);
+  PHX_CHECK(out_idx[0] == 1 && out_idx[1] == 0);
+  PHX_CHECK_NEAR(out_val[0], 2.0, 1e-14);
+  PHX_CHECK_NEAR(out_val[1], 2.0, 1e-14);
+
+  PHX_CHECK(phx_compute_amg_galerkin_rap(PHX_SPARSE_F64, 0, 2, 2, 2, nullptr, nullptr, nullptr, 0,
+                                         ptr2, idx2, a_val, 4, ptr2, idx2, p_val, 4, 0, 1, 8,
+                                         out_ptr, out_idx, out_val, &out_nnz) == PHX_COMPUTE_OK);
+  PHX_CHECK(out_nnz == 4 && out_ptr[0] == 0 && out_ptr[1] == 2 && out_ptr[2] == 4);
+  PHX_CHECK_NEAR(out_val[0], 0.0, 1e-14);
+  PHX_CHECK_NEAR(out_val[1], 2.0, 1e-14);
+  PHX_CHECK_NEAR(out_val[2], 2.0, 1e-14);
+  PHX_CHECK_NEAR(out_val[3], 0.0, 1e-14);
+
+  // Reject out-of-range indices in Galerkin RAP and non-monotonic block_offsets in strength graph.
+  const int64_t bad_idx2[4] = {0, 2, 0, 1};
+  PHX_CHECK(phx_compute_amg_galerkin_rap(PHX_SPARSE_F64, 0, 2, 2, 2, nullptr, nullptr, nullptr, 0,
+                                         ptr2, bad_idx2, a_val, 4, ptr2, idx2, p_val, 4, 1, 1, 8,
+                                         out_ptr, out_idx, out_val,
+                                         &out_nnz) == PHX_COMPUTE_INVALID_ARGUMENT);
+  const int64_t bad_blocks[3] = {0, 2, 1};
+  double s_w[8] = {};
+  PHX_CHECK(phx_compute_amg_strength_graph(PHX_SPARSE_F64, PHX_AMG_STRENGTH_VANEK_BLOCK, 2, ptr2,
+                                           idx2, a_val, 4, 2, bad_blocks, 0.1, 8, out_ptr, out_idx,
+                                           s_w, &out_nnz, nullptr) == PHX_COMPUTE_INVALID_ARGUMENT);
+}
+
+void test_symbolic_bijection_and_kkt_validation() {
+  // 1. Non-bijection permutation [0, 0, 1] must be refused across symbolic entry points.
+  const int64_t id_ptr[4] = {0, 1, 2, 3};
+  const int64_t id_idx[3] = {0, 1, 2};
+  const int64_t bad_perm[3] = {0, 0, 1};
+
+  int64_t parent[3], post[3], counts[3], row_cnt[3], l_ptr[4], l_idx[3], s_rows[3], s_cols[3],
+      s_pos[3], sn_cols[4];
+  uint8_t s_conj[3];
+  int64_t l_nnz = 0, n_pairs = 0, n_sn = 0;
+  int32_t nonsing = 0;
+
+  PHX_CHECK(phx_compute_sparse_column_etree_counts(3, 3, id_ptr, id_idx, 3, bad_perm, parent, post,
+                                                   counts,
+                                                   &nonsing) == PHX_COMPUTE_INVALID_ARGUMENT);
+  PHX_CHECK(phx_compute_sparse_supernodal_counts(3, id_ptr, id_idx, 3, bad_perm, parent, post,
+                                                 counts, l_ptr, l_idx, &l_nnz, s_rows, s_cols,
+                                                 s_pos, s_conj, &n_pairs, sn_cols, row_cnt,
+                                                 &n_sn) == PHX_COMPUTE_INVALID_ARGUMENT);
+
+  phx_sparse_ilu_symbolic_caps caps{};
+  caps.batch_count = 1;
+  caps.value_itemsize = 8;
+  caps.index_itemsize = 4;
+  caps.max_factor_nnz = 64;
+  caps.max_factor_bytes = 65536;
+  caps.max_symbolic_work = 65536;
+  phx_sparse_ilu_symbolic_out ilu_out{};
+  PHX_CHECK(phx_compute_sparse_ilu_symbolic(3, id_ptr, id_idx, 3, bad_perm, 0, 0, &caps,
+                                            &ilu_out) == PHX_COMPUTE_INVALID_ARGUMENT);
+
+  // 2. Augmented KKT pattern range and null-buffer validation.
+  const int32_t eq_idx[1] = {0};
+  const int32_t gen_idx[1] = {1};
+  const int32_t h_bad_row[1] = {3};
+  const int32_t h_ok[1] = {0};
+  const int32_t j_rows[1] = {0};
+  const int32_t j_bad_col[1] = {3};
+  const int32_t j_ok_col[1] = {1};
+  phx_sparse_augmented_kkt_out aug_out{};
+  aug_out.entry_capacity = 64;
+  aug_out.equality_capacity = 16;
+  aug_out.general_capacity = 16;
+
+  PHX_CHECK(phx_compute_sparse_augmented_kkt_pattern(3, 1, 1, eq_idx, gen_idx, h_bad_row, h_ok, 1,
+                                                     j_rows, j_ok_col, 1,
+                                                     &aug_out) == PHX_COMPUTE_INVALID_ARGUMENT);
+  PHX_CHECK(phx_compute_sparse_augmented_kkt_pattern(3, 1, 1, eq_idx, gen_idx, h_ok, h_bad_row, 1,
+                                                     j_rows, j_ok_col, 1,
+                                                     &aug_out) == PHX_COMPUTE_INVALID_ARGUMENT);
+  PHX_CHECK(phx_compute_sparse_augmented_kkt_pattern(3, 1, 1, eq_idx, gen_idx, h_ok, h_ok, 1,
+                                                     j_rows, j_bad_col, 1,
+                                                     &aug_out) == PHX_COMPUTE_INVALID_ARGUMENT);
+  // Valid indices + sufficient capacities, but null output buffers must fail cleanly.
+  PHX_CHECK(phx_compute_sparse_augmented_kkt_pattern(3, 1, 1, eq_idx, gen_idx, h_ok, h_ok, 1,
+                                                     j_rows, j_ok_col, 1,
+                                                     &aug_out) == PHX_COMPUTE_INVALID_ARGUMENT);
+
+  // 3. Reduced ATA KKT pattern range and null-buffer validation.
+  const int64_t a_rows[1] = {0};
+  const int64_t a_cols[1] = {0};
+  const int64_t a_edges_neg[1] = {-1};
+  const int64_t a_edges_ok[1] = {0};
+  const int64_t q_rows_ok[1] = {0};
+  const int64_t q_cols_bad[1] = {2};
+  const int64_t q_cols_ok[1] = {1};
+  const int64_t blk_s[1] = {0};
+  const int64_t blk_e[1] = {1};
+  const int32_t blk_k_bad[1] = {3};
+  const int32_t blk_k_ok[1] = {1};
+  phx_sparse_ata_kkt_out ata_out{};
+  ata_out.entry_capacity = 64;
+  ata_out.product_capacity = 16;
+  ata_out.constraint_capacity = 16;
+
+  PHX_CHECK(phx_compute_sparse_ata_kkt_pattern(2, 1, 0, nullptr, a_rows, a_cols, a_edges_neg, 1,
+                                               q_rows_ok, q_cols_ok, 1, 1, blk_s, blk_e, blk_k_ok,
+                                               1000, &ata_out) == PHX_COMPUTE_INVALID_ARGUMENT);
+  PHX_CHECK(phx_compute_sparse_ata_kkt_pattern(2, 1, 0, nullptr, a_rows, a_cols, a_edges_ok, 1,
+                                               q_rows_ok, q_cols_ok, 1, 1, blk_s, blk_e, blk_k_bad,
+                                               1000, &ata_out) == PHX_COMPUTE_INVALID_ARGUMENT);
+  PHX_CHECK(phx_compute_sparse_ata_kkt_pattern(2, 1, 0, nullptr, a_rows, a_cols, a_edges_ok, 1,
+                                               q_rows_ok, q_cols_bad, 1, 1, blk_s, blk_e, blk_k_ok,
+                                               1000, &ata_out) == PHX_COMPUTE_INVALID_ARGUMENT);
+  // Valid indices + sufficient capacities, but null output buffers must fail cleanly.
+  PHX_CHECK(phx_compute_sparse_ata_kkt_pattern(2, 1, 0, nullptr, a_rows, a_cols, a_edges_ok, 1,
+                                               q_rows_ok, q_cols_ok, 1, 1, blk_s, blk_e, blk_k_ok,
+                                               1000, &ata_out) == PHX_COMPUTE_INVALID_ARGUMENT);
+}
+
 }  // namespace
 
 int main() {
@@ -695,5 +1045,10 @@ int main() {
   test_supernodal_factor_solve_tangent_product_and_precedence();
   test_csr_trsv_and_ilu_ic();
   test_amg_setup_and_galerkin_rap();
+  test_ilut_nonfinite_preservation();
+  test_trsv_bounds_and_broadcast_validation();
+  test_colamd_duplicate_columns();
+  test_amg_nan_and_validation_regressions();
+  test_symbolic_bijection_and_kkt_validation();
   return phx::compute::test::finish("test_sparse_cpu");
 }

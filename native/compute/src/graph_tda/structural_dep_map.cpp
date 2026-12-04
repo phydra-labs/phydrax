@@ -406,6 +406,18 @@ PHX_COMPUTE_API int32_t phx_compute_dep_elementwise_binary(
     if (n1 != a->size() || n2 != b->size()) return PHX_COMPUTE_INVALID_INPUT;
     if (!addressable(nout + 1, 1, sizeof(int64_t))) return PHX_COMPUTE_INDEX_RANGE_ERROR;
 
+    const int32_t expected_ndim = std::max(in1_ndim, in2_ndim);
+    if (out_ndim != expected_ndim) return PHX_COMPUTE_INVALID_INPUT;
+    const int32_t pad1 = out_ndim - in1_ndim;
+    const int32_t pad2 = out_ndim - in2_ndim;
+    for (int32_t d = 0; d < out_ndim; ++d) {
+      const int64_t d1 = (d < pad1) ? 1 : in1_shape[d - pad1];
+      const int64_t d2 = (d < pad2) ? 1 : in2_shape[d - pad2];
+      if (d1 != d2 && d1 != 1 && d2 != 1) return PHX_COMPUTE_INVALID_INPUT;
+      const int64_t expected_dim = (d1 == 1) ? d2 : d1;
+      if (out_shape[d] != expected_dim) return PHX_COMPUTE_INVALID_INPUT;
+    }
+
     const auto no = static_cast<std::size_t>(nout);
     DepArray out;
     out.offsets.resize(no + 1, 0);
@@ -413,9 +425,13 @@ PHX_COMPUTE_API int32_t phx_compute_dep_elementwise_binary(
       return store_array(store, std::move(out), out_id);
     }
 
-    const bool same_shape =
-        (in1_ndim == in2_ndim) && std::equal(in1_shape, in1_shape + in1_ndim, in2_shape);
-    if (same_shape || n1 == 1 || n2 == 1) {
+    const bool in1_matches_out =
+        (in1_ndim == out_ndim) &&
+        (out_ndim == 0 || std::equal(in1_shape, in1_shape + in1_ndim, out_shape));
+    const bool in2_matches_out =
+        (in2_ndim == out_ndim) &&
+        (out_ndim == 0 || std::equal(in2_shape, in2_shape + in2_ndim, out_shape));
+    if ((n1 == 1 || in1_matches_out) && (n2 == 1 || in2_matches_out)) {
       out.indices.reserve(std::max(a->indices.size(), b->indices.size()));
       for (int64_t i = 0; i < nout; ++i) {
         const int64_t i1 = (n1 == 1) ? 0 : i;
@@ -432,26 +448,17 @@ PHX_COMPUTE_API int32_t phx_compute_dep_elementwise_binary(
       return store_array(store, std::move(out), out_id);
     }
 
-    if (out_ndim < in1_ndim || out_ndim < in2_ndim) {
-      return PHX_COMPUTE_INVALID_INPUT;
-    }
     const std::vector<int64_t> s1_raw = row_strides(in1_ndim, in1_shape);
     const std::vector<int64_t> s2_raw = row_strides(in2_ndim, in2_shape);
     std::vector<int64_t> s1(static_cast<std::size_t>(out_ndim), 0);
     std::vector<int64_t> s2(static_cast<std::size_t>(out_ndim), 0);
-    const int32_t pad1 = out_ndim - in1_ndim;
-    const int32_t pad2 = out_ndim - in2_ndim;
     for (int32_t d = 0; d < in1_ndim; ++d) {
-      const int64_t dim_val = in1_shape[d];
-      const int64_t out_dim = out_shape[pad1 + d];
-      if (dim_val != 1 && dim_val != out_dim) return PHX_COMPUTE_INVALID_INPUT;
-      if (dim_val > 1) s1[static_cast<std::size_t>(pad1 + d)] = s1_raw[static_cast<std::size_t>(d)];
+      if (in1_shape[d] > 1)
+        s1[static_cast<std::size_t>(pad1 + d)] = s1_raw[static_cast<std::size_t>(d)];
     }
     for (int32_t d = 0; d < in2_ndim; ++d) {
-      const int64_t dim_val = in2_shape[d];
-      const int64_t out_dim = out_shape[pad2 + d];
-      if (dim_val != 1 && dim_val != out_dim) return PHX_COMPUTE_INVALID_INPUT;
-      if (dim_val > 1) s2[static_cast<std::size_t>(pad2 + d)] = s2_raw[static_cast<std::size_t>(d)];
+      if (in2_shape[d] > 1)
+        s2[static_cast<std::size_t>(pad2 + d)] = s2_raw[static_cast<std::size_t>(d)];
     }
 
     std::vector<int64_t> coord(static_cast<std::size_t>(out_ndim), 0);
@@ -491,7 +498,7 @@ PHX_COMPUTE_API int32_t phx_compute_dep_elementwise_nary(phx_dep_store* store, i
     for (int64_t k = 0; k < num_inputs; ++k) {
       const DepArray* arr = get_array(store, input_ids[k]);
       if (arr == nullptr) return PHX_COMPUTE_INVALID_ARGUMENT;
-      if (out_size > 0 && arr->size() == 0) return PHX_COMPUTE_INVALID_INPUT;
+      if (arr->size() != 1 && arr->size() != out_size) return PHX_COMPUTE_INVALID_INPUT;
       inputs[static_cast<std::size_t>(k)] = arr;
     }
 
@@ -502,7 +509,7 @@ PHX_COMPUTE_API int32_t phx_compute_dep_elementwise_nary(phx_dep_store* store, i
     for (int64_t i = 0; i < out_size; ++i) {
       tmp.clear();
       for (const DepArray* arr : inputs) {
-        append_element(*arr, i % arr->size(), tmp);
+        append_element(*arr, (arr->size() == 1) ? 0 : i, tmp);
       }
       sort_unique_append(tmp, out.indices);
       out.offsets[static_cast<std::size_t>(i) + 1] = static_cast<int64_t>(out.indices.size());
@@ -525,7 +532,17 @@ PHX_COMPUTE_API int32_t phx_compute_dep_broadcast(phx_dep_store* store, int32_t 
     }
     if (nin != src->size()) return PHX_COMPUTE_INVALID_INPUT;
     if (in_ndim > 0 && broadcast_dims == nullptr) return PHX_COMPUTE_INVALID_ARGUMENT;
+    if (in_ndim > out_ndim) return PHX_COMPUTE_INVALID_INPUT;
     if (!addressable(nout + 1, 1, sizeof(int64_t))) return PHX_COMPUTE_INDEX_RANGE_ERROR;
+
+    std::vector<uint8_t> used_out_dim(static_cast<std::size_t>(out_ndim), 0);
+    for (int32_t i = 0; i < in_ndim; ++i) {
+      const int32_t od = broadcast_dims[i];
+      if (od < 0 || od >= out_ndim) return PHX_COMPUTE_RANGE_ERROR;
+      if (used_out_dim[static_cast<std::size_t>(od)] != 0) return PHX_COMPUTE_INVALID_INPUT;
+      used_out_dim[static_cast<std::size_t>(od)] = 1;
+      if (in_shape[i] != 1 && in_shape[i] != out_shape[od]) return PHX_COMPUTE_INVALID_INPUT;
+    }
 
     const auto no = static_cast<std::size_t>(nout);
     DepArray out;
@@ -549,8 +566,6 @@ PHX_COMPUTE_API int32_t phx_compute_dep_broadcast(phx_dep_store* store, int32_t 
     std::vector<int64_t> out_to_in_stride(static_cast<std::size_t>(out_ndim), 0);
     for (int32_t i = 0; i < in_ndim; ++i) {
       const int32_t od = broadcast_dims[i];
-      if (od < 0 || od >= out_ndim) return PHX_COMPUTE_RANGE_ERROR;
-      if (in_shape[i] != 1 && in_shape[i] != out_shape[od]) return PHX_COMPUTE_INVALID_INPUT;
       if (in_shape[i] > 1) {
         out_to_in_stride[static_cast<std::size_t>(od)] = in_str[static_cast<std::size_t>(i)];
       }
@@ -794,6 +809,10 @@ PHX_COMPUTE_API int32_t phx_compute_dep_dot_general(
       const int32_t ld = lhs_contract[i];
       const int32_t rd = rhs_contract[i];
       if (ld < 0 || ld >= lhs_ndim || rd < 0 || rd >= rhs_ndim) return PHX_COMPUTE_RANGE_ERROR;
+      if (lhs_used[static_cast<std::size_t>(ld)] != 0 ||
+          rhs_used[static_cast<std::size_t>(rd)] != 0) {
+        return PHX_COMPUTE_INVALID_INPUT;
+      }
       if (lhs_shape[ld] != rhs_shape[rd]) return PHX_COMPUTE_INVALID_INPUT;
       lhs_used[static_cast<std::size_t>(ld)] = 1;
       rhs_used[static_cast<std::size_t>(rd)] = 1;
@@ -802,6 +821,10 @@ PHX_COMPUTE_API int32_t phx_compute_dep_dot_general(
       const int32_t ld = lhs_batch[i];
       const int32_t rd = rhs_batch[i];
       if (ld < 0 || ld >= lhs_ndim || rd < 0 || rd >= rhs_ndim) return PHX_COMPUTE_RANGE_ERROR;
+      if (lhs_used[static_cast<std::size_t>(ld)] != 0 ||
+          rhs_used[static_cast<std::size_t>(rd)] != 0) {
+        return PHX_COMPUTE_INVALID_INPUT;
+      }
       if (lhs_shape[ld] != rhs_shape[rd]) return PHX_COMPUTE_INVALID_INPUT;
       lhs_used[static_cast<std::size_t>(ld)] = 1;
       rhs_used[static_cast<std::size_t>(rd)] = 1;
@@ -946,6 +969,9 @@ PHX_COMPUTE_API int32_t phx_compute_dep_conv(
         out_feature_dim < 0 || out_feature_dim >= ndim) {
       return PHX_COMPUTE_RANGE_ERROR;
     }
+    if (lhs_batch_dim == lhs_feature_dim || out_batch_dim == out_feature_dim) {
+      return PHX_COMPUTE_INVALID_INPUT;
+    }
 
     int64_t nlhs = 0;
     int64_t nout = 0;
@@ -959,11 +985,39 @@ PHX_COMPUTE_API int32_t phx_compute_dep_conv(
     if (!compute_numel(n_spatial, kernel_spatial_sizes, n_kernel)) {
       return PHX_COMPUTE_INVALID_ARGUMENT;
     }
+    std::vector<uint8_t> lhs_seen(static_cast<std::size_t>(ndim), 0);
+    std::vector<uint8_t> out_seen(static_cast<std::size_t>(ndim), 0);
+    lhs_seen[static_cast<std::size_t>(lhs_batch_dim)] = 1;
+    lhs_seen[static_cast<std::size_t>(lhs_feature_dim)] = 1;
+    out_seen[static_cast<std::size_t>(out_batch_dim)] = 1;
+    out_seen[static_cast<std::size_t>(out_feature_dim)] = 1;
     for (int32_t i = 0; i < n_spatial; ++i) {
       if (lhs_spatial_dims[i] < 0 || lhs_spatial_dims[i] >= ndim || out_spatial_dims[i] < 0 ||
-          out_spatial_dims[i] >= ndim || lhs_dilation[i] < 1) {
+          out_spatial_dims[i] >= ndim || window_strides[i] < 1 || lhs_dilation[i] < 1 ||
+          rhs_dilation[i] < 1) {
         return PHX_COMPUTE_RANGE_ERROR;
       }
+      if (lhs_seen[static_cast<std::size_t>(lhs_spatial_dims[i])] != 0 ||
+          out_seen[static_cast<std::size_t>(out_spatial_dims[i])] != 0) {
+        return PHX_COMPUTE_INVALID_INPUT;
+      }
+      lhs_seen[static_cast<std::size_t>(lhs_spatial_dims[i])] = 1;
+      out_seen[static_cast<std::size_t>(out_spatial_dims[i])] = 1;
+    }
+
+    const int64_t n_in_features = lhs_shape[lhs_feature_dim];
+    const int64_t n_out_features = out_shape[out_feature_dim];
+    const int64_t n_in_batches = lhs_shape[lhs_batch_dim];
+    if ((n_in_features % feature_group_count) != 0 || (n_out_features % feature_group_count) != 0 ||
+        (n_in_batches % batch_group_count) != 0 || (n_out_features % batch_group_count) != 0) {
+      return PHX_COMPUTE_INVALID_INPUT;
+    }
+    const int64_t group_size_in = n_in_features / feature_group_count;
+    const int64_t group_size_out = n_out_features / feature_group_count;
+    const int64_t n_out_batches = n_in_batches / batch_group_count;
+    const int64_t channels_per_batch_group = n_out_features / batch_group_count;
+    if (out_shape[out_batch_dim] != n_out_batches) {
+      return PHX_COMPUTE_INVALID_INPUT;
     }
 
     const auto no = static_cast<std::size_t>(nout);
@@ -973,16 +1027,11 @@ PHX_COMPUTE_API int32_t phx_compute_dep_conv(
       return store_array(store, std::move(out), out_id);
     }
 
-    const std::vector<int64_t> lhs_str = row_strides(ndim, lhs_shape);
-    const int64_t n_in_features = lhs_shape[lhs_feature_dim];
-    const int64_t n_out_features = out_shape[out_feature_dim];
-    const int64_t group_size_in = n_in_features / feature_group_count;
-    const int64_t group_size_out = n_out_features / feature_group_count;
-    const int64_t n_out_batches = lhs_shape[lhs_batch_dim] / batch_group_count;
-    const int64_t channels_per_batch_group = n_out_features / batch_group_count;
     if (group_size_out <= 0 || channels_per_batch_group <= 0) {
       return PHX_COMPUTE_INVALID_INPUT;
     }
+
+    const std::vector<int64_t> lhs_str = row_strides(ndim, lhs_shape);
 
     const int64_t lhs_batch_stride = lhs_str[static_cast<std::size_t>(lhs_batch_dim)];
     const int64_t lhs_feat_stride = lhs_str[static_cast<std::size_t>(lhs_feature_dim)];

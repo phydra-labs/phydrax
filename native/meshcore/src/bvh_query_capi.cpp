@@ -431,8 +431,14 @@ int32_t phx_mc_bvh_sbr_keller_discover(const phx_mc_sbr_keller_request* request,
         !phx::mc::addressable(request->tree->item_count, 3, sizeof(double))) {
       return PHX_MC_INVALID_ARGUMENT;
     }
-    if (request->ray_directions != nullptr &&
-        !phx::mc::addressable(request->num_rays, 3, sizeof(double))) {
+    if (request->include_specular != 0) {
+      if (!phx::mc::addressable(request->num_rays, 3, sizeof(double)) ||
+          (request->max_bounces > 0 &&
+           !phx::mc::addressable(request->num_rays, request->max_bounces, sizeof(int32_t)))) {
+        return PHX_MC_INVALID_ARGUMENT;
+      }
+    } else if (request->ray_directions != nullptr &&
+               !phx::mc::addressable(request->num_rays, 3, sizeof(double))) {
       return PHX_MC_INVALID_ARGUMENT;
     }
     if (request->edge_count > 0) {

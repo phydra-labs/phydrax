@@ -12,7 +12,9 @@
 #include <complex>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <exception>
+#include <limits>
 #include <new>
 #include <string>
 #include <vector>
@@ -342,24 +344,112 @@ ffi::Error sparse_trsv_handler(ffi::Buffer<ffi::S64> indptr, ffi::Buffer<ffi::S6
                                ffi::Buffer<DT> rhs, ffi::ResultBuffer<DT> out_solution,
                                int64_t size, int64_t is_upper) {
   return ffi_guarded("phydrax_cpu_sparse_trsv", [&]() -> ffi::Error {
+    if (size < 0) return ffi::Error::InvalidArgument("sparse_trsv size must be nonnegative");
     const auto out_dims = out_solution->dimensions();
     if (out_dims.size() < 2) return ffi::Error::InvalidArgument("solution must have rank >= 2");
+    const int64_t out_rows = out_dims[out_dims.size() - 2];
+    const int64_t nrhs = out_dims.back();
+    if (out_rows != size) {
+      return ffi::Error::InvalidArgument("sparse_trsv solution row dimension must match size");
+    }
+    if (indptr.dimensions().size() < 1 || trailing_dim(indptr) < size + 1) {
+      return ffi::Error::InvalidArgument("sparse_trsv indptr trailing length must be >= size + 1");
+    }
+    if (indices.dimensions().size() < 1) {
+      return ffi::Error::InvalidArgument("sparse_trsv indices must have rank >= 1");
+    }
+    const int64_t nnz = trailing_dim(indices);
+    if (off_values.dimensions().size() < 1 || trailing_dim(off_values) != nnz) {
+      return ffi::Error::InvalidArgument("sparse_trsv off_values trailing dim must match nnz");
+    }
+    if (safe_diagonal.dimensions().size() < 1 || trailing_dim(safe_diagonal) != size) {
+      return ffi::Error::InvalidArgument("sparse_trsv safe_diagonal trailing dim must match size");
+    }
+    const auto rhs_dims = rhs.dimensions();
+    if (rhs_dims.size() < 2 || rhs_dims[rhs_dims.size() - 2] != size || rhs_dims.back() != nrhs) {
+      return ffi::Error::InvalidArgument("sparse_trsv rhs trailing dims must match (size, nrhs)");
+    }
+
     const int64_t batch_count = leading_product(*out_solution, 2);
     if (batch_count < 0) return ffi::Error::InvalidArgument("invalid batch shape");
-    if (batch_count == 0 || size == 0) return ffi::Error::Success();
+    if (batch_count == 0) return ffi::Error::Success();
 
-    const int64_t nrhs = out_dims.back();
-    const int64_t nnz = trailing_dim(indices);
+    const int64_t indptr_batch = leading_product(indptr, 1);
+    const int64_t indices_batch = leading_product(indices, 1);
     const int64_t off_batch = leading_product(off_values, 1);
     const int64_t diag_batch = leading_product(safe_diagonal, 1);
     const int64_t rhs_batch = leading_product(rhs, 2);
-    const int64_t off_stride = (off_batch <= 1) ? 0 : nnz;
-    const int64_t diag_stride = (diag_batch <= 1) ? 0 : size;
-    const int64_t rhs_stride = (rhs_batch <= 1) ? 0 : (size * nrhs);
+    if ((off_batch != 1 && off_batch != batch_count) ||
+        (diag_batch != 1 && diag_batch != batch_count) ||
+        (rhs_batch != 1 && rhs_batch != batch_count)) {
+      return ffi::Error::InvalidArgument(
+          "sparse_trsv operand batch counts must be 1 or match output batch_count");
+    }
+    if ((indptr_batch != 1 && indptr_batch != batch_count) ||
+        (indices_batch != 1 && indices_batch != batch_count)) {
+      return ffi::Error::InvalidArgument(
+          "sparse_trsv structural indptr/indices batch counts must be 1 or match batch_count");
+    }
+
+    const int64_t* indptr_ptr = safe_data(indptr);
+    const int64_t* indices_ptr = safe_data(indices);
+    if (indptr_ptr == nullptr) {
+      return ffi::Error::InvalidArgument("sparse_trsv indptr buffer must not be null");
+    }
+    const int64_t indptr_stride = trailing_dim(indptr);
+    if (indptr_batch > 1) {
+      const std::size_t cmp_bytes = static_cast<std::size_t>(size + 1) * sizeof(int64_t);
+      for (int64_t b = 1; b < indptr_batch; ++b) {
+        if (std::memcmp(indptr_ptr + b * indptr_stride, indptr_ptr, cmp_bytes) != 0) {
+          return ffi::Error::InvalidArgument(
+              "sparse_trsv broadcast structural indptr slices must be identical");
+        }
+      }
+    }
+    if (indices_batch > 1 && nnz > 0) {
+      if (indices_ptr == nullptr) {
+        return ffi::Error::InvalidArgument("sparse_trsv indices buffer must not be null");
+      }
+      const std::size_t cmp_bytes = static_cast<std::size_t>(nnz) * sizeof(int64_t);
+      for (int64_t b = 1; b < indices_batch; ++b) {
+        if (std::memcmp(indices_ptr + b * nnz, indices_ptr, cmp_bytes) != 0) {
+          return ffi::Error::InvalidArgument(
+              "sparse_trsv broadcast structural indices slices must be identical");
+        }
+      }
+    }
+
+    if (indptr_ptr[0] < 0 || indptr_ptr[size] > nnz) {
+      return ffi::Error::InvalidArgument("sparse_trsv indptr endpoints out of [0, nnz]");
+    }
+    for (int64_t r = 0; r < size; ++r) {
+      if (indptr_ptr[r + 1] < indptr_ptr[r]) {
+        return ffi::Error::InvalidArgument("sparse_trsv indptr must be nondecreasing");
+      }
+    }
+    if (nnz > 0) {
+      if (indices_ptr == nullptr) {
+        return ffi::Error::InvalidArgument("sparse_trsv indices buffer must not be null");
+      }
+      for (int64_t p = 0; p < nnz; ++p) {
+        if (indices_ptr[p] < 0 || indices_ptr[p] >= size) {
+          return ffi::Error::InvalidArgument("sparse_trsv column index out of [0, size)");
+        }
+      }
+    }
+
+    if (size == 0 || nrhs == 0) return ffi::Error::Success();
+    if (size > std::numeric_limits<int64_t>::max() / nrhs) {
+      return ffi::Error::InvalidArgument("sparse_trsv rhs size overflow");
+    }
+
+    const int64_t off_stride = (off_batch == 1) ? 0 : nnz;
+    const int64_t diag_stride = (diag_batch == 1) ? 0 : size;
+    const int64_t rhs_stride = (rhs_batch == 1) ? 0 : (size * nrhs);
 
     using Native = ffi::NativeType<DT>;
-    sp::sparse_csr_trsv_split_batch<Native>(batch_count, size, nnz, nrhs, safe_data(indptr),
-                                            safe_data(indices), safe_data(off_values), off_stride,
+    sp::sparse_csr_trsv_split_batch<Native>(batch_count, size, nnz, nrhs, indptr_ptr, indices_ptr,
+                                            safe_data(off_values), off_stride,
                                             safe_data(safe_diagonal), diag_stride, safe_data(rhs),
                                             rhs_stride, is_upper != 0, safe_mut_data(out_solution));
     return ffi::Error::Success();

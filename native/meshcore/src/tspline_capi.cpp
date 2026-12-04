@@ -16,8 +16,9 @@ PHX_MC_API int32_t phx_mc_bspline_bezier_extract_f64(int64_t control_count, int6
                                                      const double* controls, int64_t max_spans,
                                                      int64_t* out_span_count, double* out_pieces,
                                                      double* out_span_bounds) {
-  return phx::mc::guarded([&]() {
+  return phx::mc::guarded([&]() -> int32_t {
     const phx::mc::GradualNearestScope fp_mode;
+    if (!fp_mode.established()) return PHX_MC_INTERNAL_ERROR;
     return phx::mc::spline::bezier_extract_f64(control_count, trailing_width, degree, knots,
                                                controls, max_spans, out_span_count, out_pieces,
                                                out_span_bounds);
@@ -29,8 +30,9 @@ PHX_MC_API int32_t phx_mc_bspline_bezier_extract_interval(
     const double* controls_lower, const double* controls_upper, int64_t max_spans,
     int64_t* out_span_count, double* out_pieces_lower, double* out_pieces_upper,
     double* out_span_bounds) {
-  return phx::mc::guarded([&]() {
+  return phx::mc::guarded([&]() -> int32_t {
     const phx::mc::GradualNearestScope fp_mode;
+    if (!fp_mode.established()) return PHX_MC_INTERNAL_ERROR;
     return phx::mc::spline::bezier_extract_interval(
         control_count, trailing_width, degree, knots, controls_lower, controls_upper, max_spans,
         out_span_count, out_pieces_lower, out_pieces_upper, out_span_bounds);

@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import sys
+import threading
 from collections.abc import Sequence
 from fractions import Fraction
 from math import gcd, isqrt, lcm
@@ -58,6 +59,7 @@ FLINT_CAPABILITIES = BackendCapabilities(
 
 _FLINT_REQUIREMENT = "install phydrax[flint]"
 _FLINT_ABSENT_SYS_PATH: tuple[str, ...] | None = None
+_FLINT_CTX_LOCK = threading.Lock()
 _MAX_PRIME = 2_147_483_647
 _MAX_ISOLATION_PRECISION_DOUBLINGS = 12
 
@@ -278,9 +280,12 @@ def _dyadic_fraction(mantissa: int, exponent: int, /) -> Fraction:
     return Fraction(mantissa, 1 << (-exponent))
 
 
-def _arb_real_interval(real_ball: Any, /) -> tuple[Fraction, Fraction]:
-    lower_m, lower_e = real_ball.lower().man_exp()
-    upper_m, upper_e = real_ball.upper().man_exp()
+def _arb_real_interval(real_ball: Any, /) -> tuple[Fraction, Fraction] | None:
+    try:
+        lower_m, lower_e = real_ball.lower().man_exp()
+        upper_m, upper_e = real_ball.upper().man_exp()
+    except ValueError:
+        return None
     return (
         _dyadic_fraction(int(lower_m), int(lower_e)),
         _dyadic_fraction(int(upper_m), int(upper_e)),
@@ -640,50 +645,69 @@ def _isolate_nonlinear_with_arb(
     )
     precision = max(64, tol_bits + 64)
     poly = module.fmpz_poly(list(poly_coeffs))
-    previous_prec = int(module.ctx.prec)
-    try:
-        for _ in range(_MAX_ISOLATION_PRECISION_DOUBLINGS):
-            module.ctx.prec = precision
-            roots = poly.complex_roots()
-            if len(roots) != degree:
-                precision *= 2
-                continue
-            real_intervals: list[tuple[Fraction, Fraction]] = []
-            nonreal_count = 0
-            certified = True
-            for root_ball in roots:
-                imag_lo, imag_hi = _arb_real_interval(root_ball.imag)
-                if imag_hi < 0 or imag_lo > 0:
-                    nonreal_count += 1
-                    continue
-                lo, hi = _arb_real_interval(root_ball.real)
-                if hi - lo > tolerance:
-                    certified = False
-                    break
-                val_lo = _evaluate_integer_poly(poly_coeffs, lo)
-                val_hi = _evaluate_integer_poly(poly_coeffs, hi)
-                if val_lo == 0:
-                    real_intervals.append((lo, lo))
-                elif val_hi == 0:
-                    real_intervals.append((hi, hi))
-                elif (val_lo > 0) != (val_hi > 0):
-                    real_intervals.append((lo, hi))
-                else:
-                    certified = False
-                    break
-            real_intervals.sort()
-            if (
-                certified
-                and len(real_intervals) + nonreal_count == degree
-                and all(
-                    left[1] < right[0]
-                    for left, right in zip(real_intervals, real_intervals[1:])
-                )
-            ):
-                return real_intervals
+    for _ in range(_MAX_ISOLATION_PRECISION_DOUBLINGS):
+        # Serialize global flint.ctx.prec mutation and Arb endpoint extraction
+        # so concurrent callers cannot clobber each other's working precision.
+        with _FLINT_CTX_LOCK:
+            previous_prec = int(module.ctx.prec)
+            try:
+                module.ctx.prec = precision
+                roots = poly.complex_roots()
+                ball_bounds: (
+                    list[tuple[tuple[Fraction, Fraction], tuple[Fraction, Fraction]]]
+                    | None
+                ) = None
+                if len(roots) == degree:
+                    extracted: list[
+                        tuple[tuple[Fraction, Fraction], tuple[Fraction, Fraction]]
+                    ] = []
+                    finite_balls = True
+                    for root_ball in roots:
+                        imag_bounds = _arb_real_interval(root_ball.imag)
+                        real_bounds = _arb_real_interval(root_ball.real)
+                        if imag_bounds is None or real_bounds is None:
+                            finite_balls = False
+                            break
+                        extracted.append((real_bounds, imag_bounds))
+                    if finite_balls:
+                        ball_bounds = extracted
+            finally:
+                module.ctx.prec = previous_prec
+        if ball_bounds is None:
             precision *= 2
-    finally:
-        module.ctx.prec = previous_prec
+            continue
+        real_intervals: list[tuple[Fraction, Fraction]] = []
+        nonreal_count = 0
+        certified = True
+        for (lo, hi), (imag_lo, imag_hi) in ball_bounds:
+            if imag_hi < 0 or imag_lo > 0:
+                nonreal_count += 1
+                continue
+            if hi - lo > tolerance:
+                certified = False
+                break
+            val_lo = _evaluate_integer_poly(poly_coeffs, lo)
+            val_hi = _evaluate_integer_poly(poly_coeffs, hi)
+            if val_lo == 0:
+                real_intervals.append((lo, lo))
+            elif val_hi == 0:
+                real_intervals.append((hi, hi))
+            elif (val_lo > 0) != (val_hi > 0):
+                real_intervals.append((lo, hi))
+            else:
+                certified = False
+                break
+        real_intervals.sort()
+        if (
+            certified
+            and len(real_intervals) + nonreal_count == degree
+            and all(
+                left[1] < right[0]
+                for left, right in zip(real_intervals, real_intervals[1:])
+            )
+        ):
+            return real_intervals
+        precision *= 2
     return None
 
 

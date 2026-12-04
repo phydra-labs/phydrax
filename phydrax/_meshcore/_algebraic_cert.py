@@ -7,8 +7,6 @@
 from __future__ import annotations
 
 import ctypes
-import sys
-import threading
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -20,13 +18,20 @@ from ._runtime import (
     _F64,
     _I32,
     _I64,
+    _int32_argument,
     _load_library,
+    _native_integer_array,
+    _nonnegative_capacity,
     _P,
     _raise_for_call,
     meshcore_available,
     MeshcoreStatus,
     MeshcoreUnavailableError,
+    register_signatures,
 )
+
+
+_INT64_MAX = int(np.iinfo(np.int64).max)
 
 
 CERT_UNDECIDED = 0
@@ -116,6 +121,12 @@ _SIGNATURES_MAP: dict[str, tuple[Any, tuple[Any, ...]]] = {
             _P,
             _P,
             _P,
+            _P,
+            _P,
+            _P,
+            _P,
+            _P,
+            _P,
         ),
     ),
     "phx_mc_exact_integer_snf": (
@@ -151,40 +162,31 @@ _SIGNATURES_MAP: dict[str, tuple[Any, tuple[Any, ...]]] = {
     ),
 }
 
-_SYMBOL_CACHE_LOCK = threading.Lock()
-_SYMBOL_CACHE: dict[tuple[str, str, str], Any] = {}
-
-
-def _is_available() -> bool:
-    package = sys.modules.get("phydrax._meshcore")
-    if package is not None:
-        override = getattr(package, "meshcore_available", None)
-        if callable(override) and override is not meshcore_available:
-            return bool(override())
-    return meshcore_available()
+register_signatures(_SIGNATURES_MAP)
 
 
 def _resolve_symbol(name: str, /) -> Any:
-    if not _is_available():
+    if not meshcore_available():
         return None
     try:
         library = _load_library()
     except MeshcoreUnavailableError:
         return None
-    cache_key = (str(library.path), library.build_hash, name)
-    with _SYMBOL_CACHE_LOCK:
-        if cache_key in _SYMBOL_CACHE:
-            return _SYMBOL_CACHE[cache_key]
-        restype, argtypes = _SIGNATURES_MAP[name]
-        try:
-            function = library._library[name]
-        except AttributeError:
-            function = None
-        if function is not None:
-            function.restype = restype
-            function.argtypes = argtypes
-        _SYMBOL_CACHE[cache_key] = function
-        return function
+    return library[name]
+
+
+def _checked_work_limits(
+    work_limits: tuple[int, int, int, int, int, int, int] | None, /
+) -> _SnfWorkLimits | None:
+    if work_limits is None:
+        return None
+    if len(work_limits) != 7:
+        raise ValueError("work_limits must be a 7-tuple of nonnegative integers.")
+    checked = tuple(
+        _nonnegative_capacity(value, f"work_limits[{index}]", _INT64_MAX)
+        for index, value in enumerate(work_limits)
+    )
+    return _SnfWorkLimits(*checked)
 
 
 def algebraic_poly_eval_interval(
@@ -217,8 +219,12 @@ def algebraic_poly_eval_interval(
     fn = _resolve_symbol("phx_mc_algebraic_poly_eval_interval")
     if fn is None:
         return None
-    eq_idx = np.ascontiguousarray(equation_indices, dtype=np.int32)
-    exp_arr = np.ascontiguousarray(exponents, dtype=np.int32)
+    eq_count = _int32_argument(equation_count, "equation_count")
+    var_count = _int32_argument(variable_count, "variable_count")
+    eq_idx = _native_integer_array(
+        equation_indices, "equation_indices", np.dtype(np.int32)
+    )
+    exp_arr = _native_integer_array(exponents, "exponents", np.dtype(np.int32))
     c_lo = np.ascontiguousarray(coeff_lower, dtype=np.float64)
     c_hi = np.ascontiguousarray(coeff_upper, dtype=np.float64)
     v_lo = np.ascontiguousarray(value_lower, dtype=np.float64)
@@ -233,32 +239,32 @@ def algebraic_poly_eval_interval(
         if deriv_upper is None
         else np.ascontiguousarray(deriv_upper, dtype=np.float64)
     )
-    out_v_lo = np.empty((equation_count,), dtype=np.float64)
-    out_v_hi = np.empty((equation_count,), dtype=np.float64)
+    out_v_lo = np.empty((eq_count,), dtype=np.float64)
+    out_v_hi = np.empty((eq_count,), dtype=np.float64)
     out_j_lo = (
-        np.empty((equation_count, variable_count), dtype=np.float64)
+        np.empty((eq_count, var_count), dtype=np.float64)
         if compute_jacobian and d_lo is not None
         else None
     )
     out_j_hi = (
-        np.empty((equation_count, variable_count), dtype=np.float64)
+        np.empty((eq_count, var_count), dtype=np.float64)
         if compute_jacobian and d_lo is not None
         else None
     )
     out_h_lo = (
-        np.empty((equation_count, variable_count, variable_count), dtype=np.float64)
+        np.empty((eq_count, var_count, var_count), dtype=np.float64)
         if compute_hessian and d_lo is not None
         else None
     )
     out_h_hi = (
-        np.empty((equation_count, variable_count, variable_count), dtype=np.float64)
+        np.empty((eq_count, var_count, var_count), dtype=np.float64)
         if compute_hessian and d_lo is not None
         else None
     )
     status = int(
         fn(
-            equation_count,
-            variable_count,
+            eq_count,
+            var_count,
             eq_idx.shape[0],
             _data_pointer(eq_idx),
             _data_pointer(exp_arr),
@@ -292,8 +298,11 @@ def algebraic_smale_alpha_cert(
     fn = _resolve_symbol("phx_mc_algebraic_smale_alpha_cert")
     if fn is None:
         return None
-    eq_idx = np.ascontiguousarray(equation_indices, dtype=np.int32)
-    exp_arr = np.ascontiguousarray(exponents, dtype=np.int32)
+    dim = _int32_argument(dimension, "dimension")
+    eq_idx = _native_integer_array(
+        equation_indices, "equation_indices", np.dtype(np.int32)
+    )
+    exp_arr = _native_integer_array(exponents, "exponents", np.dtype(np.int32))
     is_complex_coeff = np.iscomplexobj(coefficients)
     is_complex_point = np.iscomplexobj(point)
     c_re = np.ascontiguousarray(np.real(coefficients), dtype=np.float64)
@@ -317,7 +326,7 @@ def algebraic_smale_alpha_cert(
         out_gammas = np.empty((gamma_capacity,), dtype=np.float64)
         status = int(
             fn(
-                dimension,
+                dim,
                 eq_idx.shape[0],
                 _data_pointer(eq_idx),
                 _data_pointer(exp_arr),
@@ -362,8 +371,11 @@ def algebraic_krawczyk_cert(
     fn = _resolve_symbol("phx_mc_algebraic_krawczyk_cert")
     if fn is None:
         return None
-    eq_idx = np.ascontiguousarray(equation_indices, dtype=np.int32)
-    exp_arr = np.ascontiguousarray(exponents, dtype=np.int32)
+    dim = _int32_argument(dimension, "dimension")
+    eq_idx = _native_integer_array(
+        equation_indices, "equation_indices", np.dtype(np.int32)
+    )
+    exp_arr = _native_integer_array(exponents, "exponents", np.dtype(np.int32))
     coeff = np.ascontiguousarray(coefficients, dtype=np.float64)
     center_ = np.ascontiguousarray(center, dtype=np.float64)
     radius_ = np.ascontiguousarray(radius, dtype=np.float64)
@@ -373,11 +385,11 @@ def algebraic_krawczyk_cert(
         else np.ascontiguousarray(preconditioner, dtype=np.float64)
     )
     decision = _I32(CERT_UNDECIDED)
-    img_lo = np.empty((dimension,), dtype=np.float64)
-    img_hi = np.empty((dimension,), dtype=np.float64)
+    img_lo = np.empty((dim,), dtype=np.float64)
+    img_hi = np.empty((dim,), dtype=np.float64)
     status = int(
         fn(
-            dimension,
+            dim,
             eq_idx.shape[0],
             _data_pointer(eq_idx),
             _data_pointer(exp_arr),
@@ -411,39 +423,112 @@ def algebraic_continuation_tube(
     precond_lower: np.ndarray,
     precond_upper: np.ndarray,
     /,
+    *,
+    center_lower: np.ndarray | None = None,
+    center_upper: np.ndarray | None = None,
+    radius_lower: np.ndarray | None = None,
+    radius_upper: np.ndarray | None = None,
+    weight_lower: np.ndarray | None = None,
+    weight_upper: np.ndarray | None = None,
 ) -> tuple[int, float, float, np.ndarray, np.ndarray] | None:
     """Run directed-interval continuation tube screening natively."""
     fn = _resolve_symbol("phx_mc_algebraic_continuation_tube")
     if fn is None:
         return None
-    eq_idx = np.ascontiguousarray(equation_indices, dtype=np.int32)
-    exp_arr = np.ascontiguousarray(exponents, dtype=np.int32)
+    eq_count = _int32_argument(equation_count, "equation_count")
+    p_col = _int32_argument(param_column, "param_column")
+    eq_idx = _native_integer_array(
+        equation_indices, "equation_indices", np.dtype(np.int32)
+    )
+    exp_arr = _native_integer_array(exponents, "exponents", np.dtype(np.int32))
     c_lo = np.ascontiguousarray(coeff_lower, dtype=np.float64)
     c_hi = np.ascontiguousarray(coeff_upper, dtype=np.float64)
-    u_cols = np.ascontiguousarray(unknown_columns, dtype=np.int32)
+    u_cols = _native_integer_array(unknown_columns, "unknown_columns", np.dtype(np.int32))
     b_lo = np.ascontiguousarray(box_lower, dtype=np.float64)
     b_hi = np.ascontiguousarray(box_upper, dtype=np.float64)
     p_lo = np.ascontiguousarray(precond_lower, dtype=np.float64)
     p_hi = np.ascontiguousarray(precond_upper, dtype=np.float64)
+    enclosure_inputs = (
+        center_lower,
+        center_upper,
+        radius_lower,
+        radius_upper,
+        weight_lower,
+        weight_upper,
+    )
+    has_any = any(item is not None for item in enclosure_inputs)
+    has_all = all(item is not None for item in enclosure_inputs)
+    if has_any and not has_all:
+        raise ValueError(
+            "center_lower, center_upper, radius_lower, radius_upper, weight_lower, "
+            "and weight_upper must be either all provided or all None."
+        )
+    ctr_lo = (
+        None
+        if center_lower is None
+        else np.ascontiguousarray(center_lower, dtype=np.float64)
+    )
+    ctr_hi = (
+        None
+        if center_upper is None
+        else np.ascontiguousarray(center_upper, dtype=np.float64)
+    )
+    rad_lo = (
+        None
+        if radius_lower is None
+        else np.ascontiguousarray(radius_lower, dtype=np.float64)
+    )
+    rad_hi = (
+        None
+        if radius_upper is None
+        else np.ascontiguousarray(radius_upper, dtype=np.float64)
+    )
+    w_lo = (
+        None
+        if weight_lower is None
+        else np.ascontiguousarray(weight_lower, dtype=np.float64)
+    )
+    w_hi = (
+        None
+        if weight_upper is None
+        else np.ascontiguousarray(weight_upper, dtype=np.float64)
+    )
+    if has_all:
+        for name, arr in (
+            ("center_lower", ctr_lo),
+            ("center_upper", ctr_hi),
+            ("radius_lower", rad_lo),
+            ("radius_upper", rad_hi),
+            ("weight_lower", w_lo),
+            ("weight_upper", w_hi),
+        ):
+            if arr is None or arr.shape != (eq_count,):
+                raise ValueError(f"{name} must have shape ({eq_count},).")
     decision = _I32(CERT_UNDECIDED)
     theta_lo = _F64(0.0)
     theta_hi = _F64(float("inf"))
-    img_lo = np.empty((equation_count,), dtype=np.float64)
-    img_hi = np.empty((equation_count,), dtype=np.float64)
+    img_lo = np.empty((eq_count,), dtype=np.float64)
+    img_hi = np.empty((eq_count,), dtype=np.float64)
     status = int(
         fn(
-            equation_count,
+            eq_count,
             eq_idx.shape[0],
             _data_pointer(eq_idx),
             _data_pointer(exp_arr),
             _data_pointer(c_lo),
             _data_pointer(c_hi),
             u_cols.ctypes.data,
-            param_column,
+            p_col,
             param_lower,
             param_upper,
             b_lo.ctypes.data,
             b_hi.ctypes.data,
+            _data_pointer(ctr_lo),
+            _data_pointer(ctr_hi),
+            _data_pointer(rad_lo),
+            _data_pointer(rad_hi),
+            _data_pointer(w_lo),
+            _data_pointer(w_hi),
             p_lo.ctypes.data,
             p_hi.ctypes.data,
             ctypes.byref(decision),
@@ -576,13 +661,21 @@ def exact_integer_snf(
     if start_idx is None:
         return None
 
-    limits_struct = _SnfWorkLimits(*work_limits) if work_limits is not None else None
+    limits_struct = _checked_work_limits(work_limits)
     limits_ptr = 0 if limits_struct is None else ctypes.addressof(limits_struct)
 
     replay_count = -1 if replay is None else len(replay)
     replay_meta_arr = (
         np.ascontiguousarray(
-            [(op[0], op[1], op[2]) for op in replay], dtype=np.int32
+            [
+                (
+                    _int32_argument(op[0], "replay kind"),
+                    _int32_argument(op[1], "replay target"),
+                    _int32_argument(op[2], "replay source"),
+                )
+                for op in replay
+            ],
+            dtype=np.int32,
         ).reshape((-1, 3))
         if replay is not None and replay_count > 0
         else None
@@ -735,7 +828,7 @@ def exact_integer_matmul(
     if start_idx is None:
         return None
 
-    limits_struct = _SnfWorkLimits(*work_limits) if work_limits is not None else None
+    limits_struct = _checked_work_limits(work_limits)
     limits_ptr = 0 if limits_struct is None else ctypes.addressof(limits_struct)
 
     for limbs in _WORD_LIMBS_SEQUENCE[start_idx:]:

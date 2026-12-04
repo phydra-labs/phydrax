@@ -168,6 +168,14 @@ def _ptr(array: np.ndarray, /) -> int:
     return array.ctypes.data if array.size else 0
 
 
+def _require_real(array: Any, name: str, /) -> None:
+    if np.iscomplexobj(array):
+        raise TypeError(f"{name} must be real-valued, not complex.")
+
+
+_CORRESPOND_INITIAL_BUDGET_BYTES = 4 * 1024 * 1024
+
+
 class NativeNiggliOutput(NamedTuple):
     """Native Krivy-Gruber Niggli reduction output."""
 
@@ -232,7 +240,10 @@ def niggli_reduce(
 ) -> NativeNiggliOutput:
     """Run Krivy-Gruber Niggli reduction via the native CPU C ABI."""
     library = _load_library()
+    _require_real(cell_vectors, "cell_vectors")
     vec_c = np.ascontiguousarray(cell_vectors, dtype=np.float64)
+    if vec_c.shape != (3, 3):
+        raise ValueError("cell_vectors must have shape (3, 3).")
     out_transform = np.empty((3, 3), dtype=np.int64)
     out_vectors = np.empty((3, 3), dtype=np.float64)
     out_metric = np.empty((3, 3), dtype=np.float64)
@@ -277,12 +288,28 @@ def enumerate_sublattices(
 ) -> tuple[npt.NDArray[np.int64] | None, int]:
     """Enumerate column-HNF sublattices; returns ``(None, count)`` on capacity overflow."""
     library = _load_library()
-    out_transforms = np.empty((maximum_count, 3, 3), dtype=np.int64)
+    if maximum_count < 0:
+        raise ValueError("maximum_count must be nonnegative.")
+    # Phase 1: query exact count without allocating an unbounded maximum_count buffer.
     out_count = _I64(0)
+    probe_status = ComputeStatus(
+        library["phx_compute_crystal_enumerate_sublattices"](
+            index,
+            0,
+            0,
+            ctypes.byref(out_count),
+        )
+    )
+    if probe_status not in (ComputeStatus.OK, ComputeStatus.CAPACITY_EXCEEDED):
+        _raise_for_call(probe_status, "phx_compute_crystal_enumerate_sublattices")
+    count = out_count.value
+    if count > maximum_count:
+        return None, count
+    out_transforms = np.empty((count, 3, 3), dtype=np.int64)
     status = ComputeStatus(
         library["phx_compute_crystal_enumerate_sublattices"](
             index,
-            maximum_count,
+            count,
             _ptr(out_transforms),
             ctypes.byref(out_count),
         )
@@ -291,8 +318,7 @@ def enumerate_sublattices(
         return None, out_count.value
     if status is not ComputeStatus.OK:
         _raise_for_call(status, "phx_compute_crystal_enumerate_sublattices")
-    count = out_count.value
-    return out_transforms[:count].copy(), count
+    return out_transforms, out_count.value
 
 
 def enumerate_bases(
@@ -306,41 +332,51 @@ def enumerate_bases(
 ) -> NativeEnumerateBasesOutput:
     """Enumerate unimodular integer bases of ``left_vectors`` matching ``right_vectors``."""
     library = _load_library()
+    _require_real(left_vectors, "left_vectors")
+    _require_real(right_vectors, "right_vectors")
     left_c = np.ascontiguousarray(left_vectors, dtype=np.float64)
     right_c = np.ascontiguousarray(right_vectors, dtype=np.float64)
-    cap = max(max_bases, 1)
-    out_matrices = np.empty((cap, 3, 3), dtype=np.int64)
-    out_residuals = np.empty((cap,), dtype=np.float64)
-    out_found = _I64(0)
-    out_lat_vecs = _I64(0)
-    out_checks = _I64(0)
-    out_mask = _U32(0)
-    status = ComputeStatus(
-        library["phx_compute_crystal_enumerate_bases"](
-            _ptr(left_c),
-            _ptr(right_c),
-            lattice_tolerance,
-            max_lattice_vectors,
-            max_basis_checks,
-            max_bases,
-            _ptr(out_matrices),
-            _ptr(out_residuals),
-            ctypes.byref(out_found),
-            ctypes.byref(out_lat_vecs),
-            ctypes.byref(out_checks),
-            ctypes.byref(out_mask),
+    if left_c.shape != (3, 3) or right_c.shape != (3, 3):
+        raise ValueError("left_vectors and right_vectors must have shape (3, 3).")
+    if max_bases < 1:
+        raise ValueError("max_bases must be >= 1.")
+    cap = min(max_bases, 4096)
+    while True:
+        out_matrices = np.empty((cap, 3, 3), dtype=np.int64)
+        out_residuals = np.empty((cap,), dtype=np.float64)
+        out_found = _I64(0)
+        out_lat_vecs = _I64(0)
+        out_checks = _I64(0)
+        out_mask = _U32(0)
+        status = ComputeStatus(
+            library["phx_compute_crystal_enumerate_bases"](
+                _ptr(left_c),
+                _ptr(right_c),
+                lattice_tolerance,
+                max_lattice_vectors,
+                max_basis_checks,
+                cap,
+                _ptr(out_matrices),
+                _ptr(out_residuals),
+                ctypes.byref(out_found),
+                ctypes.byref(out_lat_vecs),
+                ctypes.byref(out_checks),
+                ctypes.byref(out_mask),
+            )
         )
-    )
-    if status is not ComputeStatus.OK:
-        _raise_for_call(status, "phx_compute_crystal_enumerate_bases")
-    found = out_found.value
-    return NativeEnumerateBasesOutput(
-        matrices=out_matrices[:found].copy(),
-        residuals=out_residuals[:found].copy(),
-        lattice_vectors=out_lat_vecs.value,
-        basis_checks=out_checks.value,
-        exhausted_mask=out_mask.value,
-    )
+        if status is not ComputeStatus.OK:
+            _raise_for_call(status, "phx_compute_crystal_enumerate_bases")
+        if out_mask.value == 4 and cap < max_bases:
+            cap = min(max_bases, cap * 2)
+            continue
+        found = out_found.value
+        return NativeEnumerateBasesOutput(
+            matrices=out_matrices[:found].copy(),
+            residuals=out_residuals[:found].copy(),
+            lattice_vectors=out_lat_vecs.value,
+            basis_checks=out_checks.value,
+            exhausted_mask=out_mask.value,
+        )
 
 
 def match_threshold(
@@ -355,13 +391,27 @@ def match_threshold(
 ) -> NativeMatchThresholdOutput:
     """Solve species-preserving periodic threshold linear assignment via LAPJV."""
     library = _load_library()
+    _require_real(vectors, "vectors")
+    _require_real(left_frac, "left_frac")
+    _require_real(right_frac, "right_frac")
+    _require_real(shift, "shift")
     vec_c = np.ascontiguousarray(vectors, dtype=np.float64)
     lf_c = np.ascontiguousarray(left_frac, dtype=np.float64)
     ls_c = np.ascontiguousarray(left_species, dtype=np.int64)
     rf_c = np.ascontiguousarray(right_frac, dtype=np.float64)
     rs_c = np.ascontiguousarray(right_species, dtype=np.int64)
     sh_c = np.ascontiguousarray(shift, dtype=np.float64)
+    if vec_c.shape != (3, 3):
+        raise ValueError("vectors must have shape (3, 3).")
+    if sh_c.shape != (3,):
+        raise ValueError("shift must have shape (3,).")
+    if lf_c.ndim != 2 or lf_c.shape[1] != 3:
+        raise ValueError("left_frac must have shape (n_atoms, 3).")
     n_atoms = lf_c.shape[0]
+    if rf_c.shape != (n_atoms, 3):
+        raise ValueError(f"right_frac must have shape {(n_atoms, 3)}.")
+    if ls_c.shape != (n_atoms,) or rs_c.shape != (n_atoms,):
+        raise ValueError(f"left_species and right_species must have shape {(n_atoms,)}.")
     out_feasible = _U8(0)
     out_unique = _U8(0)
     out_mapping = np.empty((n_atoms,), dtype=np.int64)
@@ -406,8 +456,18 @@ def refine_colors(
     aoff_c = np.ascontiguousarray(adj_offsets, dtype=np.int64)
     anbr_c = np.ascontiguousarray(adj_neighbors, dtype=np.int32)
     ael_c = np.ascontiguousarray(adj_edge_labels, dtype=np.int32)
+    if goff_c.ndim != 1 or goff_c.size < 1:
+        raise ValueError("graph_node_offsets must be a non-empty 1D array.")
+    if labels_c.ndim != 2:
+        raise ValueError(
+            "node_labels must be a 2D array of shape (total_nodes, label_width)."
+        )
     num_graphs = goff_c.size - 1
     total_nodes, label_width = labels_c.shape
+    if aoff_c.shape != (total_nodes + 1,):
+        raise ValueError(f"adj_offsets must have shape {(total_nodes + 1,)}.")
+    if anbr_c.ndim != 1 or ael_c.shape != anbr_c.shape:
+        raise ValueError("adj_neighbors and adj_edge_labels must be matching 1D arrays.")
     out_colors = np.empty((total_nodes,), dtype=np.int32)
     status = ComputeStatus(
         library["phx_compute_crystal_refine_colors"](
@@ -428,7 +488,25 @@ def refine_colors(
 
 
 def _graph_view(buf: CrystalGraphBuffers, /) -> _PhxCrystalGraphView:
+    if buf.node_labels.ndim != 2:
+        raise ValueError(
+            "node_labels must be a 2D array of shape (n_nodes, label_width)."
+        )
     n_nodes, label_width = buf.node_labels.shape
+    if buf.adj_offsets.shape != (n_nodes + 1,):
+        raise ValueError(f"adj_offsets must have shape {(n_nodes + 1,)}.")
+    if (
+        buf.adj_neighbors.ndim != 1
+        or buf.adj_edge_labels.shape != buf.adj_neighbors.shape
+    ):
+        raise ValueError("adj_neighbors and adj_edge_labels must be matching 1D arrays.")
+    if buf.tet_centers.ndim != 1 or buf.tet_signs.shape != buf.tet_centers.shape:
+        raise ValueError("tet_centers and tet_signs must be matching 1D arrays.")
+    if buf.db_signs.ndim != 1 or any(
+        arr.shape != buf.db_signs.shape
+        for arr in (buf.db_a, buf.db_b, buf.db_c, buf.db_d)
+    ):
+        raise ValueError("Double-bond stereo arrays must be matching 1D arrays.")
     return _PhxCrystalGraphView(
         n_nodes=n_nodes,
         label_width=label_width,
@@ -460,36 +538,47 @@ def correspond(
 ) -> NativeCorrespondOutput:
     """Run bounded bitset stereo VF2 isomorphism / automorphism search."""
     library = _load_library()
+    if max_mappings < 1:
+        raise ValueError("max_mappings must be >= 1.")
     src_view = _graph_view(source)
     dst_view = _graph_view(target)
     n_nodes = source.node_labels.shape[0]
-    out_mappings = np.empty((max_mappings, n_nodes), dtype=np.int32)
-    out_num = _I32(0)
-    out_status = _I32(0)
-    out_visited = _I64(0)
-    status = ComputeStatus(
-        library["phx_compute_crystal_correspond"](
-            ctypes.byref(src_view),
-            ctypes.byref(dst_view),
-            fixed_src,
-            fixed_dst,
-            1 if mirror else 0,
-            max_mappings,
-            max_nodes,
-            _ptr(out_mappings),
-            ctypes.byref(out_num),
-            ctypes.byref(out_status),
-            ctypes.byref(out_visited),
+    row_bytes = max(n_nodes * 4, 1)
+    cap = min(
+        max_mappings,
+        max(min(64, max_mappings), _CORRESPOND_INITIAL_BUDGET_BYTES // row_bytes),
+    )
+    while True:
+        out_mappings = np.empty((cap, n_nodes), dtype=np.int32)
+        out_num = _I32(0)
+        out_status = _I32(0)
+        out_visited = _I64(0)
+        status = ComputeStatus(
+            library["phx_compute_crystal_correspond"](
+                ctypes.byref(src_view),
+                ctypes.byref(dst_view),
+                fixed_src,
+                fixed_dst,
+                1 if mirror else 0,
+                cap,
+                max_nodes,
+                _ptr(out_mappings),
+                ctypes.byref(out_num),
+                ctypes.byref(out_status),
+                ctypes.byref(out_visited),
+            )
         )
-    )
-    if status is not ComputeStatus.OK:
-        _raise_for_call(status, "phx_compute_crystal_correspond")
-    num = out_num.value
-    return NativeCorrespondOutput(
-        mappings=out_mappings[:num].copy(),
-        status=out_status.value,
-        nodes_visited=out_visited.value,
-    )
+        if status is not ComputeStatus.OK:
+            _raise_for_call(status, "phx_compute_crystal_correspond")
+        if out_status.value == 2 and cap < max_mappings:
+            cap = min(max_mappings, max(cap + 1, cap * 2))
+            continue
+        num = out_num.value
+        return NativeCorrespondOutput(
+            mappings=out_mappings[:num].copy(),
+            status=out_status.value,
+            nodes_visited=out_visited.value,
+        )
 
 
 def kekule_match(
@@ -509,6 +598,12 @@ def kekule_match(
     o_c = np.ascontiguousarray(bond_orders, dtype=np.int32)
     req_c = np.ascontiguousarray(required_atoms, dtype=np.int32)
     flex_c = np.ascontiguousarray(flexible_mask, dtype=np.uint8)
+    if u_c.ndim != 1 or v_c.shape != u_c.shape or o_c.shape != u_c.shape:
+        raise ValueError("bond_u, bond_v, and bond_orders must be matching 1D arrays.")
+    if req_c.ndim != 1:
+        raise ValueError("required_atoms must be a 1D array.")
+    if flex_c.shape != (n_atoms,):
+        raise ValueError(f"flexible_mask must have shape {(n_atoms,)}.")
     n_bonds = u_c.size
     out_doubled = np.zeros((n_bonds,), dtype=np.uint8)
     out_status = _I32(0)
@@ -545,6 +640,10 @@ def ring_through(
     off_c = np.ascontiguousarray(adj_offsets, dtype=np.int32)
     nbr_c = np.ascontiguousarray(adj_neighbors, dtype=np.int32)
     path_c = np.ascontiguousarray(path, dtype=np.int32)
+    if off_c.shape != (n_atoms + 1,):
+        raise ValueError(f"adj_offsets must have shape {(n_atoms + 1,)}.")
+    if nbr_c.ndim != 1 or path_c.ndim != 1:
+        raise ValueError("adj_neighbors and path must be 1D arrays.")
     out_size = _I32(0)
     status = ComputeStatus(
         library["phx_compute_crystal_ring_through"](
@@ -573,28 +672,39 @@ def close_affine_group(
     library = _load_library()
     rot_c = np.ascontiguousarray(gen_rotations, dtype=np.int64)
     tr_c = np.ascontiguousarray(gen_trans_num, dtype=np.int64)
+    if rot_c.ndim != 3 or rot_c.shape[1:] != (3, 3):
+        raise ValueError("gen_rotations must have shape (n_generators, 3, 3).")
     n_gen = rot_c.shape[0]
-    out_rot = np.empty((maximum_order, 3, 3), dtype=np.int64)
-    out_tr = np.empty((maximum_order, 3), dtype=np.int64)
-    out_order = _I32(0)
-    status = ComputeStatus(
-        library["phx_compute_crystal_close_affine_group"](
-            n_gen,
-            common_denom,
-            _ptr(rot_c),
-            _ptr(tr_c),
-            maximum_order,
-            _ptr(out_rot),
-            _ptr(out_tr),
-            ctypes.byref(out_order),
+    if tr_c.shape != (n_gen, 3):
+        raise ValueError(f"gen_trans_num must have shape {(n_gen, 3)}.")
+    if maximum_order < 1:
+        raise ValueError("maximum_order must be >= 1.")
+    cap = min(maximum_order, 1024)
+    while True:
+        out_rot = np.empty((cap, 3, 3), dtype=np.int64)
+        out_tr = np.empty((cap, 3), dtype=np.int64)
+        out_order = _I32(0)
+        status = ComputeStatus(
+            library["phx_compute_crystal_close_affine_group"](
+                n_gen,
+                common_denom,
+                _ptr(rot_c),
+                _ptr(tr_c),
+                cap,
+                _ptr(out_rot),
+                _ptr(out_tr),
+                ctypes.byref(out_order),
+            )
         )
-    )
-    if status in (ComputeStatus.CAPACITY_EXCEEDED, ComputeStatus.INDEX_RANGE_ERROR):
-        return None, None, status
-    if status is not ComputeStatus.OK:
-        _raise_for_call(status, "phx_compute_crystal_close_affine_group")
-    order = out_order.value
-    return out_rot[:order].copy(), out_tr[:order].copy(), status
+        if status is ComputeStatus.CAPACITY_EXCEEDED and cap < maximum_order:
+            cap = min(maximum_order, cap * 2)
+            continue
+        if status in (ComputeStatus.CAPACITY_EXCEEDED, ComputeStatus.INDEX_RANGE_ERROR):
+            return None, None, status
+        if status is not ComputeStatus.OK:
+            _raise_for_call(status, "phx_compute_crystal_close_affine_group")
+        order = out_order.value
+        return out_rot[:order].copy(), out_tr[:order].copy(), status
 
 
 def wyckoff_stabilizer(
@@ -611,7 +721,15 @@ def wyckoff_stabilizer(
     tr_c = np.ascontiguousarray(op_trans_num, dtype=np.int64)
     pt_c = np.ascontiguousarray(point_num, dtype=np.int64)
     dirs_c = np.ascontiguousarray(dirs, dtype=np.int64)
+    if rot_c.ndim != 3 or rot_c.shape[1:] != (3, 3):
+        raise ValueError("op_rotations must have shape (n_ops, 3, 3).")
     n_ops = rot_c.shape[0]
+    if tr_c.shape != (n_ops, 3):
+        raise ValueError(f"op_trans_num must have shape {(n_ops, 3)}.")
+    if pt_c.shape != (3,):
+        raise ValueError("point_num must have shape (3,).")
+    if dirs_c.ndim != 2 or dirs_c.shape[1] != 3:
+        raise ValueError("dirs must have shape (n_dirs, 3).")
     n_dirs = dirs_c.shape[0]
     out_idx = np.empty((n_ops,), dtype=np.int32)
     out_shifts = np.empty((n_ops, 3), dtype=np.int64)
@@ -650,7 +768,13 @@ def wyckoff_cosets(
     rot_c = np.ascontiguousarray(op_rotations, dtype=np.int64)
     tr_c = np.ascontiguousarray(op_trans_num, dtype=np.int64)
     st_c = np.ascontiguousarray(stab_indices, dtype=np.int32)
+    if rot_c.ndim != 3 or rot_c.shape[1:] != (3, 3):
+        raise ValueError("op_rotations must have shape (n_ops, 3, 3).")
     n_ops = rot_c.shape[0]
+    if tr_c.shape != (n_ops, 3):
+        raise ValueError(f"op_trans_num must have shape {(n_ops, 3)}.")
+    if st_c.ndim != 1:
+        raise ValueError("stab_indices must be a 1D array.")
     out_reps = np.empty((n_ops,), dtype=np.int32)
     out_count = _I32(0)
     status = ComputeStatus(

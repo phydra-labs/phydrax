@@ -38,7 +38,7 @@ from hashlib import sha256
 from heapq import heapify, heappop, heappush
 from math import isqrt, sqrt
 from numbers import Integral
-from typing import assert_never, final, Literal, TYPE_CHECKING, TypeAlias
+from typing import assert_never, final, Literal, NoReturn, TYPE_CHECKING, TypeAlias
 
 import equinox as eqx
 import jax
@@ -969,10 +969,10 @@ def _nested_dissection(
                         f"separator of {separator.size} vertices exceeds "
                         f"separator_capacity {separator_capacity}."
                     )
-                result.separator_sizes.append(int(separator.size))
+                result.separator_sizes.append(separator.size)
                 stack.extend(((True, separator), (False, second), (False, first)))
                 continue
-        result.leaf_sizes.append(int(vertices.size))
+        result.leaf_sizes.append(vertices.size)
         result.order.append(_induced_minimum_degree(vertices, graph, meter))
     return result
 
@@ -994,6 +994,19 @@ def _host_coordinates(
     return points, sha256(payload).hexdigest()
 
 
+def _refuse_native_work(
+    meter: _WorkMeter,
+    work: int,
+    work_limit: int | None,
+    /,
+) -> NoReturn:
+    meter.add(work)
+    raise LinearCapabilityError(
+        "Sparse ordering refused before completion: ordering_work requires "
+        f"more than limit {work_limit} (completed {meter.total})."
+    )
+
+
 def _native_order_pattern(
     size: int,
     indices: np.ndarray,
@@ -1009,13 +1022,13 @@ def _native_order_pattern(
         case "reverse-cuthill-mckee":
             native = sparse_rcm(size, indptr, indices, work_limit=work_limit)
             if native.refusal is SparseOrderingRefusal.WORK:
-                meter.add(native.work)
+                _refuse_native_work(meter, native.work, work_limit)
             meter.add(native.work)
             return native.permutation, None
         case "approximate-minimum-degree":
             native = sparse_amd(size, indptr, indices, work_limit=work_limit)
             if native.refusal is SparseOrderingRefusal.WORK:
-                meter.add(native.work)
+                _refuse_native_work(meter, native.work, work_limit)
             meter.add(native.work)
             return native.permutation, None
         case "nested-dissection":
@@ -1035,7 +1048,7 @@ def _native_order_pattern(
                 work_limit=work_limit,
             )
             if native.refusal is SparseOrderingRefusal.WORK:
-                meter.add(native.work)
+                _refuse_native_work(meter, native.work, work_limit)
             if native.refusal is SparseOrderingRefusal.SEPARATOR:
                 raise LinearCapabilityError(
                     "Sparse ordering refused before completion: nested-dissection "

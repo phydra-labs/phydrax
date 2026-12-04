@@ -418,23 +418,6 @@ def pack_host_events(
     event_ids = np.zeros((event_capacity,), dtype=np.int64)
     subevent_ids = np.zeros((event_capacity,), dtype=np.int32)
     event_active = np.zeros((event_capacity,), dtype=np.bool_)
-    particle_ids = np.zeros((event_capacity, particle_capacity), dtype=np.int64)
-    pdg_ids = np.zeros((event_capacity, particle_capacity), dtype=np.int32)
-    roles = np.zeros((event_capacity, particle_capacity), dtype=np.int32)
-    provider_status = np.zeros((event_capacity, particle_capacity), dtype=np.int32)
-    momenta = np.zeros((event_capacity, particle_capacity, 4), dtype=np.float64)
-    rest_energies = np.zeros((event_capacity, particle_capacity), dtype=np.float64)
-    particle_active = np.zeros((event_capacity, particle_capacity), dtype=np.bool_)
-    mother_indices = np.full((event_capacity, particle_capacity, 2), -1, dtype=np.int32)
-    production_vertex_indices = np.full(
-        (event_capacity, particle_capacity), -1, dtype=np.int32
-    )
-    end_vertex_indices = np.full((event_capacity, particle_capacity), -1, dtype=np.int32)
-    color_flow = np.zeros((event_capacity, particle_capacity, 2), dtype=np.int32)
-    vertices = np.zeros((event_capacity, vertex_capacity, 4), dtype=np.float64)
-    vertex_ids = np.zeros((event_capacity, vertex_capacity), dtype=np.int64)
-    vertex_active = np.zeros((event_capacity, vertex_capacity), dtype=np.bool_)
-    overflow = np.zeros((event_capacity,), dtype=np.bool_)
     weight_values = np.zeros((event_capacity, len(layout)), dtype=np.float64)
     statuses: list[EventPackingStatus] = []
     attribute_loss_count = 0
@@ -549,6 +532,27 @@ def pack_host_events(
             for i in range(len(admitted_source_records))
         )
     else:
+        particle_ids = np.zeros((event_capacity, particle_capacity), dtype=np.int64)
+        pdg_ids = np.zeros((event_capacity, particle_capacity), dtype=np.int32)
+        roles = np.zeros((event_capacity, particle_capacity), dtype=np.int32)
+        provider_status = np.zeros((event_capacity, particle_capacity), dtype=np.int32)
+        momenta = np.zeros((event_capacity, particle_capacity, 4), dtype=np.float64)
+        rest_energies = np.zeros((event_capacity, particle_capacity), dtype=np.float64)
+        particle_active = np.zeros((event_capacity, particle_capacity), dtype=np.bool_)
+        mother_indices = np.full(
+            (event_capacity, particle_capacity, 2), -1, dtype=np.int32
+        )
+        production_vertex_indices = np.full(
+            (event_capacity, particle_capacity), -1, dtype=np.int32
+        )
+        end_vertex_indices = np.full(
+            (event_capacity, particle_capacity), -1, dtype=np.int32
+        )
+        color_flow = np.zeros((event_capacity, particle_capacity, 2), dtype=np.int32)
+        vertices = np.zeros((event_capacity, vertex_capacity, 4), dtype=np.float64)
+        vertex_ids = np.zeros((event_capacity, vertex_capacity), dtype=np.int64)
+        vertex_active = np.zeros((event_capacity, vertex_capacity), dtype=np.bool_)
+        overflow = np.zeros((event_capacity,), dtype=np.bool_)
         for event_slot, record in enumerate(admitted_source_records):
             event_ids[event_slot] = record.event_id
             subevent_ids[event_slot] = record.subevent_id

@@ -16,6 +16,7 @@
 #include "phx_geom_base.h"
 #include "phx_mesh_wave2.h"
 #include "rounding.hpp"
+#include "wide_integer.hpp"
 
 namespace phx::mc::implicit_disc {
 
@@ -84,6 +85,7 @@ struct BigInt {
 
   uint64_t extract_shifted_u64(int64_t shift) const noexcept {
     if (limbs.empty()) return 0;
+    if (shift <= -64) return 0;
     if (shift <= 0) {
       return limbs[0] << static_cast<int>(-shift);
     }
@@ -117,15 +119,13 @@ struct BigInt {
                                        const std::vector<uint64_t>& b) {
     const std::size_t n = std::max(a.size(), b.size());
     std::vector<uint64_t> out(n, 0);
-    unsigned __int128 carry = 0;
+    uint64_t carry = 0;
     for (std::size_t i = 0; i < n; ++i) {
-      const unsigned __int128 av = i < a.size() ? a[i] : 0;
-      const unsigned __int128 bv = i < b.size() ? b[i] : 0;
-      const unsigned __int128 s = av + bv + carry;
-      out[i] = static_cast<uint64_t>(s);
-      carry = s >> 64;
+      const uint64_t av = i < a.size() ? a[i] : 0;
+      const uint64_t bv = i < b.size() ? b[i] : 0;
+      out[i] = phx::mc::add_with_carry(av, bv, carry);
     }
-    if (carry != 0) out.push_back(static_cast<uint64_t>(carry));
+    if (carry != 0) out.push_back(carry);
     return out;
   }
 
@@ -135,16 +135,14 @@ struct BigInt {
     std::vector<uint64_t> out(a.size(), 0);
     uint64_t borrow = 0;
     for (std::size_t i = 0; i < a.size(); ++i) {
+      const uint64_t av = a[i];
       const uint64_t bv = i < b.size() ? b[i] : 0;
-      const unsigned __int128 subtrahend = static_cast<unsigned __int128>(bv) + borrow;
-      if (a[i] >= subtrahend) {
-        out[i] = static_cast<uint64_t>(a[i] - subtrahend);
-        borrow = 0;
-      } else {
-        out[i] =
-            static_cast<uint64_t>((static_cast<unsigned __int128>(1) << 64) + a[i] - subtrahend);
-        borrow = 1;
-      }
+      const uint64_t diff1 = av - bv;
+      const uint64_t borrow1 = av < bv ? 1ULL : 0ULL;
+      const uint64_t diff2 = diff1 - borrow;
+      const uint64_t borrow2 = diff1 < borrow ? 1ULL : 0ULL;
+      out[i] = diff2;
+      borrow = borrow1 | borrow2;
     }
     return out;
   }
@@ -181,14 +179,14 @@ struct BigInt {
     r.neg = neg != o.neg;
     r.limbs.assign(limbs.size() + o.limbs.size(), 0);
     for (std::size_t i = 0; i < limbs.size(); ++i) {
-      unsigned __int128 carry = 0;
+      uint64_t carry = 0;
       for (std::size_t j = 0; j < o.limbs.size(); ++j) {
-        const unsigned __int128 prod =
-            static_cast<unsigned __int128>(limbs[i]) * o.limbs[j] + r.limbs[i + j] + carry;
-        r.limbs[i + j] = static_cast<uint64_t>(prod);
-        carry = prod >> 64;
+        uint64_t high = 0;
+        r.limbs[i + j] =
+            phx::mc::multiply_accumulate(limbs[i], o.limbs[j], r.limbs[i + j], carry, high);
+        carry = high;
       }
-      r.limbs[i + o.limbs.size()] += static_cast<uint64_t>(carry);
+      r.limbs[i + o.limbs.size()] += carry;
     }
     r.trim();
     return r;

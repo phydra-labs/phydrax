@@ -3,6 +3,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 #include "check.hpp"
@@ -199,10 +200,61 @@ void test_curved_surface_embedding_and_ambiguous_fold() {
   PHX_CHECK(pts[2] == 1 && status[2] == PHX_MC_MAPPED_UNRESOLVED);
 }
 
+void test_pyramid_reference_and_large_parallelism_chunk() {
+  // Identity 3D pyramid map x=u, y=v, z=w with query inside pyramid near base z = 2^-1074.
+  const double item_min[3] = {-0.1, -0.1, -0.1};
+  const double item_max[3] = {1.1, 1.1, 1.1};
+  const int64_t left[1] = {-1};
+  const int64_t right[1] = {-1};
+  const int64_t leaf_id[1] = {0};
+  const int64_t leaf_items[1] = {0};
+  phx_mc_bvh_tree_view tree{};
+  tree.node_count = 1;
+  tree.leaf_count = 1;
+  tree.leaf_width = 1;
+  tree.item_count = 1;
+  tree.node_min = item_min;
+  tree.node_max = item_max;
+  tree.left = left;
+  tree.right = right;
+  tree.leaf = leaf_id;
+  tree.leaf_items = leaf_items;
+  tree.item_min = item_min;
+  tree.item_max = item_max;
+
+  const int64_t toff[4] = {0, 1, 2, 3};
+  const int32_t texp[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+  const double tcoef[3] = {1.0, 1.0, 1.0};
+  const double queries[3] = {0.5, 0.5, std::numeric_limits<double>::denorm_min()};
+
+  phx_mc_mapped_locate_request req{};
+  req.tree = &tree;
+  req.ref_dim = 3;
+  req.ambient_dim = 3;
+  req.cell_kind = PHX_MC_MAPPED_PYRAMID;
+  req.cell_count = 1;
+  req.term_offsets = toff;
+  req.term_exponents = texp;
+  req.term_coeffs = tcoef;
+  req.query_count = 1;
+  req.query_points = queries;
+  req.residual_tolerance = 1e-12;
+  req.reference_tolerance = 1e-12;
+  req.parameter_resolution = 1e-12;
+  req.max_subdivisions = 64;
+  // Would overflow int32_t if multiplied by 4 without widening to int64_t.
+  req.parallelism = (std::numeric_limits<int32_t>::max() / 2) + 1;
+
+  phx_mc_mapped_locate_output out{};
+  PHX_CHECK(phx_mc_mapped_locate_polynomial(&req, &out) == PHX_MC_OK);
+  PHX_CHECK(out.pair_count == 1);
+}
+
 }  // namespace
 
 int main() {
   test_curved_quad_locate_and_jacobian();
   test_curved_surface_embedding_and_ambiguous_fold();
+  test_pyramid_reference_and_large_parallelism_chunk();
   return phx::mc::test::finish("test_mapped_locator");
 }

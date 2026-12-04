@@ -21,6 +21,7 @@ from ._runtime import (
     compute_available,
     ComputeLibrary,
     ComputeStatus,
+    ComputeUnavailableError,
     register_signatures,
 )
 
@@ -132,29 +133,14 @@ _CONTRACTION_SIGNATURES: dict[str, tuple[Any, tuple[Any, ...]]] = {
 register_signatures(_CONTRACTION_SIGNATURES)
 
 
-def _fn(library: ComputeLibrary, name: str, /) -> Any:
-    """Resolve a contraction/PGM C ABI symbol, lazily binding if needed."""
-    functions: Any = library._functions
-    existing = functions.get(name)
-    if existing is not None:
-        return existing
-    restype, argtypes = _CONTRACTION_SIGNATURES[name]
-    function: Any = library._library[name]
-    function.restype = restype
-    function.argtypes = argtypes
-    functions[name] = function
-    return function
-
-
 def contraction_compute_available() -> bool:
     """Whether the native compute library exports contraction and PGM symbols."""
     if not compute_available():
         return False
     library = _load_library()
-    # ctypes reports an unresolved C symbol only as AttributeError.
     try:
-        _fn(library, "phx_compute_ein_greedy_ssa")
-    except AttributeError:
+        _ = library["phx_compute_ein_greedy_ssa"]
+    except ComputeUnavailableError:
         return False
     return True
 
@@ -181,7 +167,7 @@ def ein_greedy_ssa(
     ssa_l = np.empty((steps,), dtype=np.int32)
     ssa_r = np.empty((steps,), dtype=np.int32)
 
-    raw_status = _fn(library, "phx_compute_ein_greedy_ssa")(
+    raw_status = library["phx_compute_ein_greedy_ssa"](
         num_inputs,
         sz_c.shape[0],
         _ptr(sz_c),
@@ -219,7 +205,7 @@ def ein_optimal_dp(
     ssa_r = np.empty((steps,), dtype=np.int32)
     out_flops = _I64(0)
 
-    raw_status = _fn(library, "phx_compute_ein_optimal_dp")(
+    raw_status = library["phx_compute_ein_optimal_dp"](
         num_inputs,
         sz_c.shape[0],
         _ptr(sz_c),
@@ -265,7 +251,7 @@ def tn_hypergraph_path(
     log10_flops = _F64(0.0)
     log2_peak = _F64(0.0)
 
-    raw_status = _fn(library, "phx_compute_tn_hypergraph_path")(
+    raw_status = library["phx_compute_tn_hypergraph_path"](
         num_inputs,
         sz_c.shape[0],
         _ptr(sz_c),
@@ -319,7 +305,7 @@ def tn_auto_slice(
     out_slices = _I64(0)
     out_overhead = _F64(1.0)
 
-    status = _fn(library, "phx_compute_tn_auto_slice")(
+    status = library["phx_compute_tn_auto_slice"](
         num_inputs,
         sz_c.shape[0],
         _ptr(sz_c),
@@ -372,54 +358,14 @@ def _unpack_csr_tuples(
     return tuple(out)
 
 
-def pgm_elimination_order(
+def _copy_pgm_elimination_result(
+    library: ComputeLibrary,
+    handle: _P,
     num_vars: int,
-    factor_offsets: npt.NDArray[np.int64],
-    factor_vars: npt.NDArray[np.int32],
-    cardinalities: npt.NDArray[np.int64],
+    summary: _PgmElimSummary,
     *,
-    ordering_mode: int,
-    given_order: npt.NDArray[np.int32] | None = None,
-    preserve_multiplicity: bool = False,
-    build_junction_tree: bool = False,
-) -> tuple[ComputeStatus, PgmEliminationOutput | None]:
-    """Compute PGM elimination order, induced scopes, and optional junction tree."""
-    library = _load_library()
-    fo_c = np.ascontiguousarray(factor_offsets, dtype=np.int64)
-    fv_c = np.ascontiguousarray(factor_vars, dtype=np.int32)
-    cards_c = np.ascontiguousarray(cardinalities, dtype=np.int64)
-    given_c = (
-        None
-        if given_order is None
-        else np.ascontiguousarray(given_order, dtype=np.int32)
-    )
-
-    num_factors = max(0, fo_c.shape[0] - 1)
-    summary = _PgmElimSummary()
-    handle = _P(0)
-    raw_status = _fn(library, "phx_compute_pgm_elimination_order")(
-        num_vars,
-        num_factors,
-        _ptr(fo_c),
-        _ptr(fv_c),
-        _ptr(cards_c),
-        ordering_mode,
-        0 if given_c is None else _ptr(given_c),
-        1 if preserve_multiplicity else 0,
-        1 if build_junction_tree else 0,
-        ctypes.byref(summary),
-        ctypes.byref(handle),
-    )
-    status = ComputeStatus(raw_status)
-    if status in (ComputeStatus.RANGE_ERROR, ComputeStatus.INVALID_INPUT):
-        if handle.value:
-            _fn(library, "phx_compute_pgm_elimination_free")(handle)
-        return status, None
-    if status is not ComputeStatus.OK:
-        if handle.value:
-            _fn(library, "phx_compute_pgm_elimination_free")(handle)
-        _raise_for_call(raw_status, "pgm_elimination_order")
-
+    build_junction_tree: bool,
+) -> PgmEliminationOutput:
     try:
         order_arr = np.empty((num_vars,), dtype=np.int32)
         ind_off = np.empty((num_vars + 1,), dtype=np.int64)
@@ -450,7 +396,7 @@ def pgm_elimination_order(
             else None
         )
 
-        copy_status = _fn(library, "phx_compute_pgm_elimination_copy")(
+        copy_status = library["phx_compute_pgm_elimination_copy"](
             handle,
             _ptr(order_arr),
             ind_off.ctypes.data,
@@ -464,7 +410,7 @@ def pgm_elimination_order(
         _raise_for_call(copy_status, "pgm_elimination_copy")
     finally:
         if handle.value:
-            _fn(library, "phx_compute_pgm_elimination_free")(handle)
+            library["phx_compute_pgm_elimination_free"](handle)
 
     cliques = (
         _unpack_csr_tuples(clq_off, clq_vars)
@@ -477,7 +423,7 @@ def pgm_elimination_order(
         else ()
     )
     parents = () if parents_arr is None else tuple(int(v) for v in parents_arr)
-    return status, PgmEliminationOutput(
+    return PgmEliminationOutput(
         order=tuple(int(v) for v in order_arr),
         induced_scopes=_unpack_csr_tuples(ind_off, ind_vars),
         treewidth=summary.treewidth,
@@ -485,6 +431,61 @@ def pgm_elimination_order(
         cliques=cliques,
         separators=separators,
         parents=parents,
+    )
+
+
+def pgm_elimination_order(
+    num_vars: int,
+    factor_offsets: npt.NDArray[np.int64],
+    factor_vars: npt.NDArray[np.int32],
+    cardinalities: npt.NDArray[np.int64],
+    *,
+    ordering_mode: int,
+    given_order: npt.NDArray[np.int32] | None = None,
+    preserve_multiplicity: bool = False,
+    build_junction_tree: bool = False,
+) -> tuple[ComputeStatus, PgmEliminationOutput | None]:
+    """Compute PGM elimination order, induced scopes, and optional junction tree."""
+    library = _load_library()
+    fo_c = np.ascontiguousarray(factor_offsets, dtype=np.int64)
+    fv_c = np.ascontiguousarray(factor_vars, dtype=np.int32)
+    cards_c = np.ascontiguousarray(cardinalities, dtype=np.int64)
+    given_c = (
+        None if given_order is None else np.ascontiguousarray(given_order, dtype=np.int32)
+    )
+
+    num_factors = max(0, fo_c.shape[0] - 1)
+    summary = _PgmElimSummary()
+    handle = _P(0)
+    raw_status = library["phx_compute_pgm_elimination_order"](
+        num_vars,
+        num_factors,
+        _ptr(fo_c),
+        _ptr(fv_c),
+        _ptr(cards_c),
+        ordering_mode,
+        0 if given_c is None else _ptr(given_c),
+        1 if preserve_multiplicity else 0,
+        1 if build_junction_tree else 0,
+        ctypes.byref(summary),
+        ctypes.byref(handle),
+    )
+    status = ComputeStatus(raw_status)
+    if status in (ComputeStatus.RANGE_ERROR, ComputeStatus.INVALID_INPUT):
+        if handle.value:
+            library["phx_compute_pgm_elimination_free"](handle)
+        return status, None
+    if status is not ComputeStatus.OK:
+        if handle.value:
+            library["phx_compute_pgm_elimination_free"](handle)
+        _raise_for_call(raw_status, "pgm_elimination_order")
+
+    return status, _copy_pgm_elimination_result(
+        library,
+        handle,
+        num_vars,
+        summary,
+        build_junction_tree=build_junction_tree,
     )
 
 
@@ -506,7 +507,7 @@ def pgm_junction_tree(
     summary = _PgmElimSummary()
     handle = _P(0)
 
-    raw_status = _fn(library, "phx_compute_pgm_junction_tree")(
+    raw_status = library["phx_compute_pgm_junction_tree"](
         num_vars,
         num_scopes,
         _ptr(so_c),
@@ -517,11 +518,11 @@ def pgm_junction_tree(
     status = ComputeStatus(raw_status)
     if status is ComputeStatus.INVALID_INPUT:
         if handle.value:
-            _fn(library, "phx_compute_pgm_elimination_free")(handle)
+            library["phx_compute_pgm_elimination_free"](handle)
         return status, (), (), ()
     if status is not ComputeStatus.OK:
         if handle.value:
-            _fn(library, "phx_compute_pgm_elimination_free")(handle)
+            library["phx_compute_pgm_elimination_free"](handle)
         _raise_for_call(raw_status, "pgm_junction_tree")
 
     try:
@@ -531,7 +532,7 @@ def pgm_junction_tree(
         sep_vars = np.empty((summary.total_separator_entries,), dtype=np.int32)
         parents_arr = np.empty((summary.clique_count,), dtype=np.int32)
 
-        copy_status = _fn(library, "phx_compute_pgm_elimination_copy")(
+        copy_status = library["phx_compute_pgm_elimination_copy"](
             handle,
             0,
             0,
@@ -545,7 +546,7 @@ def pgm_junction_tree(
         _raise_for_call(copy_status, "pgm_junction_tree_copy")
     finally:
         if handle.value:
-            _fn(library, "phx_compute_pgm_elimination_free")(handle)
+            library["phx_compute_pgm_elimination_free"](handle)
 
     return (
         status,

@@ -37,14 +37,14 @@ toolchains. The five execution platform extras (`cpu`, `cuda13`, `metal`,
 | Group | Extra | Packages | Scope |
 | --- | --- | --- | --- |
 | **Platforms (9)** | `cpu` | `jax[cpu]` | Explicit CPU JAX dependency |
-| | `cuda13` | `jax[cuda13]` (Linux), `jax` (Windows), `jaxlib==0.12.0`, `phydrax-cuda-major==13.*`, `phydrax-cuda13==0.2.2`, `phydrax-cuda13-pjrt==0.2.2` (Windows) | NVIDIA CUDA 13 runtime and cuDSS/AmgX/QUDA/`cusparse_precond` companion |
+| | `cuda13` | `jax[cuda13]` (Linux), `jax` (Windows), `jaxlib==0.12.0`, `phydrax-cuda-major==13.*`, `phydrax-cuda13==0.2.2`, `phydrax-cuda13-pjrt==0.2.2` (Windows) | NVIDIA CUDA 13 runtime and cuDSS/AmgX/QUDA companion (optional `cusparse_precond` explicit component build) |
 | | `cuda13-tensor` | `phydrax-cuda-major==13.*`, `cutensor-cu13==2.8.1`, `cutensornet-cu13==2.14.0` (Linux) | Prepared cuTENSOR (Linux/Windows) and cuTensorNet (Linux) contractions |
 | | `metal` | `phydrax-metal==0.2.2` | Apple Silicon MPS companion |
 | | `rocm10` | `jax==0.12.0`, `jaxlib==0.12.0`, `jax-rocm10-plugin==0.12.0` | AMD ROCm 10 JAX plugin (system ROCm 10.1 or optional local wheelhouse) |
 | | `tpu` | `jax[tpu]==0.12.0` | Cloud TPU upstream runtime |
 | | `meshcore` | `phydrax-meshcore==0.2.2` | Native CAD, meshing, algebraic certification, and file-interchange codec companion |
 | | `compute` | `phydrax-compute==0.2.2` | Native C++20 CPU compute kernels, runtime SciPy LP64 BLAS/LAPACK dispatch, and CPU XLA FFI |
-| | `libcint` | `phydrax-libcint==0.2.2` | Native CPU molecular Gaussian integrals, scalar ECP, and 1st/2nd nuclear derivatives via BSD-2-Clause `libcint` |
+| | `libcint` | `phydrax-libcint==0.2.2` | Native CPU molecular Gaussian integrals, scalar ECP, and 1st/2nd nuclear derivatives dynamically binding an external BSD-2-Clause `libcint` |
 | **Domain bundles (10)** | `atomistic` | `ase`, `MDAnalysis`, `openmm`, `ParmEd`, `backports-zstd` (`<3.14`) | Atomistic ecosystem adapters and `zstd` structure-store compression |
 | | `chemistry` | `pyscf`, `qcelemental`, `qcengine` | PySCF, QCSchema, and QCEngine quantum-chemistry interchange |
 | | `energy` | `helics`, `opendssdirect.py` | HELICS co-simulation and OpenDSS distribution-network bridge (FMI 2.0 is native) |
@@ -173,7 +173,8 @@ homology, and host ML tree/clustering kernels while preserving identical
 scientific contracts and deterministic pure-Python/JAX fallbacks when absent.
 
 For local development, set `PHYDRAX_COMPUTE_LIBRARY` to the absolute path of a
-built `libphydrax_compute.{so,dylib,dll}` before first use.
+built `libphydrax_compute.{so,dylib}` (Linux/macOS) or `phydrax_compute.dll`
+(Windows) before first use.
 
 ## Native CPU molecular integrals (`libcint`)
 
@@ -184,17 +185,23 @@ execution:
 pip install "phydrax[libcint]"
 ```
 
-This selects `phydrax-libcint==0.2.2`, which pairs Phydrax's plain C ABI and CPU
-XLA FFI wrapper with BSD-2-Clause `libcint` for CPU FP64 molecular Gaussian
-integrals (direct Schwarz-screened J/K, dense 4-index ERI, and 3c2e/2c2e
-density fitting), scalar ECP integrals (`LibcintECPProvider`), and analytic
-first and second nuclear derivatives. Explicit selection happens through
-`LibcintIntegralPlan` and `LibcintECPProvider` in
+This selects `phydrax-libcint==0.2.2`, which provides Phydrax's plain C ABI and
+CPU XLA FFI wrapper and dynamically binds an externally provided BSD-2-Clause
+`libcint` shared library at runtime (it does not statically bundle `libcint`)
+for CPU FP64 molecular Gaussian integrals (direct Schwarz-screened J/K, dense
+4-index ERI, and 3c2e/2c2e density fitting), scalar ECP integrals
+(`LibcintECPProvider`), and analytic first and second nuclear derivatives. The
+runtime loader auto-discovers an external `libcint` library from an installed
+`pyscf` (`phydrax[chemistry]`) package, a system `libcint` installation, or an
+explicit `PHYDRAX_LIBCINT_LIBRARY` override, with an optional sibling `libcgto`
+shared library for ECP evaluation where required. Explicit selection happens
+through `LibcintIntegralPlan` and `LibcintECPProvider` in
 `phydrax.operators.quantum.gaussian`; installing the companion never changes the
 native JAX default.
 
 For local development, set `PHYDRAX_LIBCINT_LIBRARY` to the absolute path of a
-built `libphydrax_libcint.{so,dylib,dll}` before first use.
+built `libphydrax_libcint.{so,dylib}` (Linux/macOS), `phydrax_libcint.dll`
+(Windows), or raw `libcint` shared library before first use.
 
 ## Optional runtime-only external solver extras
 
@@ -451,7 +458,7 @@ companion `phydrax-cuda13==0.2.2`:
 | cuDSS sparse LDLᵀ | Included |
 | AmgX algebraic multigrid | Included |
 | QUDA lattice kernels | Included |
-| `cusparse_precond` sparse ILU(0)/IC(0)/SpSV | Included |
+| `cusparse_precond` sparse ILU(0)/IC(0)/SpSV | Optional (explicit component build) |
 
 Release companions contain CUDA 13 SASS for sm 8.0, 8.6, 8.9, 9.0, 10.0,
 and 12.0, plus PTX 12.0.

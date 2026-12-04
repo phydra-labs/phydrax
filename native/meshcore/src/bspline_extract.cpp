@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 #include "capi_guard.hpp"
@@ -19,84 +20,57 @@ namespace {
 using phx::mc::geometry::next_down;
 using phx::mc::geometry::next_up;
 
-// Count occurrences of knot value in sorted array.
-int64_t count_knot_f64(const std::vector<double>& knots, double value) noexcept {
-  int64_t c = 0;
-  for (double k : knots) {
-    if (k == value) ++c;
+// In-place single Boehm knot insertion into a compact local window.
+// `knot_offset` maps a local row index `i_val` to its local knot index `i_val + knot_offset`.
+void insert_knot_window_f64(double* vals, int64_t& val_count, int64_t width, double* knots,
+                            int64_t& knot_count, int32_t degree, double knot, int64_t span_loc,
+                            int64_t first_val, int64_t last_val, int64_t knot_offset) noexcept {
+  const std::size_t w = static_cast<std::size_t>(width);
+  const int64_t tail_rows = val_count - (last_val - 1);
+  if (tail_rows > 0) {
+    std::memmove(vals + static_cast<std::size_t>(last_val) * w,
+                 vals + static_cast<std::size_t>(last_val - 1) * w,
+                 static_cast<std::size_t>(tail_rows) * w * sizeof(double));
   }
-  return c;
-}
-
-int64_t upper_bound_index_f64(const std::vector<double>& knots, double value) noexcept {
-  return static_cast<int64_t>(std::upper_bound(knots.begin(), knots.end(), value) - knots.begin());
-}
-
-void insert_knot_f64(std::vector<double>& values, int64_t& ctrl_count, int64_t width,
-                     std::vector<double>& knots, int32_t degree, double knot) {
-  const int64_t mult = count_knot_f64(knots, knot);
-  const int64_t span = upper_bound_index_f64(knots, knot) - 1;
-  const int64_t next_ctrl = ctrl_count + 1;
-  std::vector<double> inserted(static_cast<std::size_t>(next_ctrl) *
-                               static_cast<std::size_t>(width));
-  const int64_t first = span - degree + 1;
-  const int64_t last = span - mult + 1;
-  for (int64_t i = 0; i < first; ++i) {
-    std::memcpy(inserted.data() + static_cast<std::size_t>(i) * width,
-                values.data() + static_cast<std::size_t>(i) * width,
-                static_cast<std::size_t>(width) * sizeof(double));
-  }
-  for (int64_t i = last; i < next_ctrl; ++i) {
-    std::memcpy(inserted.data() + static_cast<std::size_t>(i) * width,
-                values.data() + static_cast<std::size_t>(i - 1) * width,
-                static_cast<std::size_t>(width) * sizeof(double));
-  }
-  for (int64_t i = first; i < last; ++i) {
-    const double alpha =
-        (knot - knots[static_cast<std::size_t>(i)]) /
-        (knots[static_cast<std::size_t>(i + degree)] - knots[static_cast<std::size_t>(i)]);
+  ++val_count;
+  for (int64_t i = last_val - 1; i >= first_val; --i) {
+    const int64_t ik = i + knot_offset;
+    const double alpha = (knot - knots[ik]) / (knots[ik + degree] - knots[ik]);
     const double one_minus = 1.0 - alpha;
-    const double* curr = values.data() + static_cast<std::size_t>(i) * width;
-    const double* prev = values.data() + static_cast<std::size_t>(i - 1) * width;
-    double* dst = inserted.data() + static_cast<std::size_t>(i) * width;
+    double* curr = vals + static_cast<std::size_t>(i) * w;
+    const double* prev = vals + static_cast<std::size_t>(i - 1) * w;
     for (int64_t c = 0; c < width; ++c) {
-      dst[c] = alpha * curr[c] + one_minus * prev[c];
+      curr[c] = alpha * curr[c] + one_minus * prev[c];
     }
   }
-  values = std::move(inserted);
-  ctrl_count = next_ctrl;
-  knots.insert(knots.begin() + static_cast<std::ptrdiff_t>(span + 1), knot);
+  const int64_t tail_knots = knot_count - (span_loc + 1);
+  if (tail_knots > 0) {
+    std::memmove(knots + span_loc + 2, knots + span_loc + 1,
+                 static_cast<std::size_t>(tail_knots) * sizeof(double));
+  }
+  knots[span_loc + 1] = knot;
+  ++knot_count;
 }
 
-bool insert_knot_interval(std::vector<double>& lower, std::vector<double>& upper,
-                          int64_t& ctrl_count, int64_t width, std::vector<double>& knots,
-                          int32_t degree, double knot) {
-  const int64_t mult = count_knot_f64(knots, knot);
-  const int64_t span = upper_bound_index_f64(knots, knot) - 1;
-  const int64_t next_ctrl = ctrl_count + 1;
-  std::vector<double> ins_lo(static_cast<std::size_t>(next_ctrl) * static_cast<std::size_t>(width));
-  std::vector<double> ins_hi(static_cast<std::size_t>(next_ctrl) * static_cast<std::size_t>(width));
-  const int64_t first = span - degree + 1;
-  const int64_t last = span - mult + 1;
-  for (int64_t i = 0; i < first; ++i) {
-    const std::size_t off = static_cast<std::size_t>(i) * width;
-    std::memcpy(ins_lo.data() + off, lower.data() + off,
-                static_cast<std::size_t>(width) * sizeof(double));
-    std::memcpy(ins_hi.data() + off, upper.data() + off,
-                static_cast<std::size_t>(width) * sizeof(double));
+bool insert_knot_window_interval(double* lower, double* upper, int64_t& val_count, int64_t width,
+                                 double* knots, int64_t& knot_count, int32_t degree, double knot,
+                                 int64_t span_loc, int64_t first_val, int64_t last_val,
+                                 int64_t knot_offset) noexcept {
+  const std::size_t w = static_cast<std::size_t>(width);
+  const int64_t tail_rows = val_count - (last_val - 1);
+  if (tail_rows > 0) {
+    std::memmove(lower + static_cast<std::size_t>(last_val) * w,
+                 lower + static_cast<std::size_t>(last_val - 1) * w,
+                 static_cast<std::size_t>(tail_rows) * w * sizeof(double));
+    std::memmove(upper + static_cast<std::size_t>(last_val) * w,
+                 upper + static_cast<std::size_t>(last_val - 1) * w,
+                 static_cast<std::size_t>(tail_rows) * w * sizeof(double));
   }
-  for (int64_t i = last; i < next_ctrl; ++i) {
-    const std::size_t dst_off = static_cast<std::size_t>(i) * width;
-    const std::size_t src_off = static_cast<std::size_t>(i - 1) * width;
-    std::memcpy(ins_lo.data() + dst_off, lower.data() + src_off,
-                static_cast<std::size_t>(width) * sizeof(double));
-    std::memcpy(ins_hi.data() + dst_off, upper.data() + src_off,
-                static_cast<std::size_t>(width) * sizeof(double));
-  }
-  for (int64_t i = first; i < last; ++i) {
-    const double num = knot - knots[static_cast<std::size_t>(i)];
-    const double den =
-        knots[static_cast<std::size_t>(i + degree)] - knots[static_cast<std::size_t>(i)];
+  ++val_count;
+  for (int64_t i = last_val - 1; i >= first_val; --i) {
+    const int64_t ik = i + knot_offset;
+    const double num = knot - knots[ik];
+    const double den = knots[ik + degree] - knots[ik];
     const double den_lo = next_down(den);
     if (!(den_lo > 0.0)) return false;
     double a_lo = next_down(next_down(num) / next_up(den));
@@ -106,35 +80,40 @@ bool insert_knot_interval(std::vector<double>& lower, std::vector<double>& upper
     const double o_lo = std::fmax(0.0, next_down(1.0 - a_hi));
     const double o_hi = std::fmin(1.0, next_up(1.0 - a_lo));
 
-    const double* lo_c = lower.data() + static_cast<std::size_t>(i) * width;
-    const double* hi_c = upper.data() + static_cast<std::size_t>(i) * width;
-    const double* lo_p = lower.data() + static_cast<std::size_t>(i - 1) * width;
-    const double* hi_p = upper.data() + static_cast<std::size_t>(i - 1) * width;
-    double* dst_lo = ins_lo.data() + static_cast<std::size_t>(i) * width;
-    double* dst_hi = ins_hi.data() + static_cast<std::size_t>(i) * width;
+    double* lo_c = lower + static_cast<std::size_t>(i) * w;
+    double* hi_c = upper + static_cast<std::size_t>(i) * w;
+    const double* lo_p = lower + static_cast<std::size_t>(i - 1) * w;
+    const double* hi_p = upper + static_cast<std::size_t>(i - 1) * w;
     for (int64_t c = 0; c < width; ++c) {
-      const double f0 = a_lo * lo_c[c];
-      const double f1 = a_hi * lo_c[c];
-      const double f2 = a_lo * hi_c[c];
-      const double f3 = a_hi * hi_c[c];
+      const double lc = lo_c[c];
+      const double hc = hi_c[c];
+      const double lp = lo_p[c];
+      const double hp = hi_p[c];
+      const double f0 = a_lo * lc;
+      const double f1 = a_hi * lc;
+      const double f2 = a_lo * hc;
+      const double f3 = a_hi * hc;
       const double f_min = std::fmin(std::fmin(f0, f1), std::fmin(f2, f3));
       const double f_max = std::fmax(std::fmax(f0, f1), std::fmax(f2, f3));
 
-      const double s0 = o_lo * lo_p[c];
-      const double s1 = o_hi * lo_p[c];
-      const double s2 = o_lo * hi_p[c];
-      const double s3 = o_hi * hi_p[c];
+      const double s0 = o_lo * lp;
+      const double s1 = o_hi * lp;
+      const double s2 = o_lo * hp;
+      const double s3 = o_hi * hp;
       const double s_min = std::fmin(std::fmin(s0, s1), std::fmin(s2, s3));
       const double s_max = std::fmax(std::fmax(s0, s1), std::fmax(s2, s3));
 
-      dst_lo[c] = next_down(next_down(f_min) + next_down(s_min));
-      dst_hi[c] = next_up(next_up(f_max) + next_up(s_max));
+      lo_c[c] = next_down(next_down(f_min) + next_down(s_min));
+      hi_c[c] = next_up(next_up(f_max) + next_up(s_max));
     }
   }
-  lower = std::move(ins_lo);
-  upper = std::move(ins_hi);
-  ctrl_count = next_ctrl;
-  knots.insert(knots.begin() + static_cast<std::ptrdiff_t>(span + 1), knot);
+  const int64_t tail_knots = knot_count - (span_loc + 1);
+  if (tail_knots > 0) {
+    std::memmove(knots + span_loc + 2, knots + span_loc + 1,
+                 static_cast<std::size_t>(tail_knots) * sizeof(double));
+  }
+  knots[span_loc + 1] = knot;
+  ++knot_count;
   return true;
 }
 
@@ -206,6 +185,11 @@ int32_t span_extract_exact_typed(int32_t degree, const uint8_t* local_knots_num,
     return PHX_MC_OK;
   }
   const int64_t knot_len = static_cast<int64_t>(2) * degree + 2;
+  const int64_t width = static_cast<int64_t>(degree) + 1;
+  if (!addressable(knot_len, 1, wb) || !addressable(width, width, wb) ||
+      !addressable(3 * width, width, sizeof(WideRat<N>))) {
+    return PHX_MC_RANGE_ERROR;
+  }
   std::vector<WideRat<N>> knots(static_cast<std::size_t>(knot_len));
   for (int64_t i = 0; i < knot_len; ++i) {
     if (!rat_load(local_knots_num + i * wb, local_knots_den + i * wb,
@@ -227,8 +211,8 @@ int32_t span_extract_exact_typed(int32_t degree, const uint8_t* local_knots_num,
   if (!rat_compare(lower, upper, active_cmp)) return PHX_MC_RANGE_ERROR;
   if (active_cmp >= 0) return PHX_MC_INVALID_INPUT;
 
-  int64_t ctrl_count = degree + 1;
-  const int64_t width = degree + 1;
+  const int64_t ctrl_count_init = width;
+  int64_t ctrl_count = ctrl_count_init;
   std::vector<WideRat<N>> values(static_cast<std::size_t>(ctrl_count * width));
   for (int64_t i = 0; i < ctrl_count; ++i) {
     values[static_cast<std::size_t>(i * width + i)] = WideRat<N>::from_int64(1);
@@ -276,13 +260,27 @@ int32_t basis_extract_exact_typed(int64_t knot_count, int32_t degree, int64_t ba
                                   const uint8_t* upper_num, const uint8_t* upper_den,
                                   uint8_t* out_num, uint8_t* out_den) {
   const std::size_t wb = WideInt<N>::kBytes;
-  const int64_t count = knot_count - degree - 1;
+  const int64_t deg64 = static_cast<int64_t>(degree);
+  const int64_t count = knot_count - deg64 - 1;
   if (count <= 0 || basis_index < 0 || basis_index >= count) return PHX_MC_INVALID_ARGUMENT;
+  if (!addressable(knot_count, 1, wb) || !addressable(deg64 + 1, 1, wb) ||
+      knot_count > std::numeric_limits<int64_t>::max() - 2 * (deg64 + 1) ||
+      !addressable(knot_count + 2 * (deg64 + 1), 1, sizeof(WideRat<N>))) {
+    return PHX_MC_RANGE_ERROR;
+  }
 
   std::vector<WideRat<N>> knots(static_cast<std::size_t>(knot_count));
   for (int64_t i = 0; i < knot_count; ++i) {
     if (!rat_load(knots_num + i * wb, knots_den + i * wb, knots[static_cast<std::size_t>(i)])) {
       return PHX_MC_RANGE_ERROR;
+    }
+    if (i > 0) {
+      int cmp = 0;
+      if (!rat_compare(knots[static_cast<std::size_t>(i - 1)], knots[static_cast<std::size_t>(i)],
+                       cmp)) {
+        return PHX_MC_RANGE_ERROR;
+      }
+      if (cmp > 0) return PHX_MC_INVALID_INPUT;
     }
   }
   WideRat<N> lower;
@@ -402,6 +400,11 @@ int32_t bernstein_product_1d_typed(int32_t left_deg, int32_t right_deg, const ui
                                    const uint8_t* left_den, const uint8_t* right_num,
                                    const uint8_t* right_den, uint8_t* out_num, uint8_t* out_den) {
   const std::size_t wb = WideInt<N>::kBytes;
+  if (left_deg > std::numeric_limits<int32_t>::max() - right_deg - 1) return PHX_MC_RANGE_ERROR;
+  const int64_t out_len = static_cast<int64_t>(left_deg) + right_deg + 1;
+  if (!addressable(out_len, 1, wb) || !addressable(out_len, 1, sizeof(WideRat<N>))) {
+    return PHX_MC_RANGE_ERROR;
+  }
   std::vector<WideRat<N>> left(static_cast<std::size_t>(left_deg) + 1);
   std::vector<WideRat<N>> right(static_cast<std::size_t>(right_deg) + 1);
   for (std::size_t i = 0; i < left.size(); ++i) {
@@ -462,12 +465,27 @@ int32_t bernstein_product_2d_typed(int32_t lu, int32_t lv, int32_t ru, int32_t r
                                    const uint8_t* right_num, const uint8_t* right_den,
                                    uint8_t* out_num, uint8_t* out_den) {
   const std::size_t wb = WideInt<N>::kBytes;
-  const std::size_t l_rows = static_cast<std::size_t>(lu) + 1;
-  const std::size_t l_cols = static_cast<std::size_t>(lv) + 1;
-  const std::size_t r_rows = static_cast<std::size_t>(ru) + 1;
-  const std::size_t r_cols = static_cast<std::size_t>(rv) + 1;
-  const std::size_t o_rows = static_cast<std::size_t>(lu + ru) + 1;
-  const std::size_t o_cols = static_cast<std::size_t>(lv + rv) + 1;
+  if (lu > std::numeric_limits<int32_t>::max() - ru - 1 ||
+      lv > std::numeric_limits<int32_t>::max() - rv - 1) {
+    return PHX_MC_RANGE_ERROR;
+  }
+  const int64_t l_rows64 = static_cast<int64_t>(lu) + 1;
+  const int64_t l_cols64 = static_cast<int64_t>(lv) + 1;
+  const int64_t r_rows64 = static_cast<int64_t>(ru) + 1;
+  const int64_t r_cols64 = static_cast<int64_t>(rv) + 1;
+  const int64_t o_rows64 = static_cast<int64_t>(lu) + ru + 1;
+  const int64_t o_cols64 = static_cast<int64_t>(lv) + rv + 1;
+  if (!addressable(l_rows64, l_cols64, wb) || !addressable(r_rows64, r_cols64, wb) ||
+      !addressable(o_rows64, o_cols64, wb) ||
+      !addressable(o_rows64, o_cols64, sizeof(WideRat<N>))) {
+    return PHX_MC_RANGE_ERROR;
+  }
+  const std::size_t l_rows = static_cast<std::size_t>(l_rows64);
+  const std::size_t l_cols = static_cast<std::size_t>(l_cols64);
+  const std::size_t r_rows = static_cast<std::size_t>(r_rows64);
+  const std::size_t r_cols = static_cast<std::size_t>(r_cols64);
+  const std::size_t o_rows = static_cast<std::size_t>(o_rows64);
+  const std::size_t o_cols = static_cast<std::size_t>(o_cols64);
 
   std::vector<WideRat<N>> left(l_rows * l_cols);
   std::vector<WideRat<N>> right(r_rows * r_cols);
@@ -556,79 +574,211 @@ int32_t bezier_extract_f64(int64_t control_count, int64_t trailing_width, int32_
   if (max_spans > 0 && (out_pieces == nullptr || out_span_bounds == nullptr)) {
     return PHX_MC_INVALID_ARGUMENT;
   }
+  const int64_t deg64 = static_cast<int64_t>(degree);
+  if (control_count > std::numeric_limits<int64_t>::max() - deg64 - 1) {
+    return PHX_MC_RANGE_ERROR;
+  }
   if (!addressable(control_count, trailing_width, sizeof(double))) return PHX_MC_RANGE_ERROR;
-  const int64_t knot_len = control_count + degree + 1;
-  if (!addressable(knot_len, 1, sizeof(double))) return PHX_MC_RANGE_ERROR;
+  const int64_t knot_len = control_count + deg64 + 1;
+  if (!addressable(knot_len, 1, sizeof(double)) ||
+      !addressable(deg64 + 1, trailing_width, sizeof(double))) {
+    return PHX_MC_RANGE_ERROR;
+  }
+  const int64_t piece_stride_i64 = (deg64 + 1) * trailing_width;
+  if (!addressable(max_spans, piece_stride_i64, sizeof(double)) ||
+      !addressable(max_spans, 2, sizeof(double))) {
+    return PHX_MC_RANGE_ERROR;
+  }
   for (int64_t i = 0; i < knot_len; ++i) {
     if (!std::isfinite(knots_in[i])) return PHX_MC_NONFINITE_INPUT;
     if (i > 0 && knots_in[i] < knots_in[i - 1]) return PHX_MC_INVALID_INPUT;
   }
-  std::vector<double> knots(knots_in, knots_in + knot_len);
-  std::vector<double> values(controls_in,
-                             controls_in + static_cast<std::size_t>(control_count) *
-                                               static_cast<std::size_t>(trailing_width));
-  int64_t ctrl_count = control_count;
+  const std::size_t ctrl_elems =
+      static_cast<std::size_t>(control_count) * static_cast<std::size_t>(trailing_width);
+  for (std::size_t i = 0; i < ctrl_elems; ++i) {
+    if (!std::isfinite(controls_in[i])) return PHX_MC_NONFINITE_INPUT;
+  }
 
-  const double lower = knots[static_cast<std::size_t>(degree)];
-  const double upper = knots[static_cast<std::size_t>(knot_len - degree - 1)];
+  const double lower = knots_in[deg64];
+  const double upper = knots_in[knot_len - deg64 - 1];
   if (!(lower < upper)) return PHX_MC_INVALID_INPUT;
 
-  for (double endpoint : {lower, upper}) {
-    while (count_knot_f64(knots, endpoint) < degree + 1) {
-      insert_knot_f64(values, ctrl_count, trailing_width, knots, degree, endpoint);
-    }
-  }
-  const int64_t begin =
-      static_cast<int64_t>(std::lower_bound(knots.begin(), knots.end(), lower) - knots.begin());
-  const int64_t end = upper_bound_index_f64(knots, upper);
-  const int64_t active_count = end - begin - degree - 1;
-  std::vector<double> trimmed_vals(static_cast<std::size_t>(active_count) *
-                                   static_cast<std::size_t>(trailing_width));
-  std::memcpy(trimmed_vals.data(), values.data() + static_cast<std::size_t>(begin) * trailing_width,
-              trimmed_vals.size() * sizeof(double));
-  values = std::move(trimmed_vals);
-  ctrl_count = active_count;
-  knots = std::vector<double>(knots.begin() + static_cast<std::ptrdiff_t>(begin),
-                              knots.begin() + static_cast<std::ptrdiff_t>(end));
+  const std::size_t w = static_cast<std::size_t>(trailing_width);
 
-  std::vector<double> internals;
-  for (double k : knots) {
-    if (k > lower && k < upper && (internals.empty() || internals.back() != k)) {
-      internals.push_back(k);
+  // Step 1: Clamp left endpoint `lower` locally in O(p^2 * W) and trim prefix.
+  const int64_t lo_begin =
+      static_cast<int64_t>(std::lower_bound(knots_in, knots_in + knot_len, lower) - knots_in);
+  const int64_t lo_end =
+      static_cast<int64_t>(std::upper_bound(knots_in, knots_in + knot_len, lower) - knots_in);
+  const int64_t m_lo = lo_end - lo_begin;
+  const int64_t r_lo = (m_lo < deg64 + 1) ? (deg64 + 1 - m_lo) : 0;
+
+  std::vector<double> active_knots;
+  active_knots.reserve(static_cast<std::size_t>(m_lo + r_lo + (knot_len - lo_end)));
+  active_knots.assign(static_cast<std::size_t>(m_lo + r_lo), lower);
+  active_knots.insert(active_knots.end(), knots_in + lo_end, knots_in + knot_len);
+
+  const int64_t count_after_lo = r_lo + (control_count - lo_begin);
+  std::vector<double> active_vals(static_cast<std::size_t>(count_after_lo) * w);
+  if (r_lo > 0) {
+    int64_t win_v_cnt = lo_begin;
+    int64_t win_k_cnt = lo_begin + deg64;
+    std::vector<double> win_v(static_cast<std::size_t>(lo_begin + r_lo) * w);
+    std::vector<double> win_k(static_cast<std::size_t>(win_k_cnt + r_lo));
+    std::memcpy(win_v.data(), controls_in, static_cast<std::size_t>(lo_begin) * w * sizeof(double));
+    std::memcpy(win_k.data(), knots_in, static_cast<std::size_t>(win_k_cnt) * sizeof(double));
+    int64_t span = lo_end - 1;
+    int64_t mult = m_lo;
+    for (int64_t t = 0; t < r_lo; ++t) {
+      const int64_t first = span - deg64 + 1;
+      const int64_t last = span - mult + 1;
+      insert_knot_window_f64(win_v.data(), win_v_cnt, trailing_width, win_k.data(), win_k_cnt,
+                             degree, lower, span, first, last, 0);
+      ++span;
+      ++mult;
     }
+    std::memcpy(active_vals.data(), win_v.data() + static_cast<std::size_t>(lo_begin) * w,
+                static_cast<std::size_t>(r_lo) * w * sizeof(double));
   }
-  for (double internal : internals) {
-    while (count_knot_f64(knots, internal) < degree) {
-      insert_knot_f64(values, ctrl_count, trailing_width, knots, degree, internal);
-    }
+  if (control_count > lo_begin) {
+    std::memcpy(active_vals.data() + static_cast<std::size_t>(r_lo) * w,
+                controls_in + static_cast<std::size_t>(lo_begin) * w,
+                static_cast<std::size_t>(control_count - lo_begin) * w * sizeof(double));
   }
 
+  // Step 2: Clamp right endpoint `upper` locally in O(p^2 * W) and trim suffix.
+  const int64_t hi_begin = static_cast<int64_t>(
+      std::lower_bound(active_knots.begin(), active_knots.end(), upper) - active_knots.begin());
+  const int64_t hi_end = static_cast<int64_t>(
+      std::upper_bound(active_knots.begin(), active_knots.end(), upper) - active_knots.begin());
+  const int64_t m_hi = hi_end - hi_begin;
+  const int64_t r_hi = (m_hi < deg64 + 1) ? (deg64 + 1 - m_hi) : 0;
+  const int64_t active_count = (hi_end + r_hi) - deg64 - 1;
+  if (r_hi > 0) {
+    const int64_t val_base = hi_end - deg64 - 1;
+    const int64_t knot_base = hi_end - deg64;
+    int64_t win_v_cnt = hi_begin - val_base;
+    int64_t win_k_cnt = (hi_begin + deg64) - knot_base;
+    std::vector<double> win_v(static_cast<std::size_t>(win_v_cnt + r_hi) * w);
+    std::vector<double> win_k(static_cast<std::size_t>(win_k_cnt + r_hi));
+    std::memcpy(win_v.data(), active_vals.data() + static_cast<std::size_t>(val_base) * w,
+                static_cast<std::size_t>(win_v_cnt) * w * sizeof(double));
+    std::memcpy(win_k.data(), active_knots.data() + static_cast<std::size_t>(knot_base),
+                static_cast<std::size_t>(win_k_cnt) * sizeof(double));
+    int64_t span_loc = (hi_end - 1) - knot_base;
+    int64_t mult = m_hi;
+    for (int64_t t = 0; t < r_hi; ++t) {
+      const int64_t span_glob = span_loc + knot_base;
+      const int64_t first_val = (span_glob - deg64 + 1) - val_base;
+      const int64_t last_val = (span_glob - mult + 1) - val_base;
+      insert_knot_window_f64(win_v.data(), win_v_cnt, trailing_width, win_k.data(), win_k_cnt,
+                             degree, upper, span_loc, first_val, last_val, -1);
+      ++span_loc;
+      ++mult;
+    }
+    std::memcpy(active_vals.data() + static_cast<std::size_t>(val_base) * w, win_v.data(),
+                static_cast<std::size_t>(r_hi) * w * sizeof(double));
+    active_knots.resize(static_cast<std::size_t>(hi_end + r_hi));
+    std::fill(active_knots.begin() + static_cast<std::ptrdiff_t>(hi_end), active_knots.end(),
+              upper);
+  } else {
+    active_knots.resize(static_cast<std::size_t>(hi_end));
+  }
+  active_vals.resize(static_cast<std::size_t>(active_count) * w);
+
+  // Step 3: Single linear scan for distinct breakpoints, multiplicities, and capacity check.
   std::vector<double> breaks;
-  for (double k : knots) {
-    if (breaks.empty() || breaks.back() != k) breaks.push_back(k);
+  std::vector<int64_t> break_end;
+  std::vector<int64_t> break_mult;
+  const int64_t k_active = static_cast<int64_t>(active_knots.size());
+  for (int64_t i = 0; i < k_active; ++i) {
+    if (breaks.empty() || breaks.back() != active_knots[static_cast<std::size_t>(i)]) {
+      breaks.push_back(active_knots[static_cast<std::size_t>(i)]);
+      break_end.push_back(i);
+      break_mult.push_back(1);
+    } else {
+      break_end.back() = i;
+      ++break_mult.back();
+    }
   }
   const int64_t span_count = static_cast<int64_t>(breaks.size()) - 1;
   *out_span_count = span_count;
   if (span_count > max_spans) return PHX_MC_CAPACITY_EXCEEDED;
 
-  std::vector<double> discontinuities;
-  for (std::size_t i = 1; i + 1 < breaks.size(); ++i) {
-    if (count_knot_f64(knots, breaks[i]) == degree + 1) discontinuities.push_back(breaks[i]);
-  }
-  const int64_t expected_count =
-      span_count * degree + 1 + static_cast<int64_t>(discontinuities.size());
-  if (ctrl_count != expected_count) return PHX_MC_INVALID_INPUT;
-
-  const std::size_t piece_stride =
-      static_cast<std::size_t>(degree + 1) * static_cast<std::size_t>(trailing_width);
-  for (int64_t s = 0; s < span_count; ++s) {
-    int64_t disc_before = 0;
-    for (double d : discontinuities) {
-      if (d <= breaks[static_cast<std::size_t>(s)]) ++disc_before;
+  int64_t total_insertions = 0;
+  int64_t disc_count = 0;
+  for (int64_t j = 1; j < span_count; ++j) {
+    const int64_t mult = break_mult[static_cast<std::size_t>(j)];
+    if (mult < deg64) {
+      total_insertions += (deg64 - mult);
+    } else if (mult == deg64 + 1) {
+      ++disc_count;
     }
-    const int64_t start = s * degree + disc_before;
+  }
+  const int64_t final_ctrl_count = active_count + total_insertions;
+  const int64_t expected_count = span_count * deg64 + 1 + disc_count;
+  if (final_ctrl_count != expected_count) return PHX_MC_INVALID_INPUT;
+  if (!addressable(final_ctrl_count, trailing_width, sizeof(double)) ||
+      !addressable(k_active + total_insertions, 1, sizeof(double))) {
+    return PHX_MC_RANGE_ERROR;
+  }
+
+  // Step 4: Streaming local-window internal knot insertion in O(S * p^2 * W).
+  std::vector<double> out_vals(static_cast<std::size_t>(final_ctrl_count) * w);
+  std::vector<double> out_knots(static_cast<std::size_t>(k_active + total_insertions));
+  int64_t src_k = 0;
+  int64_t dst_k = 0;
+  int64_t src_v = 0;
+  int64_t dst_v = 0;
+  int64_t inserted_so_far = 0;
+  for (int64_t j = 1; j < span_count; ++j) {
+    int64_t mult = break_mult[static_cast<std::size_t>(j)];
+    if (mult >= deg64) continue;
+    const int64_t r = deg64 - mult;
+    const double internal = breaks[static_cast<std::size_t>(j)];
+    const int64_t orig_span = break_end[static_cast<std::size_t>(j)];
+    const int64_t need_k = std::min(k_active, orig_span + deg64 + 1);
+    if (need_k > src_k) {
+      std::memcpy(out_knots.data() + dst_k, active_knots.data() + src_k,
+                  static_cast<std::size_t>(need_k - src_k) * sizeof(double));
+      dst_k += (need_k - src_k);
+      src_k = need_k;
+    }
+    const int64_t need_v = orig_span - mult + 1;
+    if (need_v > src_v) {
+      std::memcpy(out_vals.data() + static_cast<std::size_t>(dst_v) * w,
+                  active_vals.data() + static_cast<std::size_t>(src_v) * w,
+                  static_cast<std::size_t>(need_v - src_v) * w * sizeof(double));
+      dst_v += (need_v - src_v);
+      src_v = need_v;
+    }
+    int64_t span = orig_span + inserted_so_far;
+    for (int64_t t = 0; t < r; ++t) {
+      const int64_t first = span - deg64 + 1;
+      const int64_t last = span - mult + 1;
+      insert_knot_window_f64(out_vals.data(), dst_v, trailing_width, out_knots.data(), dst_k,
+                             degree, internal, span, first, last, 0);
+      ++span;
+      ++mult;
+      ++inserted_so_far;
+    }
+  }
+  if (active_count > src_v) {
+    std::memcpy(out_vals.data() + static_cast<std::size_t>(dst_v) * w,
+                active_vals.data() + static_cast<std::size_t>(src_v) * w,
+                static_cast<std::size_t>(active_count - src_v) * w * sizeof(double));
+  }
+
+  // Step 5: Emit span Bezier pieces and breakpoint bounds.
+  const std::size_t piece_stride = static_cast<std::size_t>(piece_stride_i64);
+  int64_t disc_before = 0;
+  for (int64_t s = 0; s < span_count; ++s) {
+    if (s > 0 && break_mult[static_cast<std::size_t>(s)] == deg64 + 1) {
+      ++disc_before;
+    }
+    const int64_t start = s * deg64 + disc_before;
     std::memcpy(out_pieces + static_cast<std::size_t>(s) * piece_stride,
-                values.data() + static_cast<std::size_t>(start) * trailing_width,
+                out_vals.data() + static_cast<std::size_t>(start) * w,
                 piece_stride * sizeof(double));
     out_span_bounds[2 * s] = breaks[static_cast<std::size_t>(s)];
     out_span_bounds[2 * s + 1] = breaks[static_cast<std::size_t>(s + 1)];
@@ -650,9 +800,21 @@ int32_t bezier_extract_interval(int64_t control_count, int64_t trailing_width, i
       (out_pieces_lower == nullptr || out_pieces_upper == nullptr || out_span_bounds == nullptr)) {
     return PHX_MC_INVALID_ARGUMENT;
   }
+  const int64_t deg64 = static_cast<int64_t>(degree);
+  if (control_count > std::numeric_limits<int64_t>::max() - deg64 - 1) {
+    return PHX_MC_RANGE_ERROR;
+  }
   if (!addressable(control_count, trailing_width, sizeof(double))) return PHX_MC_RANGE_ERROR;
-  const int64_t knot_len = control_count + degree + 1;
-  if (!addressable(knot_len, 1, sizeof(double))) return PHX_MC_RANGE_ERROR;
+  const int64_t knot_len = control_count + deg64 + 1;
+  if (!addressable(knot_len, 1, sizeof(double)) ||
+      !addressable(deg64 + 1, trailing_width, sizeof(double))) {
+    return PHX_MC_RANGE_ERROR;
+  }
+  const int64_t piece_stride_i64 = (deg64 + 1) * trailing_width;
+  if (!addressable(max_spans, piece_stride_i64, sizeof(double)) ||
+      !addressable(max_spans, 2, sizeof(double))) {
+    return PHX_MC_RANGE_ERROR;
+  }
   for (int64_t i = 0; i < knot_len; ++i) {
     if (!std::isfinite(knots_in[i])) return PHX_MC_NONFINITE_INPUT;
     if (i > 0 && knots_in[i] < knots_in[i - 1]) return PHX_MC_INVALID_INPUT;
@@ -665,86 +827,221 @@ int32_t bezier_extract_interval(int64_t control_count, int64_t trailing_width, i
     }
     if (controls_lower[i] > controls_upper[i]) return PHX_MC_INVALID_INPUT;
   }
-  std::vector<double> knots(knots_in, knots_in + knot_len);
-  std::vector<double> lower_vals(controls_lower, controls_lower + ctrl_elems);
-  std::vector<double> upper_vals(controls_upper, controls_upper + ctrl_elems);
-  int64_t ctrl_count = control_count;
 
-  const double lower = knots[static_cast<std::size_t>(degree)];
-  const double upper = knots[static_cast<std::size_t>(knot_len - degree - 1)];
+  const double lower = knots_in[deg64];
+  const double upper = knots_in[knot_len - deg64 - 1];
   if (!(lower < upper)) return PHX_MC_INVALID_INPUT;
 
-  for (double endpoint : {lower, upper}) {
-    while (count_knot_f64(knots, endpoint) < degree + 1) {
-      if (!insert_knot_interval(lower_vals, upper_vals, ctrl_count, trailing_width, knots, degree,
-                                endpoint)) {
+  const std::size_t w = static_cast<std::size_t>(trailing_width);
+
+  // Step 1: Clamp left endpoint `lower` locally in O(p^2 * W) and trim prefix.
+  const int64_t lo_begin =
+      static_cast<int64_t>(std::lower_bound(knots_in, knots_in + knot_len, lower) - knots_in);
+  const int64_t lo_end =
+      static_cast<int64_t>(std::upper_bound(knots_in, knots_in + knot_len, lower) - knots_in);
+  const int64_t m_lo = lo_end - lo_begin;
+  const int64_t r_lo = (m_lo < deg64 + 1) ? (deg64 + 1 - m_lo) : 0;
+
+  std::vector<double> active_knots;
+  active_knots.reserve(static_cast<std::size_t>(m_lo + r_lo + (knot_len - lo_end)));
+  active_knots.assign(static_cast<std::size_t>(m_lo + r_lo), lower);
+  active_knots.insert(active_knots.end(), knots_in + lo_end, knots_in + knot_len);
+
+  const int64_t count_after_lo = r_lo + (control_count - lo_begin);
+  std::vector<double> active_lo(static_cast<std::size_t>(count_after_lo) * w);
+  std::vector<double> active_hi(static_cast<std::size_t>(count_after_lo) * w);
+  if (r_lo > 0) {
+    int64_t win_v_cnt = lo_begin;
+    int64_t win_k_cnt = lo_begin + deg64;
+    std::vector<double> win_lo(static_cast<std::size_t>(lo_begin + r_lo) * w);
+    std::vector<double> win_hi(static_cast<std::size_t>(lo_begin + r_lo) * w);
+    std::vector<double> win_k(static_cast<std::size_t>(win_k_cnt + r_lo));
+    std::memcpy(win_lo.data(), controls_lower,
+                static_cast<std::size_t>(lo_begin) * w * sizeof(double));
+    std::memcpy(win_hi.data(), controls_upper,
+                static_cast<std::size_t>(lo_begin) * w * sizeof(double));
+    std::memcpy(win_k.data(), knots_in, static_cast<std::size_t>(win_k_cnt) * sizeof(double));
+    int64_t span = lo_end - 1;
+    int64_t mult = m_lo;
+    for (int64_t t = 0; t < r_lo; ++t) {
+      const int64_t first = span - deg64 + 1;
+      const int64_t last = span - mult + 1;
+      if (!insert_knot_window_interval(win_lo.data(), win_hi.data(), win_v_cnt, trailing_width,
+                                       win_k.data(), win_k_cnt, degree, lower, span, first, last,
+                                       0)) {
         return PHX_MC_DEGENERATE_INPUT;
       }
+      ++span;
+      ++mult;
     }
+    std::memcpy(active_lo.data(), win_lo.data() + static_cast<std::size_t>(lo_begin) * w,
+                static_cast<std::size_t>(r_lo) * w * sizeof(double));
+    std::memcpy(active_hi.data(), win_hi.data() + static_cast<std::size_t>(lo_begin) * w,
+                static_cast<std::size_t>(r_lo) * w * sizeof(double));
   }
-  const int64_t begin =
-      static_cast<int64_t>(std::lower_bound(knots.begin(), knots.end(), lower) - knots.begin());
-  const int64_t end = upper_bound_index_f64(knots, upper);
-  const int64_t active_count = end - begin - degree - 1;
-  const std::size_t active_elems =
-      static_cast<std::size_t>(active_count) * static_cast<std::size_t>(trailing_width);
-  std::vector<double> trim_lo(active_elems);
-  std::vector<double> trim_hi(active_elems);
-  std::memcpy(trim_lo.data(), lower_vals.data() + static_cast<std::size_t>(begin) * trailing_width,
-              active_elems * sizeof(double));
-  std::memcpy(trim_hi.data(), upper_vals.data() + static_cast<std::size_t>(begin) * trailing_width,
-              active_elems * sizeof(double));
-  lower_vals = std::move(trim_lo);
-  upper_vals = std::move(trim_hi);
-  ctrl_count = active_count;
-  knots = std::vector<double>(knots.begin() + static_cast<std::ptrdiff_t>(begin),
-                              knots.begin() + static_cast<std::ptrdiff_t>(end));
+  if (control_count > lo_begin) {
+    std::memcpy(active_lo.data() + static_cast<std::size_t>(r_lo) * w,
+                controls_lower + static_cast<std::size_t>(lo_begin) * w,
+                static_cast<std::size_t>(control_count - lo_begin) * w * sizeof(double));
+    std::memcpy(active_hi.data() + static_cast<std::size_t>(r_lo) * w,
+                controls_upper + static_cast<std::size_t>(lo_begin) * w,
+                static_cast<std::size_t>(control_count - lo_begin) * w * sizeof(double));
+  }
 
-  std::vector<double> internals;
-  for (double k : knots) {
-    if (k > lower && k < upper && (internals.empty() || internals.back() != k)) {
-      internals.push_back(k);
-    }
-  }
-  for (double internal : internals) {
-    while (count_knot_f64(knots, internal) < degree) {
-      if (!insert_knot_interval(lower_vals, upper_vals, ctrl_count, trailing_width, knots, degree,
-                                internal)) {
+  // Step 2: Clamp right endpoint `upper` locally in O(p^2 * W) and trim suffix.
+  const int64_t hi_begin = static_cast<int64_t>(
+      std::lower_bound(active_knots.begin(), active_knots.end(), upper) - active_knots.begin());
+  const int64_t hi_end = static_cast<int64_t>(
+      std::upper_bound(active_knots.begin(), active_knots.end(), upper) - active_knots.begin());
+  const int64_t m_hi = hi_end - hi_begin;
+  const int64_t r_hi = (m_hi < deg64 + 1) ? (deg64 + 1 - m_hi) : 0;
+  const int64_t active_count = (hi_end + r_hi) - deg64 - 1;
+  if (r_hi > 0) {
+    const int64_t val_base = hi_end - deg64 - 1;
+    const int64_t knot_base = hi_end - deg64;
+    int64_t win_v_cnt = hi_begin - val_base;
+    int64_t win_k_cnt = (hi_begin + deg64) - knot_base;
+    std::vector<double> win_lo(static_cast<std::size_t>(win_v_cnt + r_hi) * w);
+    std::vector<double> win_hi(static_cast<std::size_t>(win_v_cnt + r_hi) * w);
+    std::vector<double> win_k(static_cast<std::size_t>(win_k_cnt + r_hi));
+    std::memcpy(win_lo.data(), active_lo.data() + static_cast<std::size_t>(val_base) * w,
+                static_cast<std::size_t>(win_v_cnt) * w * sizeof(double));
+    std::memcpy(win_hi.data(), active_hi.data() + static_cast<std::size_t>(val_base) * w,
+                static_cast<std::size_t>(win_v_cnt) * w * sizeof(double));
+    std::memcpy(win_k.data(), active_knots.data() + static_cast<std::size_t>(knot_base),
+                static_cast<std::size_t>(win_k_cnt) * sizeof(double));
+    int64_t span_loc = (hi_end - 1) - knot_base;
+    int64_t mult = m_hi;
+    for (int64_t t = 0; t < r_hi; ++t) {
+      const int64_t span_glob = span_loc + knot_base;
+      const int64_t first_val = (span_glob - deg64 + 1) - val_base;
+      const int64_t last_val = (span_glob - mult + 1) - val_base;
+      if (!insert_knot_window_interval(win_lo.data(), win_hi.data(), win_v_cnt, trailing_width,
+                                       win_k.data(), win_k_cnt, degree, upper, span_loc, first_val,
+                                       last_val, -1)) {
         return PHX_MC_DEGENERATE_INPUT;
       }
+      ++span_loc;
+      ++mult;
     }
+    std::memcpy(active_lo.data() + static_cast<std::size_t>(val_base) * w, win_lo.data(),
+                static_cast<std::size_t>(r_hi) * w * sizeof(double));
+    std::memcpy(active_hi.data() + static_cast<std::size_t>(val_base) * w, win_hi.data(),
+                static_cast<std::size_t>(r_hi) * w * sizeof(double));
+    active_knots.resize(static_cast<std::size_t>(hi_end + r_hi));
+    std::fill(active_knots.begin() + static_cast<std::ptrdiff_t>(hi_end), active_knots.end(),
+              upper);
+  } else {
+    active_knots.resize(static_cast<std::size_t>(hi_end));
   }
+  active_lo.resize(static_cast<std::size_t>(active_count) * w);
+  active_hi.resize(static_cast<std::size_t>(active_count) * w);
 
+  // Step 3: Single linear scan for distinct breakpoints, multiplicities, and capacity check.
   std::vector<double> breaks;
-  for (double k : knots) {
-    if (breaks.empty() || breaks.back() != k) breaks.push_back(k);
+  std::vector<int64_t> break_end;
+  std::vector<int64_t> break_mult;
+  const int64_t k_active = static_cast<int64_t>(active_knots.size());
+  for (int64_t i = 0; i < k_active; ++i) {
+    if (breaks.empty() || breaks.back() != active_knots[static_cast<std::size_t>(i)]) {
+      breaks.push_back(active_knots[static_cast<std::size_t>(i)]);
+      break_end.push_back(i);
+      break_mult.push_back(1);
+    } else {
+      break_end.back() = i;
+      ++break_mult.back();
+    }
   }
   const int64_t span_count = static_cast<int64_t>(breaks.size()) - 1;
   *out_span_count = span_count;
   if (span_count > max_spans) return PHX_MC_CAPACITY_EXCEEDED;
 
-  std::vector<double> discontinuities;
-  for (std::size_t i = 1; i + 1 < breaks.size(); ++i) {
-    if (count_knot_f64(knots, breaks[i]) == degree + 1) discontinuities.push_back(breaks[i]);
-  }
-  const int64_t expected_count =
-      span_count * degree + 1 + static_cast<int64_t>(discontinuities.size());
-  if (ctrl_count != expected_count) return PHX_MC_INVALID_INPUT;
-
-  const std::size_t piece_stride =
-      static_cast<std::size_t>(degree + 1) * static_cast<std::size_t>(trailing_width);
-  for (int64_t s = 0; s < span_count; ++s) {
-    int64_t disc_before = 0;
-    for (double d : discontinuities) {
-      if (d <= breaks[static_cast<std::size_t>(s)]) ++disc_before;
+  int64_t total_insertions = 0;
+  int64_t disc_count = 0;
+  for (int64_t j = 1; j < span_count; ++j) {
+    const int64_t mult = break_mult[static_cast<std::size_t>(j)];
+    if (mult < deg64) {
+      total_insertions += (deg64 - mult);
+    } else if (mult == deg64 + 1) {
+      ++disc_count;
     }
-    const int64_t start = s * degree + disc_before;
-    const std::size_t src_off = static_cast<std::size_t>(start) * trailing_width;
+  }
+  const int64_t final_ctrl_count = active_count + total_insertions;
+  const int64_t expected_count = span_count * deg64 + 1 + disc_count;
+  if (final_ctrl_count != expected_count) return PHX_MC_INVALID_INPUT;
+  if (!addressable(final_ctrl_count, trailing_width, sizeof(double)) ||
+      !addressable(k_active + total_insertions, 1, sizeof(double))) {
+    return PHX_MC_RANGE_ERROR;
+  }
+
+  // Step 4: Streaming local-window internal knot insertion in O(S * p^2 * W).
+  std::vector<double> out_lo(static_cast<std::size_t>(final_ctrl_count) * w);
+  std::vector<double> out_hi(static_cast<std::size_t>(final_ctrl_count) * w);
+  std::vector<double> out_knots(static_cast<std::size_t>(k_active + total_insertions));
+  int64_t src_k = 0;
+  int64_t dst_k = 0;
+  int64_t src_v = 0;
+  int64_t dst_v = 0;
+  int64_t inserted_so_far = 0;
+  for (int64_t j = 1; j < span_count; ++j) {
+    int64_t mult = break_mult[static_cast<std::size_t>(j)];
+    if (mult >= deg64) continue;
+    const int64_t r = deg64 - mult;
+    const double internal = breaks[static_cast<std::size_t>(j)];
+    const int64_t orig_span = break_end[static_cast<std::size_t>(j)];
+    const int64_t need_k = std::min(k_active, orig_span + deg64 + 1);
+    if (need_k > src_k) {
+      std::memcpy(out_knots.data() + dst_k, active_knots.data() + src_k,
+                  static_cast<std::size_t>(need_k - src_k) * sizeof(double));
+      dst_k += (need_k - src_k);
+      src_k = need_k;
+    }
+    const int64_t need_v = orig_span - mult + 1;
+    if (need_v > src_v) {
+      std::memcpy(out_lo.data() + static_cast<std::size_t>(dst_v) * w,
+                  active_lo.data() + static_cast<std::size_t>(src_v) * w,
+                  static_cast<std::size_t>(need_v - src_v) * w * sizeof(double));
+      std::memcpy(out_hi.data() + static_cast<std::size_t>(dst_v) * w,
+                  active_hi.data() + static_cast<std::size_t>(src_v) * w,
+                  static_cast<std::size_t>(need_v - src_v) * w * sizeof(double));
+      dst_v += (need_v - src_v);
+      src_v = need_v;
+    }
+    int64_t span = orig_span + inserted_so_far;
+    for (int64_t t = 0; t < r; ++t) {
+      const int64_t first = span - deg64 + 1;
+      const int64_t last = span - mult + 1;
+      if (!insert_knot_window_interval(out_lo.data(), out_hi.data(), dst_v, trailing_width,
+                                       out_knots.data(), dst_k, degree, internal, span, first, last,
+                                       0)) {
+        return PHX_MC_DEGENERATE_INPUT;
+      }
+      ++span;
+      ++mult;
+      ++inserted_so_far;
+    }
+  }
+  if (active_count > src_v) {
+    std::memcpy(out_lo.data() + static_cast<std::size_t>(dst_v) * w,
+                active_lo.data() + static_cast<std::size_t>(src_v) * w,
+                static_cast<std::size_t>(active_count - src_v) * w * sizeof(double));
+    std::memcpy(out_hi.data() + static_cast<std::size_t>(dst_v) * w,
+                active_hi.data() + static_cast<std::size_t>(src_v) * w,
+                static_cast<std::size_t>(active_count - src_v) * w * sizeof(double));
+  }
+
+  // Step 5: Emit span Bezier pieces and breakpoint bounds.
+  const std::size_t piece_stride = static_cast<std::size_t>(piece_stride_i64);
+  int64_t disc_before = 0;
+  for (int64_t s = 0; s < span_count; ++s) {
+    if (s > 0 && break_mult[static_cast<std::size_t>(s)] == deg64 + 1) {
+      ++disc_before;
+    }
+    const int64_t start = s * deg64 + disc_before;
+    const std::size_t src_off = static_cast<std::size_t>(start) * w;
     const std::size_t dst_off = static_cast<std::size_t>(s) * piece_stride;
-    std::memcpy(out_pieces_lower + dst_off, lower_vals.data() + src_off,
-                piece_stride * sizeof(double));
-    std::memcpy(out_pieces_upper + dst_off, upper_vals.data() + src_off,
-                piece_stride * sizeof(double));
+    std::memcpy(out_pieces_lower + dst_off, out_lo.data() + src_off, piece_stride * sizeof(double));
+    std::memcpy(out_pieces_upper + dst_off, out_hi.data() + src_off, piece_stride * sizeof(double));
     out_span_bounds[2 * s] = breaks[static_cast<std::size_t>(s)];
     out_span_bounds[2 * s + 1] = breaks[static_cast<std::size_t>(s + 1)];
   }

@@ -1176,7 +1176,7 @@ class PreparedNonuniformFourierType3(StrictModule, NonTrainableState):
     kernel_rule: _KernelTransformRule | None
     inner: PreparedNonuniformFourier | None
     plan: NonuniformFourierType3Plan = eqx.field(static=True)
-    evidence: NonuniformFourierGridEvidence = eqx.field(static=True)
+    evidence: NonuniformFourierGridEvidence | None = eqx.field(static=True)
 
     @checked
     def __init__(self, plan: NonuniformFourierType3Plan, /, *, dtype: DTypeLike) -> None:
@@ -1206,22 +1206,10 @@ class PreparedNonuniformFourierType3(StrictModule, NonTrainableState):
             case "finufft":
                 from ..backends.nufft import resolve_nufft_module
 
-                resolve_nufft_module(
-                    "spectral.nufft.type3", prefer_gpu=_prefer_cuda_nufft()
-                )
+                resolve_nufft_module("spectral.nufft.type3", prefer_gpu=False)
                 self.kernel_rule = None
                 self.inner = None
-                self.evidence = NonuniformFourierGridEvidence(
-                    plan.tolerance,
-                    0,
-                    0.0,
-                    0.0,
-                    (),
-                    0,
-                    plan.maximum_grid_points,
-                    0,
-                    0,
-                )
+                self.evidence = None
             case _:
                 raise ValueError(
                     f"Unsupported Type-3 nonuniform Fourier route {plan.route!r}."
@@ -1274,7 +1262,7 @@ class PreparedNonuniformFourierType3(StrictModule, NonTrainableState):
                     target_points.astype(real_dtype),
                     sign=plan.sign,
                     tolerance=plan.tolerance,
-                    prefer_gpu=_prefer_cuda_nufft(),
+                    prefer_gpu=False,
                 )
                 return NonuniformFourierType3Result(transformed, supported)
             case "gridded":

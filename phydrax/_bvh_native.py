@@ -1368,15 +1368,15 @@ def bvh_sbr_keller_discover(
         edge_face_zero,
     )
 
-    out_vertices = np.empty((paths_cap, bounces + 2, 3), dtype=np.float64)
-    out_normals = np.empty((paths_cap, bounces, 3), dtype=np.float64)
-    out_face_indices = np.empty((paths_cap, bounces), dtype=np.int32)
-    out_edge_indices = np.empty((paths_cap, bounces), dtype=np.int32)
-    out_interaction_kinds = np.empty((paths_cap, bounces), dtype=np.int32)
-    out_object_indices = np.empty((paths_cap, bounces), dtype=np.int32)
-    out_valid_mask = np.empty((paths_cap,), dtype=np.uint8)
-    out_bounce_counts = np.empty((paths_cap,), dtype=np.int32)
-    out_path_hashes = np.empty((paths_cap,), dtype=np.uint64)
+    out_vertices = np.zeros((paths_cap, bounces + 2, 3), dtype=np.float64)
+    out_normals = np.zeros((paths_cap, bounces, 3), dtype=np.float64)
+    out_face_indices = np.full((paths_cap, bounces), -1, dtype=np.int32)
+    out_edge_indices = np.full((paths_cap, bounces), -1, dtype=np.int32)
+    out_interaction_kinds = np.full((paths_cap, bounces), -1, dtype=np.int32)
+    out_object_indices = np.full((paths_cap, bounces), -1, dtype=np.int32)
+    out_valid_mask = np.zeros((paths_cap,), dtype=np.uint8)
+    out_bounce_counts = np.zeros((paths_cap,), dtype=np.int32)
+    out_path_hashes = np.zeros((paths_cap,), dtype=np.uint64)
 
     req = _SbrKellerRequest(
         tree=ctypes.addressof(view),

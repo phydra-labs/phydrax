@@ -221,6 +221,11 @@ def _ptr(array: np.ndarray, /) -> int:
     return array.ctypes.data if array.size else 0
 
 
+def _require_real(array: Any, name: str, /) -> None:
+    if np.iscomplexobj(array):
+        raise TypeError(f"{name} must be real-valued, not complex.")
+
+
 class NativeTreeOutput(NamedTuple):
     """Native hard tree arrays matching ``TreeEnsemble`` single-tree slots."""
 
@@ -295,7 +300,11 @@ def build_tree(
 ) -> NativeTreeOutput:
     """Build one hard CART or Newton-GBDT tree via the native CPU C ABI."""
     library = _load_library()
+    _require_real(x, "x")
+    _require_real(weight_or_hess, "weight_or_hess")
     x_c = np.ascontiguousarray(x, dtype=np.float64)
+    if x_c.ndim != 2:
+        raise ValueError("x must be a 2D array of shape (n_samples, n_features).")
     is_complex = np.iscomplexobj(target)
     if is_complex:
         t_real = np.ascontiguousarray(np.real(target), dtype=np.float64)
@@ -305,6 +314,8 @@ def build_tree(
     else:
         t_real = np.ascontiguousarray(target, dtype=np.float64)
         t_imag = None
+    if t_real.ndim != 2:
+        raise ValueError("target must be a 2D array of shape (n_samples, n_outputs).")
     wh_c = np.ascontiguousarray(weight_or_hess, dtype=np.float64)
     mask_c = np.ascontiguousarray(root_mask, dtype=np.uint8)
     kinds_c = np.ascontiguousarray(feature_kinds, dtype=np.int8)
@@ -325,14 +336,32 @@ def build_tree(
     )
 
     n_samples, n_features = x_c.shape
+    if t_real.shape[0] != n_samples:
+        raise ValueError("target must have the same sample count as x.")
     n_outputs = t_real.shape[1]
-    split_code = (
-        SPLIT_SEARCH_EXACT
-        if split_search == "exact"
-        else SPLIT_SEARCH_HISTOGRAM
-        if split_search == "histogram"
-        else SPLIT_SEARCH_RANDOM
+    expected_wh_shape: tuple[int, ...] = (
+        (n_samples, n_outputs) if is_newton else (n_samples,)
     )
+    if wh_c.shape != expected_wh_shape:
+        raise ValueError(f"weight_or_hess must have shape {expected_wh_shape}.")
+    if mask_c.shape != (n_samples,):
+        raise ValueError(f"root_mask must have shape {(n_samples,)}.")
+    if kinds_c.shape != (n_features,):
+        raise ValueError(f"feature_kinds must have shape {(n_features,)}.")
+    if mono_c is not None and mono_c.shape != (n_features,):
+        raise ValueError(f"monotonic_constraints must have shape {(n_features,)}.")
+    if inter_off_c is not None and (inter_off_c.ndim != 1 or inter_off_c.size < 1):
+        raise ValueError("interaction_offsets must be a non-empty 1D array.")
+    if inter_feat_c is not None and inter_feat_c.ndim != 1:
+        raise ValueError("interaction_features must be a 1D array.")
+    if split_search == "exact":
+        split_code = SPLIT_SEARCH_EXACT
+    elif split_search == "histogram":
+        split_code = SPLIT_SEARCH_HISTOGRAM
+    elif split_search == "random":
+        split_code = SPLIT_SEARCH_RANDOM
+    else:
+        raise ValueError(f"Unsupported split_search {split_search!r}.")
     num_groups = 0 if inter_off_c is None else inter_off_c.size - 1
     params = _PhxMlTreeParams(
         n_samples=n_samples,
@@ -451,13 +480,20 @@ def agglomerative(
 ) -> NativeAgglomerativeOutput:
     """Run exact batched agglomerative clustering on host concrete arrays."""
     library = _load_library()
+    _require_real(weights, "weights")
+    if linkage not in LINKAGE_CODES:
+        raise ValueError(f"Unsupported linkage {linkage!r}.")
     is_complex = np.iscomplexobj(x)
     x_real = np.ascontiguousarray(np.real(x), dtype=np.float64)
     x_imag: npt.NDArray[np.float64] | None = (
         np.ascontiguousarray(np.imag(x), dtype=np.float64) if is_complex else None
     )
     w_c = np.ascontiguousarray(weights, dtype=np.float64)
+    if x_real.ndim != 3:
+        raise ValueError("x must be a 3D array of shape (cases, n_samples, n_features).")
     case_count, n_samples, n_features = x_real.shape
+    if w_c.shape != (case_count, n_samples):
+        raise ValueError(f"weights must have shape {(case_count, n_samples)}.")
     centers_real = np.empty((case_count, cluster_count, n_features), dtype=np.float64)
     centers_imag = (
         np.empty((case_count, cluster_count, n_features), dtype=np.float64)
@@ -513,13 +549,18 @@ def dbscan(
 ) -> NativeDbscanOutput:
     """Run exact batched KD-tree + Union-Find DBSCAN / connectivity clustering."""
     library = _load_library()
+    _require_real(weights, "weights")
     is_complex = np.iscomplexobj(x)
     x_real = np.ascontiguousarray(np.real(x), dtype=np.float64)
     x_imag: npt.NDArray[np.float64] | None = (
         np.ascontiguousarray(np.imag(x), dtype=np.float64) if is_complex else None
     )
     w_c = np.ascontiguousarray(weights, dtype=np.float64)
+    if x_real.ndim != 3:
+        raise ValueError("x must be a 3D array of shape (cases, n_samples, n_features).")
     case_count, n_samples, n_features = x_real.shape
+    if w_c.shape != (case_count, n_samples):
+        raise ValueError(f"weights must have shape {(case_count, n_samples)}.")
 
     centers_real = np.empty((case_count, cluster_capacity, n_features), dtype=np.float64)
     centers_imag = (
@@ -600,6 +641,8 @@ def knn_top_k(
 ) -> tuple[npt.NDArray[np.int32], npt.NDArray[np.float64]]:
     """Run exact batched host kNN top-k search."""
     library = _load_library()
+    if metric not in METRIC_CODES:
+        raise ValueError(f"Unsupported metric {metric!r}.")
     is_complex = np.iscomplexobj(query) or np.iscomplexobj(support)
     q_real = np.ascontiguousarray(np.real(query), dtype=np.float64)
     q_imag = (
@@ -610,8 +653,16 @@ def knn_top_k(
         np.ascontiguousarray(np.imag(support), dtype=np.float64) if is_complex else None
     )
     mask_u8 = np.ascontiguousarray(support_mask, dtype=np.uint8)
+    if q_real.ndim != 3 or s_real.ndim != 3:
+        raise ValueError(
+            "query and support must be 3D arrays of shape (cases, count, n_features)."
+        )
     case_count, n_queries, n_features = q_real.shape
+    if s_real.shape[0] != case_count or s_real.shape[2] != n_features:
+        raise ValueError("support case count and feature width must match query.")
     n_support = s_real.shape[1]
+    if mask_u8.shape != (case_count, n_support):
+        raise ValueError(f"support_mask must have shape {(case_count, n_support)}.")
 
     indices = np.empty((case_count, n_queries, k), dtype=np.int32)
     distances = np.empty((case_count, n_queries, k), dtype=np.float64)
@@ -651,6 +702,10 @@ def radius_sum(
 ) -> tuple[np.ndarray, npt.NDArray[np.float64]]:
     """Run exact batched host radius weighted sum over support values."""
     library = _load_library()
+    _require_real(support_weight, "support_weight")
+    _require_real(radii, "radii")
+    if metric not in METRIC_CODES:
+        raise ValueError(f"Unsupported metric {metric!r}.")
     q_complex = np.iscomplexobj(query) or np.iscomplexobj(support)
     v_complex = np.iscomplexobj(values)
     q_real = np.ascontiguousarray(np.real(query), dtype=np.float64)
@@ -667,8 +722,20 @@ def radius_sum(
     )
     r_c = np.ascontiguousarray(radii, dtype=np.float64)
 
+    if q_real.ndim != 3 or s_real.ndim != 3 or v_real.ndim != 3:
+        raise ValueError("query, support, and values must be 3D arrays.")
     case_count, n_queries, n_features = q_real.shape
+    if s_real.shape[0] != case_count or s_real.shape[2] != n_features:
+        raise ValueError("support case count and feature width must match query.")
     n_support = s_real.shape[1]
+    if v_real.shape[:2] != (case_count, n_support):
+        raise ValueError("values leading axes must match (cases, n_support).")
+    if mask_u8.shape != (case_count, n_support):
+        raise ValueError(f"support_mask must have shape {(case_count, n_support)}.")
+    if w_c.shape != (case_count, n_support):
+        raise ValueError(f"support_weight must have shape {(case_count, n_support)}.")
+    if r_c.shape != (case_count,):
+        raise ValueError(f"radii must have shape {(case_count,)}.")
     n_channels = v_real.shape[2]
 
     num_real = np.empty((case_count, n_queries, n_channels), dtype=np.float64)

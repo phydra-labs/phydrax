@@ -87,6 +87,29 @@ void test_voxel_observed_pairs_and_extract() {
   PHX_CHECK(phx_mc_voxel_observed_pairs(kN, kN, kN, codes.data(), valid.data(), 2, &pair_count,
                                         pairs.data()) == PHX_MC_OK);
   PHX_CHECK(pair_count == 0);
+
+  // Multi-interface grid with many repeated adjacent voxel pairs deduplicates to sorted uniques.
+  {
+    constexpr int64_t kM = 6;
+    std::vector<int32_t> multi_codes(kM * kM * kM, 0);
+    std::vector<uint8_t> multi_valid(kM * kM * kM, 1);
+    for (int64_t i = 0; i < kM; ++i) {
+      for (int64_t j = 0; j < kM; ++j) {
+        for (int64_t k = 0; k < kM; ++k) {
+          multi_codes[static_cast<std::size_t>((i * kM + j) * kM + k)] =
+              (i < 2) ? 0 : ((j < 3) ? 1 : 2);
+        }
+      }
+    }
+    int64_t mcnt = 0;
+    std::array<int32_t, 8> mpairs{};
+    PHX_CHECK(phx_mc_voxel_observed_pairs(kM, kM, kM, multi_codes.data(), multi_valid.data(), 4,
+                                          &mcnt, mpairs.data()) == PHX_MC_OK);
+    PHX_CHECK(mcnt == 3);
+    PHX_CHECK(mpairs[0] == 0 && mpairs[1] == 1);
+    PHX_CHECK(mpairs[2] == 0 && mpairs[3] == 2);
+    PHX_CHECK(mpairs[4] == 1 && mpairs[5] == 2);
+  }
 }
 
 }  // namespace

@@ -130,15 +130,15 @@ class SupernodalAnalysis:
 
     @property
     def supernode_count(self) -> int:
-        return int(self.supernode_columns.size - 1)
+        return self.supernode_columns.size - 1
 
     @property
     def index_bytes(self) -> int:
         return retained_index_bytes(
             self.size,
             self.supernode_count,
-            int(self.rows.size),
-            int(self.input_sources.size),
+            self.rows.size,
+            self.input_sources.size,
         )
 
     def __hash__(self) -> int:
@@ -695,7 +695,7 @@ def numeric_workspace_bytes(analysis: SupernodalAnalysis, itemsize: int, /) -> i
         live += update * update
     supernodes = analysis.supernode_count
     return (
-        itemsize * (peak + 3 * int(analysis.input_sources.size))
+        itemsize * (peak + 3 * analysis.input_sources.size)
         + analysis.size
         + 6 * 40 * (supernodes + 1)
     )

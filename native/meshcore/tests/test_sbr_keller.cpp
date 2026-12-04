@@ -510,12 +510,25 @@ void test_keller_diffraction_and_unresolved_ray() {
 
   // Unresolved visibility ray reporting: max_traversal_steps = 1 on a 2-leaf (3-node) BVH
   // forces PHX_MC_RAY_TRAVERSAL_CAPACITY_EXHAUSTED -> PHX_MC_UNRESOLVED!
+  // H1 regression: output buffers must be initialized (not caller sentinel garbage).
   {
     req.max_traversal_steps = 1;
     OutputBuffers buf_u;
     phx_mc_sbr_keller_output out_u = buf_u.bind(req.max_paths, req.max_bounces);
     PHX_CHECK(phx_mc_bvh_sbr_keller_discover(&req, &out_u) == PHX_MC_UNRESOLVED);
     PHX_CHECK(out_u.unresolved_ray_status == PHX_MC_RAY_TRAVERSAL_CAPACITY_EXHAUSTED);
+    PHX_CHECK(out_u.valid_path_count == 0);
+    PHX_CHECK(out_u.total_discovered_count == 0);
+    for (uint8_t v : buf_u.valid_mask)
+      PHX_CHECK(v == 0u);
+    for (int32_t b : buf_u.bounce_counts)
+      PHX_CHECK(b == 0);
+    for (uint64_t h : buf_u.path_hashes)
+      PHX_CHECK(h == 0ULL);
+    for (double x : buf_u.vertices)
+      PHX_CHECK(x == 0.0);
+    for (int32_t f : buf_u.face_indices)
+      PHX_CHECK(f == -1);
   }
 
   // Invalid argument refusals.

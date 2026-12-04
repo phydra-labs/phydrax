@@ -492,7 +492,11 @@ class SpatialKdTree {
  public:
   SpatialKdTree(std::size_t n_source, std::size_t dim, const double* source_points,
                 const double* periodic_box)
-      : n_source_(n_source), dim_(dim), source_points_(source_points), periodic_box_(periodic_box) {
+      : n_source_(n_source),
+        dim_(dim),
+        source_points_(source_points),
+        periodic_box_(periodic_box),
+        max_abs_source_(dim, 0.0) {
     order_.resize(n_source_);
     std::iota(order_.begin(), order_.end(), 0);
     wrapped_.resize(n_source_ * dim_);
@@ -503,6 +507,7 @@ class SpatialKdTree {
         for (std::size_t d = 0; d < dim_; ++d) {
           const double box = periodic_box_[d];
           const double x = source_points_[i * dim_ + d];
+          max_abs_source_[d] = std::max(max_abs_source_[d], std::abs(x));
           double w = x - box * std::floor(x / box);
           if (w < 0.0) w = 0.0;
           if (w >= box) w = 0.0;
@@ -515,8 +520,11 @@ class SpatialKdTree {
     build_iterative();
   }
 
-  void query_radius(const double* target_pt, const double* wrapped_target, double radius,
-                    int32_t exclude_index, std::vector<int32_t>& hits) const {
+  double max_abs_source(std::size_t axis) const noexcept { return max_abs_source_[axis]; }
+
+  void query_radius(const double* target_pt, const double* wrapped_target,
+                    const double* wrap_margin, double radius, int32_t exclude_index,
+                    std::vector<int32_t>& hits) const {
     hits.clear();
     if (nodes_.empty()) return;
     const double radius_sq = radius * radius;
@@ -530,7 +538,7 @@ class SpatialKdTree {
       const int32_t nid = stack.back();
       stack.pop_back();
       const KdNode& node = nodes_[static_cast<std::size_t>(nid)];
-      if (min_dist_sq(node, wrapped_target) > prune_sq) {
+      if (min_dist_sq(node, wrapped_target, wrap_margin) > prune_sq) {
         continue;
       }
       if (node.left < 0) {
@@ -552,8 +560,8 @@ class SpatialKdTree {
     std::sort(hits.begin(), hits.end());
   }
 
-  void query_knn(const double* target_pt, const double* wrapped_target, std::size_t k,
-                 int32_t exclude_index, std::vector<KnnEntry>& heap_vec) const {
+  void query_knn(const double* target_pt, const double* wrapped_target, const double* wrap_margin,
+                 std::size_t k, int32_t exclude_index, std::vector<KnnEntry>& heap_vec) const {
     heap_vec.clear();
     if (nodes_.empty() || k == 0) return;
 
@@ -563,7 +571,7 @@ class SpatialKdTree {
     };
     std::vector<StackItem> stack;
     stack.reserve(64);
-    stack.push_back(StackItem{0, min_dist_sq(nodes_[0], wrapped_target)});
+    stack.push_back(StackItem{0, min_dist_sq(nodes_[0], wrapped_target, wrap_margin)});
 
     auto worst_prune_sq = [&]() -> double {
       if (heap_vec.size() < k) return std::numeric_limits<double>::infinity();
@@ -596,9 +604,9 @@ class SpatialKdTree {
         }
       } else {
         const double lb_left =
-            min_dist_sq(nodes_[static_cast<std::size_t>(node.left)], wrapped_target);
+            min_dist_sq(nodes_[static_cast<std::size_t>(node.left)], wrapped_target, wrap_margin);
         const double lb_right =
-            min_dist_sq(nodes_[static_cast<std::size_t>(node.right)], wrapped_target);
+            min_dist_sq(nodes_[static_cast<std::size_t>(node.right)], wrapped_target, wrap_margin);
         const double limit = worst_prune_sq();
         // Push farther child first so closer child is popped first.
         if (lb_left <= lb_right) {
@@ -690,7 +698,8 @@ class SpatialKdTree {
     }
   }
 
-  double min_dist_sq(const KdNode& node, const double* wrapped_target) const noexcept {
+  double min_dist_sq(const KdNode& node, const double* wrapped_target,
+                     const double* wrap_margin) const noexcept {
     const double* lo = bboxes_.data() + node.bbox_offset;
     const double* hi = lo + dim_;
     double sum_sq = 0.0;
@@ -718,8 +727,8 @@ class SpatialKdTree {
           const double d_wrap = (periodic_box_[d] - q) + lo[d];
           diff = std::min(d_direct, d_wrap);
         }
-        // Conservative margin against floor/wrap rounding at periodic seams.
-        diff = std::max(0.0, diff - 1.0e-12 * periodic_box_[d]);
+        // Conservative per-axis margin covering floor/wrap rounding at large coordinates.
+        diff = std::max(0.0, diff - wrap_margin[d]);
         sum_sq += diff * diff;
       }
     }
@@ -730,6 +739,7 @@ class SpatialKdTree {
   std::size_t dim_;
   const double* source_points_;
   const double* periodic_box_;
+  std::vector<double> max_abs_source_;
   std::vector<int32_t> order_;
   std::vector<double> wrapped_;
   std::vector<KdNode> nodes_;
@@ -981,7 +991,7 @@ PHX_COMPUTE_API int32_t phx_compute_dist_partition_proposals(
       }
     }
     const int64_t nnz = offsets[num_rows];
-    if (nnz > 0 && (edge_labels == nullptr || edge_weights == nullptr)) {
+    if (nnz > 0 && edge_labels == nullptr) {
       return PHX_COMPUTE_INVALID_ARGUMENT;
     }
 
@@ -1028,11 +1038,13 @@ PHX_COMPUTE_API int32_t phx_compute_dist_partition_proposals(
           return PHX_COMPUTE_RANGE_ERROR;
         }
         const auto owner = static_cast<std::size_t>(owner32);
+        const int64_t weight =
+            (edge_weights != nullptr) ? edge_weights[static_cast<std::size_t>(e)] : 1;
         if (support_stamp[owner] != ri) {
           support_stamp[owner] = ri;
-          support_val[owner] = edge_weights[static_cast<std::size_t>(e)];
+          support_val[owner] = weight;
         } else {
-          support_val[owner] += edge_weights[static_cast<std::size_t>(e)];
+          support_val[owner] += weight;
         }
       }
 
@@ -1385,6 +1397,8 @@ PHX_COMPUTE_API int32_t phx_compute_shortest_path_field(
     }
 
     // Phase 2: Tight-subgraph linear-time BFS for minimum hop counts.
+    // Check tightness in shifted nonnegative `dist` coordinates before adding `base`
+    // so large positive/negative source offsets never cause catastrophic cancellation.
     constexpr double kEps = std::numeric_limits<double>::epsilon();
     std::vector<uint8_t> is_root(ns, 0);
     std::fill(out_hops, out_hops + nv, -1);
@@ -1394,12 +1408,15 @@ PHX_COMPUTE_API int32_t phx_compute_shortest_path_field(
     for (std::size_t s = 0; s < ns; ++s) {
       const int32_t v32 = sources[s];
       const auto v = static_cast<std::size_t>(v32);
-      const double tol = 64.0 * kEps * std::max(1.0, std::abs(offsets[s]));
-      if (std::isfinite(out_distance[v]) && std::abs(offsets[s] - out_distance[v]) <= tol) {
-        is_root[s] = 1;
-        if (out_hops[v] == -1) {
-          out_hops[v] = 0;
-          bfs_queue.push_back(v32);
+      const double shifted_offset = offsets[s] - base;
+      if (std::isfinite(shifted_offset) && std::isfinite(dist[v])) {
+        const double tol = 64.0 * kEps * std::max({1.0, shifted_offset, dist[v]});
+        if (std::abs(shifted_offset - dist[v]) <= tol) {
+          is_root[s] = 1;
+          if (out_hops[v] == -1) {
+            out_hops[v] = 0;
+            bfs_queue.push_back(v32);
+          }
         }
       }
     }
@@ -1411,9 +1428,9 @@ PHX_COMPUTE_API int32_t phx_compute_shortest_path_field(
       if (edge_valid[e] == 0) continue;
       const auto u = static_cast<std::size_t>(edge_sources[e]);
       const auto v = static_cast<std::size_t>(edge_targets[e]);
-      if (!std::isfinite(out_distance[u]) || !std::isfinite(out_distance[v])) continue;
-      const double tol = 64.0 * kEps * std::max(1.0, std::abs(out_distance[v]));
-      if (std::abs(out_distance[u] + costs[e] - out_distance[v]) <= tol) {
+      if (!std::isfinite(dist[u]) || !std::isfinite(dist[v])) continue;
+      const double tol = 64.0 * kEps * std::max({1.0, dist[u], costs[e], dist[v]});
+      if (std::abs(dist[u] + costs[e] - dist[v]) <= tol) {
         is_tight[e] = 1;
         ++tight_deg[u];
         ++tight_count;
@@ -1542,7 +1559,23 @@ PHX_COMPUTE_API int32_t phx_compute_spatial_query_pairs_create(
       return PHX_COMPUTE_OK;
     }
 
-    const bool use_kdtree = (ns > 64 && d_count <= 16);
+    constexpr double kEps = std::numeric_limits<double>::epsilon();
+    bool use_kdtree = (ns > 64 && d_count <= 16);
+    if (use_kdtree && periodic_box != nullptr) {
+      std::vector<double> max_abs_src(d_count, 0.0);
+      for (std::size_t i = 0; i < ns; ++i) {
+        for (std::size_t d = 0; d < d_count; ++d) {
+          max_abs_src[d] = std::max(max_abs_src[d], std::abs(source_points[i * d_count + d]));
+        }
+      }
+      for (std::size_t d = 0; d < d_count; ++d) {
+        const double src_margin = 4.0 * kEps * max_abs_src[d] + 1.0e-12 * periodic_box[d];
+        if (!std::isfinite(src_margin) || src_margin >= 0.5 * periodic_box[d]) {
+          use_kdtree = false;
+          break;
+        }
+      }
+    }
     std::unique_ptr<SpatialKdTree> tree;
     if (use_kdtree) {
       tree = std::make_unique<SpatialKdTree>(ns, d_count, source_points, periodic_box);
@@ -1552,33 +1585,48 @@ PHX_COMPUTE_API int32_t phx_compute_spatial_query_pairs_create(
     std::vector<int32_t> radius_hits;
     std::vector<KnnEntry> knn_hits;
     std::vector<double> wrapped_target(d_count, 0.0);
+    std::vector<double> wrap_margin(d_count, 0.0);
 
     for (std::size_t t = 0; t < nt; ++t) {
       const auto t32 = static_cast<int32_t>(t);
       const int32_t exclude_idx = (same_points != 0 && include_self == 0) ? t32 : -1;
       const double* target_pt = target_points + t * d_count;
 
-      if (use_kdtree) {
+      bool target_use_kdtree = use_kdtree;
+      if (target_use_kdtree) {
         if (periodic_box == nullptr) {
           std::copy(target_pt, target_pt + d_count, wrapped_target.begin());
         } else {
           for (std::size_t d = 0; d < d_count; ++d) {
             const double box = periodic_box[d];
+            const double margin_d =
+                4.0 * kEps * (tree->max_abs_source(d) + std::abs(target_pt[d])) + 1.0e-12 * box;
+            if (!std::isfinite(margin_d) || margin_d >= 0.5 * box) {
+              target_use_kdtree = false;
+              break;
+            }
+            wrap_margin[d] = margin_d;
             double w = target_pt[d] - box * std::floor(target_pt[d] / box);
             if (w < 0.0) w = 0.0;
             if (w >= box) w = 0.0;
             wrapped_target[d] = w;
           }
         }
+      }
+
+      if (target_use_kdtree) {
+        const double* margin_ptr = periodic_box == nullptr ? nullptr : wrap_margin.data();
         if (has_radius != 0) {
-          tree->query_radius(target_pt, wrapped_target.data(), radius, exclude_idx, radius_hits);
+          tree->query_radius(target_pt, wrapped_target.data(), margin_ptr, radius, exclude_idx,
+                             radius_hits);
           for (const int32_t s_idx : radius_hits) {
             result->sources.push_back(s_idx);
             result->targets.push_back(t32);
           }
         }
         if (k_count > 0) {
-          tree->query_knn(target_pt, wrapped_target.data(), k_count, exclude_idx, knn_hits);
+          tree->query_knn(target_pt, wrapped_target.data(), margin_ptr, k_count, exclude_idx,
+                          knn_hits);
           for (const KnnEntry& entry : knn_hits) {
             result->sources.push_back(entry.source_index);
             result->targets.push_back(t32);

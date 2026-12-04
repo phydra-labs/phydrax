@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <new>
 #include <stdexcept>
@@ -283,19 +284,27 @@ FnPtr resolve_fn(LibHandle handle, const std::string& symbol) noexcept {
   return reinterpret_cast<FnPtr>(addr);  // NOLINT(performance-no-int-to-ptr)
 }
 
-struct BackendState {
-  std::mutex mutex;
-  LibHandle handle = nullptr;
-  bool bound = false;
+struct BoundLibrary {
+  LibHandle main_handle = nullptr;
+  LibHandle ecp_handle = nullptr;
   phx_libcint_symbol_table table{};
-  std::string bound_label;
+  std::string label;
 
-  ~BackendState() {
-    if (handle != nullptr) {
-      close_shared_library(handle);
-      handle = nullptr;
+  ~BoundLibrary() {
+    if (ecp_handle != nullptr) {
+      close_shared_library(ecp_handle);
+      ecp_handle = nullptr;
+    }
+    if (main_handle != nullptr) {
+      close_shared_library(main_handle);
+      main_handle = nullptr;
     }
   }
+};
+
+struct BackendState {
+  std::mutex mutex;
+  std::shared_ptr<const BoundLibrary> active;
 };
 
 BackendState& backend_state() {
@@ -303,56 +312,126 @@ BackendState& backend_state() {
   return instance;
 }
 
-bool snapshot_table(phx_libcint_symbol_table& out) {
+std::shared_ptr<const BoundLibrary> snapshot_library() {
   BackendState& state = backend_state();
   const std::lock_guard lock(state.mutex);
-  if (!state.bound) return false;
-  out = state.table;
-  return true;
+  return state.active;
+}
+
+std::string parent_directory(const std::string& path) {
+  const std::size_t pos = path.find_last_of("/\\");
+  if (pos == std::string::npos) return {};
+  return path.substr(0, pos + 1);
+}
+
+LibHandle open_sibling_cgto(const std::string& libcint_path) noexcept {
+  const std::string dir = parent_directory(libcint_path);
+#if defined(_WIN32)
+  constexpr std::array<const char*, 2> kCandidates = {"libcgto.dll", "cgto.dll"};
+#elif defined(__APPLE__)
+  constexpr std::array<const char*, 2> kCandidates = {"libcgto.dylib", "libcgto.so"};
+#else
+  constexpr std::array<const char*, 1> kCandidates = {"libcgto.so"};
+#endif
+  for (const char* name : kCandidates) {
+    const std::string candidate = dir + name;
+    if (LibHandle h = open_shared_library(candidate.c_str()); h != nullptr) {
+      return h;
+    }
+  }
+  return nullptr;
+}
+
+int32_t load_bound_library(const std::string& target,
+                           std::shared_ptr<const BoundLibrary>& out_lib) {
+  auto lib = std::make_shared<BoundLibrary>();
+  lib->main_handle = open_shared_library(target.c_str());
+  if (lib->main_handle == nullptr) {
+    return PHX_LIBCINT_LOAD_FAILURE;
+  }
+  phx_libcint_symbol_table& tbl = lib->table;
+  tbl.gto_norm = resolve_fn<phx_cint_gto_norm_fn>(lib->main_handle, "CINTgto_norm");
+  for (int32_t i = 0; i < PHX_LIBCINT_1E_COUNT; ++i) {
+    tbl.int1e_sph[i] =
+        resolve_fn<phx_cint_kernel_fn>(lib->main_handle, std::string(kInt1eNames[i]) + "_sph");
+    tbl.int1e_cart[i] =
+        resolve_fn<phx_cint_kernel_fn>(lib->main_handle, std::string(kInt1eNames[i]) + "_cart");
+  }
+  for (int32_t i = 0; i < PHX_LIBCINT_2E_COUNT; ++i) {
+    tbl.int2e_sph[i] =
+        resolve_fn<phx_cint_kernel_fn>(lib->main_handle, std::string(kInt2eNames[i]) + "_sph");
+    tbl.int2e_cart[i] =
+        resolve_fn<phx_cint_kernel_fn>(lib->main_handle, std::string(kInt2eNames[i]) + "_cart");
+  }
+  for (int32_t i = 0; i < PHX_LIBCINT_DF_COUNT; ++i) {
+    tbl.df_sph[i] =
+        resolve_fn<phx_cint_kernel_fn>(lib->main_handle, std::string(kDfNames[i]) + "_sph");
+    tbl.df_cart[i] =
+        resolve_fn<phx_cint_kernel_fn>(lib->main_handle, std::string(kDfNames[i]) + "_cart");
+  }
+  tbl.int2e_opt_init = resolve_fn<phx_cint_opt_init_fn>(lib->main_handle, "int2e_optimizer");
+  tbl.int3c2e_opt_init = resolve_fn<phx_cint_opt_init_fn>(lib->main_handle, "int3c2e_optimizer");
+  tbl.int2c2e_opt_init = resolve_fn<phx_cint_opt_init_fn>(lib->main_handle, "int2c2e_optimizer");
+  tbl.opt_del = resolve_fn<phx_cint_opt_del_fn>(lib->main_handle, "CINTdel_optimizer");
+
+  if (tbl.int1e_sph[PHX_LIBCINT_1E_OVLP] == nullptr ||
+      tbl.int1e_cart[PHX_LIBCINT_1E_OVLP] == nullptr ||
+      tbl.int2e_sph[PHX_LIBCINT_2E_ERI] == nullptr ||
+      tbl.int2e_cart[PHX_LIBCINT_2E_ERI] == nullptr) {
+    return PHX_LIBCINT_SYMBOL_MISSING;
+  }
+
+  // PySCF ships ECPscalar_* kernels in a sibling libcgto shared library rather
+  // than libcint itself. Bind missing ECP symbols from sibling libcgto if present.
+  bool missing_ecp = false;
+  for (int32_t i = PHX_LIBCINT_1E_ECP_SCALAR; i < PHX_LIBCINT_1E_COUNT; ++i) {
+    if (tbl.int1e_sph[i] == nullptr || tbl.int1e_cart[i] == nullptr) {
+      missing_ecp = true;
+      break;
+    }
+  }
+  if (missing_ecp) {
+    LibHandle cgto = open_sibling_cgto(target);
+    if (cgto != nullptr) {
+      bool resolved_any = false;
+      for (int32_t i = PHX_LIBCINT_1E_ECP_SCALAR; i < PHX_LIBCINT_1E_COUNT; ++i) {
+        if (tbl.int1e_sph[i] == nullptr) {
+          tbl.int1e_sph[i] =
+              resolve_fn<phx_cint_kernel_fn>(cgto, std::string(kInt1eNames[i]) + "_sph");
+          resolved_any = resolved_any || (tbl.int1e_sph[i] != nullptr);
+        }
+        if (tbl.int1e_cart[i] == nullptr) {
+          tbl.int1e_cart[i] =
+              resolve_fn<phx_cint_kernel_fn>(cgto, std::string(kInt1eNames[i]) + "_cart");
+          resolved_any = resolved_any || (tbl.int1e_cart[i] != nullptr);
+        }
+      }
+      if (resolved_any) {
+        lib->ecp_handle = cgto;
+      } else {
+        close_shared_library(cgto);
+      }
+    }
+  }
+
+  lib->label = target;
+  out_lib = std::move(lib);
+  return PHX_LIBCINT_OK;
 }
 
 void ensure_default_bound() {
 #if defined(PHX_LIBCINT_DEFAULT_LIB_PATH)
   if (PHX_LIBCINT_DEFAULT_LIB_PATH[0] != '\0') {
     BackendState& state = backend_state();
-    const std::lock_guard lock(state.mutex);
-    if (!state.bound) {
-      // Unlock before calling bind helper.
-      // Done inline below to avoid recursive lock.
-      LibHandle handle = open_shared_library(PHX_LIBCINT_DEFAULT_LIB_PATH);
-      if (handle != nullptr) {
-        phx_libcint_symbol_table tbl{};
-        tbl.gto_norm = resolve_fn<phx_cint_gto_norm_fn>(handle, "CINTgto_norm");
-        for (int32_t i = 0; i < PHX_LIBCINT_1E_COUNT; ++i) {
-          tbl.int1e_sph[i] =
-              resolve_fn<phx_cint_kernel_fn>(handle, std::string(kInt1eNames[i]) + "_sph");
-          tbl.int1e_cart[i] =
-              resolve_fn<phx_cint_kernel_fn>(handle, std::string(kInt1eNames[i]) + "_cart");
-        }
-        for (int32_t i = 0; i < PHX_LIBCINT_2E_COUNT; ++i) {
-          tbl.int2e_sph[i] =
-              resolve_fn<phx_cint_kernel_fn>(handle, std::string(kInt2eNames[i]) + "_sph");
-          tbl.int2e_cart[i] =
-              resolve_fn<phx_cint_kernel_fn>(handle, std::string(kInt2eNames[i]) + "_cart");
-        }
-        for (int32_t i = 0; i < PHX_LIBCINT_DF_COUNT; ++i) {
-          tbl.df_sph[i] = resolve_fn<phx_cint_kernel_fn>(handle, std::string(kDfNames[i]) + "_sph");
-          tbl.df_cart[i] =
-              resolve_fn<phx_cint_kernel_fn>(handle, std::string(kDfNames[i]) + "_cart");
-        }
-        tbl.int2e_opt_init = resolve_fn<phx_cint_opt_init_fn>(handle, "int2e_optimizer");
-        tbl.int3c2e_opt_init = resolve_fn<phx_cint_opt_init_fn>(handle, "int3c2e_optimizer");
-        tbl.int2c2e_opt_init = resolve_fn<phx_cint_opt_init_fn>(handle, "int2c2e_optimizer");
-        tbl.opt_del = resolve_fn<phx_cint_opt_del_fn>(handle, "CINTdel_optimizer");
-        if (tbl.int1e_sph[PHX_LIBCINT_1E_OVLP] != nullptr &&
-            tbl.int2e_sph[PHX_LIBCINT_2E_ERI] != nullptr) {
-          state.handle = handle;
-          state.table = tbl;
-          state.bound = true;
-          state.bound_label = PHX_LIBCINT_DEFAULT_LIB_PATH;
-        } else {
-          close_shared_library(handle);
-        }
+    {
+      const std::lock_guard lock(state.mutex);
+      if (state.active != nullptr) return;
+    }
+    std::shared_ptr<const BoundLibrary> loaded;
+    if (load_bound_library(PHX_LIBCINT_DEFAULT_LIB_PATH, loaded) == PHX_LIBCINT_OK) {
+      const std::lock_guard lock(state.mutex);
+      if (state.active == nullptr) {
+        state.active = std::move(loaded);
       }
     }
   }
@@ -408,6 +487,40 @@ void run_deterministic_workers(std::size_t total_tasks, int32_t num_threads, Bod
   }
 }
 
+template <class Body>
+void run_deterministic_strided_workers(std::size_t total_tasks, int32_t num_threads, Body&& body) {
+  if (total_tasks == 0) return;
+  const std::size_t workers = std::min<std::size_t>(
+      total_tasks, static_cast<std::size_t>(std::max<int32_t>(1, num_threads)));
+  if (workers <= 1) {
+    body(std::size_t{0}, std::size_t{1});
+    return;
+  }
+  std::vector<std::thread> threads;
+  threads.reserve(workers - 1);
+  std::vector<std::exception_ptr> errors(workers);
+  for (std::size_t w = 1; w < workers; ++w) {
+    threads.emplace_back([&, w, workers]() noexcept {
+      try {
+        body(w, workers);
+      } catch (...) {
+        errors[w] = std::current_exception();
+      }
+    });
+  }
+  try {
+    body(std::size_t{0}, workers);
+  } catch (...) {
+    errors[0] = std::current_exception();
+  }
+  for (std::thread& t : threads) {
+    if (t.joinable()) t.join();
+  }
+  for (const std::exception_ptr& err : errors) {
+    if (err) std::rethrow_exception(err);
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Shell layout validation & AO offset computation
 // ---------------------------------------------------------------------------
@@ -447,13 +560,48 @@ int32_t validate_atm_bas_env(const int32_t* atm, int32_t natm, const int32_t* ba
     return PHX_LIBCINT_NONFINITE_INPUT;
   }
 
+  auto parse_env_int = [](double val, int64_t& out) noexcept -> bool {
+    if (!std::isfinite(val)) return false;
+    const double trunc_val = std::trunc(val);
+    if (val != trunc_val) return false;
+    if (trunc_val < static_cast<double>(std::numeric_limits<int32_t>::min()) ||
+        trunc_val > static_cast<double>(std::numeric_limits<int32_t>::max())) {
+      return false;
+    }
+    out = static_cast<int64_t>(trunc_val);
+    return true;
+  };
+
+  if (allow_ecp_tail) {
+    int64_t ecp_offset = 0;
+    int64_t necpbas = 0;
+    int64_t rinv_atom = 0;
+    if (!parse_env_int(env[PHX_LIBCINT_AS_ECPBAS_OFFSET], ecp_offset) ||
+        !parse_env_int(env[PHX_LIBCINT_AS_NECPBAS], necpbas) ||
+        !parse_env_int(env[PHX_LIBCINT_AS_RINV_ORIG_ATOM], rinv_atom)) {
+      return PHX_LIBCINT_INVALID_INPUT;
+    }
+    if (ecp_offset < static_cast<int64_t>(nbas_ao) || necpbas < 0 ||
+        ecp_offset + necpbas > static_cast<int64_t>(nbas_total)) {
+      return PHX_LIBCINT_INVALID_INPUT;
+    }
+    if (rinv_atom < 0 || rinv_atom >= static_cast<int64_t>(natm)) {
+      return PHX_LIBCINT_INVALID_INPUT;
+    }
+  }
+
   for (int32_t a = 0; a < natm; ++a) {
     const int32_t ptr_coord = atm[a * PHX_LIBCINT_ATM_SLOTS + PHX_LIBCINT_PTR_COORD];
     if (ptr_coord < 0 || static_cast<int64_t>(ptr_coord) + 3 > env_size) {
       return PHX_LIBCINT_INVALID_INPUT;
     }
     const int32_t nuc_mod = atm[a * PHX_LIBCINT_ATM_SLOTS + PHX_LIBCINT_NUC_MOD_OF];
-    if (nuc_mod == 3) {
+    if (nuc_mod == 2) {
+      const int32_t ptr_zeta = atm[a * PHX_LIBCINT_ATM_SLOTS + PHX_LIBCINT_PTR_ZETA];
+      if (ptr_zeta < 0 || static_cast<int64_t>(ptr_zeta) + 1 > env_size || env[ptr_zeta] < 0.0) {
+        return PHX_LIBCINT_INVALID_INPUT;
+      }
+    } else if (nuc_mod == 3) {
       const int32_t ptr_fc = atm[a * PHX_LIBCINT_ATM_SLOTS + PHX_LIBCINT_PTR_FRAC_CHARGE];
       if (ptr_fc < 0 || static_cast<int64_t>(ptr_fc) + 1 > env_size) {
         return PHX_LIBCINT_INVALID_INPUT;
@@ -527,12 +675,22 @@ int32_t validate_atm_bas_env(const int32_t* atm, int32_t natm, const int32_t* ba
   return PHX_LIBCINT_OK;
 }
 
+inline double* ensure_cache_for_shells(phx_cint_kernel_fn fn, int* shls, int* atm, int natm,
+                                       int* bas, int nbas, double* env, void* opt,
+                                       std::vector<double>& cache) {
+  const int needed = fn(nullptr, nullptr, shls, atm, natm, bas, nbas, env, opt, nullptr);
+  if (needed > 0 && static_cast<std::size_t>(needed) > cache.size()) {
+    cache.resize(static_cast<std::size_t>(needed), 0.0);
+  }
+  return cache.empty() ? nullptr : cache.data();
+}
+
 std::size_t query_cache_size_1e(phx_cint_kernel_fn fn, int* atm, int natm, int* bas, int nbas,
-                                double* env, int32_t nbas_shells) {
+                                double* env, void* opt, int32_t nbas_shells) {
   std::size_t max_cache = 0;
   for (int32_t i = 0; i < nbas_shells; ++i) {
     int shls[2] = {static_cast<int>(i), static_cast<int>(i)};
-    const int needed = fn(nullptr, nullptr, shls, atm, natm, bas, nbas, env, nullptr, nullptr);
+    const int needed = fn(nullptr, nullptr, shls, atm, natm, bas, nbas, env, opt, nullptr);
     if (needed > 0) max_cache = std::max(max_cache, static_cast<std::size_t>(needed));
   }
   return max_cache;
@@ -621,7 +779,6 @@ int32_t compute_schwarz_internal(phx_cint_kernel_fn eri_fn, void* opt, int* atm,
       pairs.size(), num_threads, [&](std::size_t, std::size_t begin, std::size_t end) {
         std::vector<double> buf(d4, 0.0);
         std::vector<double> cache(cache_size, 0.0);
-        double* cache_ptr = cache.empty() ? nullptr : cache.data();
         for (std::size_t idx = begin; idx < end; ++idx) {
           const int32_t i = pairs[idx].i;
           const int32_t j = pairs[idx].j;
@@ -629,6 +786,8 @@ int32_t compute_schwarz_internal(phx_cint_kernel_fn eri_fn, void* opt, int* atm,
           const int32_t dj = layout.ao_dims[static_cast<std::size_t>(j)];
           int shls[4] = {i, j, i, j};
           int dims[4] = {di, dj, di, dj};
+          double* cache_ptr =
+              ensure_cache_for_shells(eri_fn, shls, atm, natm, bas, nbas, env, opt, cache);
           const int nz = eri_fn(buf.data(), dims, shls, atm, natm, bas, nbas, env, opt, cache_ptr);
           double max_diag = 0.0;
           if (nz != 0) {
@@ -835,6 +994,13 @@ xla::ffi::Error ffi_direct_jk_impl(xla::ffi::BufferR2<xla::ffi::S32> atm,
     return xla::ffi::Error::InvalidArgument(
         "phydrax_cpu_libcint_direct_jk: invalid atm/bas/density shapes.");
   }
+  const auto j_dims = out_j->dimensions();
+  const auto k_dims = out_k->dimensions();
+  if (j_dims[0] != d_dims[0] || j_dims[1] != d_dims[1] || k_dims[0] != d_dims[0] ||
+      k_dims[1] != d_dims[1]) {
+    return xla::ffi::Error::InvalidArgument(
+        "phydrax_cpu_libcint_direct_jk: output J/K shapes must match density shape.");
+  }
   int64_t retained = 0;
   int64_t screened = 0;
   const int32_t status =
@@ -1025,50 +1191,17 @@ int32_t phx_libcint_bind_library(const char* path) {
     } else {
       return PHX_LIBCINT_INVALID_ARGUMENT;
     }
-    LibHandle handle = open_shared_library(target.c_str());
-    if (handle == nullptr) {
-      return PHX_LIBCINT_LOAD_FAILURE;
-    }
-    phx_libcint_symbol_table tbl{};
-    tbl.gto_norm = resolve_fn<phx_cint_gto_norm_fn>(handle, "CINTgto_norm");
-    for (int32_t i = 0; i < PHX_LIBCINT_1E_COUNT; ++i) {
-      tbl.int1e_sph[i] =
-          resolve_fn<phx_cint_kernel_fn>(handle, std::string(kInt1eNames[i]) + "_sph");
-      tbl.int1e_cart[i] =
-          resolve_fn<phx_cint_kernel_fn>(handle, std::string(kInt1eNames[i]) + "_cart");
-    }
-    for (int32_t i = 0; i < PHX_LIBCINT_2E_COUNT; ++i) {
-      tbl.int2e_sph[i] =
-          resolve_fn<phx_cint_kernel_fn>(handle, std::string(kInt2eNames[i]) + "_sph");
-      tbl.int2e_cart[i] =
-          resolve_fn<phx_cint_kernel_fn>(handle, std::string(kInt2eNames[i]) + "_cart");
-    }
-    for (int32_t i = 0; i < PHX_LIBCINT_DF_COUNT; ++i) {
-      tbl.df_sph[i] = resolve_fn<phx_cint_kernel_fn>(handle, std::string(kDfNames[i]) + "_sph");
-      tbl.df_cart[i] = resolve_fn<phx_cint_kernel_fn>(handle, std::string(kDfNames[i]) + "_cart");
-    }
-    tbl.int2e_opt_init = resolve_fn<phx_cint_opt_init_fn>(handle, "int2e_optimizer");
-    tbl.int3c2e_opt_init = resolve_fn<phx_cint_opt_init_fn>(handle, "int3c2e_optimizer");
-    tbl.int2c2e_opt_init = resolve_fn<phx_cint_opt_init_fn>(handle, "int2c2e_optimizer");
-    tbl.opt_del = resolve_fn<phx_cint_opt_del_fn>(handle, "CINTdel_optimizer");
+    std::shared_ptr<const BoundLibrary> loaded;
+    const int32_t status = load_bound_library(target, loaded);
+    if (status != PHX_LIBCINT_OK) return status;
 
-    if (tbl.int1e_sph[PHX_LIBCINT_1E_OVLP] == nullptr ||
-        tbl.int1e_cart[PHX_LIBCINT_1E_OVLP] == nullptr ||
-        tbl.int2e_sph[PHX_LIBCINT_2E_ERI] == nullptr ||
-        tbl.int2e_cart[PHX_LIBCINT_2E_ERI] == nullptr) {
-      close_shared_library(handle);
-      return PHX_LIBCINT_SYMBOL_MISSING;
+    std::shared_ptr<const BoundLibrary> previous;
+    {
+      BackendState& state = backend_state();
+      const std::lock_guard lock(state.mutex);
+      previous = std::move(state.active);
+      state.active = std::move(loaded);
     }
-
-    BackendState& state = backend_state();
-    const std::lock_guard lock(state.mutex);
-    if (state.handle != nullptr) {
-      close_shared_library(state.handle);
-    }
-    state.handle = handle;
-    state.table = tbl;
-    state.bound = true;
-    state.bound_label = std::move(target);
     return PHX_LIBCINT_OK;
   });
 }
@@ -1088,54 +1221,56 @@ int32_t phx_libcint_bind_table(const phx_libcint_symbol_table* table, const char
     }
     if (!has_any) return PHX_LIBCINT_INVALID_ARGUMENT;
 
-    std::string text = (label != nullptr && label[0] != '\0') ? label : "custom-table";
-    BackendState& state = backend_state();
-    const std::lock_guard lock(state.mutex);
-    if (state.handle != nullptr) {
-      close_shared_library(state.handle);
-      state.handle = nullptr;
+    auto bound = std::make_shared<BoundLibrary>();
+    bound->table = *table;
+    bound->label = (label != nullptr && label[0] != '\0') ? label : "custom-table";
+
+    std::shared_ptr<const BoundLibrary> previous;
+    {
+      BackendState& state = backend_state();
+      const std::lock_guard lock(state.mutex);
+      previous = std::move(state.active);
+      state.active = std::move(bound);
     }
-    state.table = *table;
-    state.bound = true;
-    state.bound_label = std::move(text);
     return PHX_LIBCINT_OK;
   });
 }
 
 int32_t phx_libcint_unbind_library(void) {
   return guarded([&]() -> int32_t {
-    BackendState& state = backend_state();
-    const std::lock_guard lock(state.mutex);
-    if (state.handle != nullptr) {
-      close_shared_library(state.handle);
-      state.handle = nullptr;
+    std::shared_ptr<const BoundLibrary> previous;
+    {
+      BackendState& state = backend_state();
+      const std::lock_guard lock(state.mutex);
+      previous = std::move(state.active);
     }
-    state.table = phx_libcint_symbol_table{};
-    state.bound = false;
-    state.bound_label.clear();
     return PHX_LIBCINT_OK;
   });
 }
 
 int32_t phx_libcint_is_bound(void) {
   ensure_default_bound();
-  BackendState& state = backend_state();
-  const std::lock_guard lock(state.mutex);
-  return state.bound ? 1 : 0;
+  return snapshot_library() != nullptr ? 1 : 0;
 }
 
 const char* phx_libcint_bound_path(void) {
   ensure_default_bound();
-  BackendState& state = backend_state();
-  const std::lock_guard lock(state.mutex);
-  return state.bound ? state.bound_label.c_str() : "";
+  const auto lib = snapshot_library();
+  thread_local std::string cached_path;
+  if (lib != nullptr) {
+    cached_path = lib->label;
+  } else {
+    cached_path.clear();
+  }
+  return cached_path.c_str();
 }
 
 int32_t phx_libcint_has_symbol(int32_t category, int32_t op_code, int32_t is_sph) {
   if (is_sph != 0 && is_sph != 1) return 0;
   ensure_default_bound();
-  phx_libcint_symbol_table tbl{};
-  if (!snapshot_table(tbl)) return 0;
+  const auto lib = snapshot_library();
+  if (lib == nullptr) return 0;
+  const phx_libcint_symbol_table& tbl = lib->table;
   switch (category) {
     case PHX_LIBCINT_CAT_INT1E:
       if (op_code < 0 || op_code >= PHX_LIBCINT_1E_COUNT) return 0;
@@ -1176,9 +1311,9 @@ int32_t phx_libcint_gto_norm(int32_t angular_momentum, double exponent, double* 
       return PHX_LIBCINT_NONFINITE_INPUT;
     }
     ensure_default_bound();
-    phx_libcint_symbol_table tbl{};
-    if (snapshot_table(tbl) && tbl.gto_norm != nullptr) {
-      *out_norm = tbl.gto_norm(static_cast<int>(angular_momentum), exponent);
+    const auto lib = snapshot_library();
+    if (lib != nullptr && lib->table.gto_norm != nullptr) {
+      *out_norm = lib->table.gto_norm(static_cast<int>(angular_momentum), exponent);
       return std::isfinite(*out_norm) ? PHX_LIBCINT_OK : PHX_LIBCINT_RANGE_ERROR;
     }
     // Exact analytical fallback matching libcint CINTgto_norm(n, a):
@@ -1202,12 +1337,14 @@ int32_t phx_libcint_int1e(int32_t op_code, int32_t is_sph, const int32_t* atm, i
                           const double* env, int64_t env_size, int32_t num_threads, double* out,
                           int64_t out_size) {
   return guarded([&]() -> int32_t {
-    if (op_code < 0 || op_code >= PHX_LIBCINT_1E_COUNT || num_threads <= 0 || out == nullptr) {
+    if (op_code < 0 || op_code >= PHX_LIBCINT_1E_COUNT || (is_sph != 0 && is_sph != 1) ||
+        num_threads <= 0 || out == nullptr) {
       return PHX_LIBCINT_INVALID_ARGUMENT;
     }
     ensure_default_bound();
-    phx_libcint_symbol_table tbl{};
-    if (!snapshot_table(tbl)) return PHX_LIBCINT_NOT_BOUND;
+    const auto lib = snapshot_library();
+    if (lib == nullptr) return PHX_LIBCINT_NOT_BOUND;
+    const phx_libcint_symbol_table& tbl = lib->table;
     const phx_cint_kernel_fn fn = is_sph ? tbl.int1e_sph[op_code] : tbl.int1e_cart[op_code];
     if (fn == nullptr) return PHX_LIBCINT_SYMBOL_MISSING;
 
@@ -1261,13 +1398,12 @@ int32_t phx_libcint_int1e(int32_t op_code, int32_t is_sph, const int32_t* atm, i
       return PHX_LIBCINT_INDEX_RANGE_ERROR;
     }
     const std::size_t cache_size = query_cache_size_1e(fn, atm_buf.data(), natm, bas_buf.data(),
-                                                       nbas_ao, env_buf.data(), nbas_ao);
+                                                       nbas_ao, env_buf.data(), nullptr, nbas_ao);
 
     run_deterministic_workers(
         pairs.size(), num_threads, [&](std::size_t, std::size_t begin, std::size_t end) {
           std::vector<double> buf(buf_elems, 0.0);
           std::vector<double> cache(cache_size, 0.0);
-          double* cache_ptr = cache.empty() ? nullptr : cache.data();
           for (std::size_t idx = begin; idx < end; ++idx) {
             const int32_t i = pairs[idx].i;
             const int32_t j = pairs[idx].j;
@@ -1277,6 +1413,9 @@ int32_t phx_libcint_int1e(int32_t op_code, int32_t is_sph, const int32_t* atm, i
             const int32_t oj = layout.ao_offsets[static_cast<std::size_t>(j)];
             int shls[2] = {i, j};
             int dims[2] = {di, dj};
+            double* cache_ptr =
+                ensure_cache_for_shells(fn, shls, atm_buf.data(), natm, bas_buf.data(), nbas_ao,
+                                        env_buf.data(), nullptr, cache);
             const int nz = fn(buf.data(), dims, shls, atm_buf.data(), natm, bas_buf.data(), nbas_ao,
                               env_buf.data(), nullptr, cache_ptr);
             if (nz == 0) continue;
@@ -1312,10 +1451,13 @@ int32_t phx_libcint_schwarz_bounds(int32_t is_sph, const int32_t* atm, int32_t n
                                    int64_t env_size, int32_t num_threads, double* out_bounds,
                                    int64_t out_size) {
   return guarded([&]() -> int32_t {
-    if (num_threads <= 0 || out_bounds == nullptr) return PHX_LIBCINT_INVALID_ARGUMENT;
+    if ((is_sph != 0 && is_sph != 1) || num_threads <= 0 || out_bounds == nullptr) {
+      return PHX_LIBCINT_INVALID_ARGUMENT;
+    }
     ensure_default_bound();
-    phx_libcint_symbol_table tbl{};
-    if (!snapshot_table(tbl)) return PHX_LIBCINT_NOT_BOUND;
+    const auto lib = snapshot_library();
+    if (lib == nullptr) return PHX_LIBCINT_NOT_BOUND;
+    const phx_libcint_symbol_table& tbl = lib->table;
     const phx_cint_kernel_fn eri_fn =
         is_sph ? tbl.int2e_sph[PHX_LIBCINT_2E_ERI] : tbl.int2e_cart[PHX_LIBCINT_2E_ERI];
     if (eri_fn == nullptr) return PHX_LIBCINT_SYMBOL_MISSING;
@@ -1359,17 +1501,23 @@ int32_t phx_libcint_int2e(int32_t op_code, int32_t is_sph, const int32_t* atm, i
                           double screening_threshold, int32_t num_threads, double* out,
                           int64_t out_size) {
   return guarded([&]() -> int32_t {
-    if (op_code < 0 || op_code >= PHX_LIBCINT_2E_COUNT || num_threads <= 0 || out == nullptr) {
+    if (op_code < 0 || op_code >= PHX_LIBCINT_2E_COUNT || (is_sph != 0 && is_sph != 1) ||
+        num_threads <= 0 || out == nullptr) {
       return PHX_LIBCINT_INVALID_ARGUMENT;
     }
     if (!std::isfinite(screening_threshold) || screening_threshold < 0.0) {
       return PHX_LIBCINT_NONFINITE_INPUT;
     }
     ensure_default_bound();
-    phx_libcint_symbol_table tbl{};
-    if (!snapshot_table(tbl)) return PHX_LIBCINT_NOT_BOUND;
+    const auto lib = snapshot_library();
+    if (lib == nullptr) return PHX_LIBCINT_NOT_BOUND;
+    const phx_libcint_symbol_table& tbl = lib->table;
     const phx_cint_kernel_fn fn = is_sph ? tbl.int2e_sph[op_code] : tbl.int2e_cart[op_code];
     if (fn == nullptr) return PHX_LIBCINT_SYMBOL_MISSING;
+    const bool use_schwarz = screening_threshold > 0.0;
+    const phx_cint_kernel_fn eri_fn =
+        is_sph ? tbl.int2e_sph[PHX_LIBCINT_2E_ERI] : tbl.int2e_cart[PHX_LIBCINT_2E_ERI];
+    if (use_schwarz && eri_fn == nullptr) return PHX_LIBCINT_SYMBOL_MISSING;
 
     ShellLayout layout;
     std::vector<int> atm_buf;
@@ -1400,124 +1548,133 @@ int32_t phx_libcint_int2e(int32_t op_code, int32_t is_sph, const int32_t* atm, i
     }
 
     const phx_cint_opt_init_fn opt_init =
-        (op_code == PHX_LIBCINT_2E_ERI) ? tbl.int2e_opt_init : nullptr;
-    const ScopedCintOpt opt(opt_init, tbl.opt_del, atm_buf.data(), natm, bas_buf.data(), nbas,
-                            env_buf.data());
+        (op_code == PHX_LIBCINT_2E_ERI || use_schwarz) ? tbl.int2e_opt_init : nullptr;
+    const ScopedCintOpt eri_opt(opt_init, tbl.opt_del, atm_buf.data(), natm, bas_buf.data(), nbas,
+                                env_buf.data());
 
     std::vector<double> schwarz;
-    const bool use_schwarz = (op_code == PHX_LIBCINT_2E_ERI) && (screening_threshold > 0.0);
     if (use_schwarz) {
       const int32_t s_status =
-          compute_schwarz_internal(fn, opt.get(), atm_buf.data(), natm, bas_buf.data(), nbas,
-                                   env_buf.data(), layout, num_threads, schwarz);
+          compute_schwarz_internal(eri_fn, eri_opt.get(), atm_buf.data(), natm, bas_buf.data(),
+                                   nbas, env_buf.data(), layout, num_threads, schwarz);
       if (s_status != PHX_LIBCINT_OK) return s_status;
     }
 
+    void* const eval_opt = (op_code == PHX_LIBCINT_2E_ERI) ? eri_opt.get() : nullptr;
     const std::size_t cache_size = query_cache_size_2e(fn, atm_buf.data(), natm, bas_buf.data(),
-                                                       nbas, env_buf.data(), opt.get(), nbas);
+                                                       nbas, env_buf.data(), eval_opt, nbas);
 
-    struct Quartet {
+    struct Pair {
       int32_t i;
       int32_t j;
-      int32_t k;
-      int32_t l;
     };
-    std::vector<Quartet> tasks;
     if (op_code == PHX_LIBCINT_2E_ERI) {
-      const std::size_t npairs =
-          static_cast<std::size_t>(nbas) * (static_cast<std::size_t>(nbas) + 1) / 2;
-      tasks.reserve(npairs * (npairs + 1) / 2);
+      std::vector<Pair> pairs;
+      pairs.reserve(static_cast<std::size_t>(nbas) * (static_cast<std::size_t>(nbas) + 1) / 2);
       for (int32_t i = 0; i < nbas; ++i) {
-        for (int32_t j = i; j < nbas; ++j) {
-          const int64_t ij = static_cast<int64_t>(j) * (j + 1) / 2 + i;
-          for (int32_t k = 0; k < nbas; ++k) {
-            for (int32_t l = k; l < nbas; ++l) {
-              const int64_t kl = static_cast<int64_t>(l) * (l + 1) / 2 + k;
-              if (kl < ij) continue;
-              if (use_schwarz) {
-                const double qij = schwarz[static_cast<std::size_t>(i) * nbas + j];
-                const double qkl = schwarz[static_cast<std::size_t>(k) * nbas + l];
-                if (qij * qkl < screening_threshold) continue;
-              }
-              tasks.push_back(Quartet{i, j, k, l});
-            }
-          }
-        }
+        for (int32_t j = i; j < nbas; ++j)
+          pairs.push_back(Pair{i, j});
       }
-      run_deterministic_workers(
-          tasks.size(), num_threads, [&](std::size_t, std::size_t begin, std::size_t end) {
+      run_deterministic_strided_workers(
+          pairs.size(), num_threads, [&](std::size_t w, std::size_t workers) {
             std::vector<double> buf(buf_elems, 0.0);
             std::vector<double> cache(cache_size, 0.0);
-            double* cache_ptr = cache.empty() ? nullptr : cache.data();
-            for (std::size_t idx = begin; idx < end; ++idx) {
-              const Quartet& q = tasks[idx];
-              const int32_t di = layout.ao_dims[static_cast<std::size_t>(q.i)];
-              const int32_t dj = layout.ao_dims[static_cast<std::size_t>(q.j)];
-              const int32_t dk = layout.ao_dims[static_cast<std::size_t>(q.k)];
-              const int32_t dl = layout.ao_dims[static_cast<std::size_t>(q.l)];
-              int shls[4] = {q.i, q.j, q.k, q.l};
-              int dims[4] = {di, dj, dk, dl};
-              const int nz = fn(buf.data(), dims, shls, atm_buf.data(), natm, bas_buf.data(), nbas,
-                                env_buf.data(), opt.get(), cache_ptr);
-              if (nz == 0) continue;
-              scatter_quartet_8fold_eri(q.i, q.j, q.k, q.l,
-                                        layout.ao_offsets[static_cast<std::size_t>(q.i)],
-                                        layout.ao_offsets[static_cast<std::size_t>(q.j)],
-                                        layout.ao_offsets[static_cast<std::size_t>(q.k)],
-                                        layout.ao_offsets[static_cast<std::size_t>(q.l)], di, dj,
-                                        dk, dl, buf.data(), nao, out);
+            for (std::size_t idx = w; idx < pairs.size(); idx += workers) {
+              const int32_t i = pairs[idx].i;
+              const int32_t j = pairs[idx].j;
+              const int64_t ij = static_cast<int64_t>(j) * (j + 1) / 2 + i;
+              const int32_t di = layout.ao_dims[static_cast<std::size_t>(i)];
+              const int32_t dj = layout.ao_dims[static_cast<std::size_t>(j)];
+              const int32_t oi = layout.ao_offsets[static_cast<std::size_t>(i)];
+              const int32_t oj = layout.ao_offsets[static_cast<std::size_t>(j)];
+              const double qij =
+                  use_schwarz ? schwarz[static_cast<std::size_t>(i) * nbas + j] : 0.0;
+              for (int32_t k = 0; k < nbas; ++k) {
+                for (int32_t l = k; l < nbas; ++l) {
+                  const int64_t kl = static_cast<int64_t>(l) * (l + 1) / 2 + k;
+                  if (kl < ij) continue;
+                  if (use_schwarz) {
+                    const double qkl = schwarz[static_cast<std::size_t>(k) * nbas + l];
+                    if (qij * qkl < screening_threshold) continue;
+                  }
+                  const int32_t dk = layout.ao_dims[static_cast<std::size_t>(k)];
+                  const int32_t dl = layout.ao_dims[static_cast<std::size_t>(l)];
+                  int shls[4] = {i, j, k, l};
+                  int dims[4] = {di, dj, dk, dl};
+                  double* cache_ptr =
+                      ensure_cache_for_shells(fn, shls, atm_buf.data(), natm, bas_buf.data(), nbas,
+                                              env_buf.data(), eval_opt, cache);
+                  const int nz = fn(buf.data(), dims, shls, atm_buf.data(), natm, bas_buf.data(),
+                                    nbas, env_buf.data(), eval_opt, cache_ptr);
+                  if (nz == 0) continue;
+                  scatter_quartet_8fold_eri(i, j, k, l, oi, oj,
+                                            layout.ao_offsets[static_cast<std::size_t>(k)],
+                                            layout.ao_offsets[static_cast<std::size_t>(l)], di, dj,
+                                            dk, dl, buf.data(), nao, out);
+                }
+              }
             }
           });
     } else {
       const bool sym_kl = (op_code != PHX_LIBCINT_2E_IP1IP2);
+      std::vector<Pair> pairs;
+      pairs.reserve(static_cast<std::size_t>(nbas) * static_cast<std::size_t>(nbas));
       for (int32_t i = 0; i < nbas; ++i) {
-        for (int32_t j = 0; j < nbas; ++j) {
-          for (int32_t k = 0; k < nbas; ++k) {
-            const int32_t l_start = sym_kl ? k : 0;
-            for (int32_t l = l_start; l < nbas; ++l) {
-              tasks.push_back(Quartet{i, j, k, l});
-            }
-          }
-        }
+        for (int32_t j = 0; j < nbas; ++j)
+          pairs.push_back(Pair{i, j});
       }
       const std::size_t n3 = n2 * nao;
-      run_deterministic_workers(
-          tasks.size(), num_threads, [&](std::size_t, std::size_t begin, std::size_t end) {
+      run_deterministic_strided_workers(
+          pairs.size(), num_threads, [&](std::size_t w, std::size_t workers) {
             std::vector<double> buf(buf_elems, 0.0);
             std::vector<double> cache(cache_size, 0.0);
-            double* cache_ptr = cache.empty() ? nullptr : cache.data();
-            for (std::size_t idx = begin; idx < end; ++idx) {
-              const Quartet& q = tasks[idx];
-              const int32_t di = layout.ao_dims[static_cast<std::size_t>(q.i)];
-              const int32_t dj = layout.ao_dims[static_cast<std::size_t>(q.j)];
-              const int32_t dk = layout.ao_dims[static_cast<std::size_t>(q.k)];
-              const int32_t dl = layout.ao_dims[static_cast<std::size_t>(q.l)];
-              const int32_t oi = layout.ao_offsets[static_cast<std::size_t>(q.i)];
-              const int32_t oj = layout.ao_offsets[static_cast<std::size_t>(q.j)];
-              const int32_t ok = layout.ao_offsets[static_cast<std::size_t>(q.k)];
-              const int32_t ol = layout.ao_offsets[static_cast<std::size_t>(q.l)];
-              int shls[4] = {q.i, q.j, q.k, q.l};
-              int dims[4] = {di, dj, dk, dl};
-              const int nz = fn(buf.data(), dims, shls, atm_buf.data(), natm, bas_buf.data(), nbas,
-                                env_buf.data(), nullptr, cache_ptr);
-              if (nz == 0) continue;
-              const std::size_t block = static_cast<std::size_t>(di) * dj * dk * dl;
-              for (int32_t c = 0; c < ncomp; ++c) {
-                const double* src = buf.data() + static_cast<std::size_t>(c) * block;
-                double* dst = out + static_cast<std::size_t>(c) * n4;
-                std::size_t pos = 0;
-                for (int32_t ll = 0; ll < dl; ++ll) {
-                  const std::size_t d = static_cast<std::size_t>(ol + ll);
-                  for (int32_t kk = 0; kk < dk; ++kk) {
-                    const std::size_t k_idx = static_cast<std::size_t>(ok + kk);
-                    for (int32_t jj = 0; jj < dj; ++jj) {
-                      const std::size_t b = static_cast<std::size_t>(oj + jj);
-                      for (int32_t ii = 0; ii < di; ++ii) {
-                        const std::size_t a = static_cast<std::size_t>(oi + ii);
-                        const double val = src[pos++];
-                        dst[a * n3 + b * n2 + k_idx * nao + d] = val;
-                        if (sym_kl && q.k != q.l) {
-                          dst[a * n3 + b * n2 + d * nao + k_idx] = val;
+            for (std::size_t idx = w; idx < pairs.size(); idx += workers) {
+              const int32_t i = pairs[idx].i;
+              const int32_t j = pairs[idx].j;
+              const int32_t di = layout.ao_dims[static_cast<std::size_t>(i)];
+              const int32_t dj = layout.ao_dims[static_cast<std::size_t>(j)];
+              const int32_t oi = layout.ao_offsets[static_cast<std::size_t>(i)];
+              const int32_t oj = layout.ao_offsets[static_cast<std::size_t>(j)];
+              const double qij =
+                  use_schwarz ? schwarz[static_cast<std::size_t>(i) * nbas + j] : 0.0;
+              for (int32_t k = 0; k < nbas; ++k) {
+                const int32_t l_start = sym_kl ? k : 0;
+                for (int32_t l = l_start; l < nbas; ++l) {
+                  if (use_schwarz) {
+                    const double qkl = schwarz[static_cast<std::size_t>(k) * nbas + l];
+                    if (qij * qkl < screening_threshold) continue;
+                  }
+                  const int32_t dk = layout.ao_dims[static_cast<std::size_t>(k)];
+                  const int32_t dl = layout.ao_dims[static_cast<std::size_t>(l)];
+                  const int32_t ok = layout.ao_offsets[static_cast<std::size_t>(k)];
+                  const int32_t ol = layout.ao_offsets[static_cast<std::size_t>(l)];
+                  int shls[4] = {i, j, k, l};
+                  int dims[4] = {di, dj, dk, dl};
+                  double* cache_ptr =
+                      ensure_cache_for_shells(fn, shls, atm_buf.data(), natm, bas_buf.data(), nbas,
+                                              env_buf.data(), nullptr, cache);
+                  const int nz = fn(buf.data(), dims, shls, atm_buf.data(), natm, bas_buf.data(),
+                                    nbas, env_buf.data(), nullptr, cache_ptr);
+                  if (nz == 0) continue;
+                  const std::size_t block = static_cast<std::size_t>(di) * dj * dk * dl;
+                  for (int32_t c = 0; c < ncomp; ++c) {
+                    const double* src = buf.data() + static_cast<std::size_t>(c) * block;
+                    double* dst = out + static_cast<std::size_t>(c) * n4;
+                    std::size_t pos = 0;
+                    for (int32_t ll = 0; ll < dl; ++ll) {
+                      const std::size_t d = static_cast<std::size_t>(ol + ll);
+                      for (int32_t kk = 0; kk < dk; ++kk) {
+                        const std::size_t k_idx = static_cast<std::size_t>(ok + kk);
+                        for (int32_t jj = 0; jj < dj; ++jj) {
+                          const std::size_t b = static_cast<std::size_t>(oj + jj);
+                          for (int32_t ii = 0; ii < di; ++ii) {
+                            const std::size_t a = static_cast<std::size_t>(oi + ii);
+                            const double val = src[pos++];
+                            dst[a * n3 + b * n2 + k_idx * nao + d] = val;
+                            if (sym_kl && k != l) {
+                              dst[a * n3 + b * n2 + d * nao + k_idx] = val;
+                            }
+                          }
                         }
                       }
                     }
@@ -1541,15 +1698,17 @@ int32_t phx_libcint_direct_jk(int32_t is_sph, const int32_t* atm, int32_t natm, 
                               int32_t num_threads, double* out_j, double* out_k,
                               int64_t* out_retained_quartets, int64_t* out_screened_quartets) {
   return guarded([&]() -> int32_t {
-    if (density == nullptr || out_j == nullptr || out_k == nullptr || num_threads <= 0) {
+    if ((is_sph != 0 && is_sph != 1) || density == nullptr || out_j == nullptr ||
+        out_k == nullptr || num_threads <= 0) {
       return PHX_LIBCINT_INVALID_ARGUMENT;
     }
     if (!std::isfinite(screening_threshold) || screening_threshold < 0.0) {
       return PHX_LIBCINT_NONFINITE_INPUT;
     }
     ensure_default_bound();
-    phx_libcint_symbol_table tbl{};
-    if (!snapshot_table(tbl)) return PHX_LIBCINT_NOT_BOUND;
+    const auto lib = snapshot_library();
+    if (lib == nullptr) return PHX_LIBCINT_NOT_BOUND;
+    const phx_libcint_symbol_table& tbl = lib->table;
     const phx_cint_kernel_fn eri_fn =
         is_sph ? tbl.int2e_sph[PHX_LIBCINT_2E_ERI] : tbl.int2e_cart[PHX_LIBCINT_2E_ERI];
     if (eri_fn == nullptr) return PHX_LIBCINT_SYMBOL_MISSING;
@@ -1582,41 +1741,16 @@ int32_t phx_libcint_direct_jk(int32_t is_sph, const int32_t* atm, int32_t natm, 
       if (s_status != PHX_LIBCINT_OK) return s_status;
     }
 
-    struct Quartet {
+    struct Pair {
       int32_t i;
       int32_t j;
-      int32_t k;
-      int32_t l;
     };
-    std::vector<Quartet> tasks;
-    int64_t screened_count = 0;
+    std::vector<Pair> pairs;
+    pairs.reserve(static_cast<std::size_t>(nbas) * (static_cast<std::size_t>(nbas) + 1) / 2);
     for (int32_t i = 0; i < nbas; ++i) {
-      for (int32_t j = i; j < nbas; ++j) {
-        const int64_t ij = static_cast<int64_t>(j) * (j + 1) / 2 + i;
-        for (int32_t k = 0; k < nbas; ++k) {
-          for (int32_t l = k; l < nbas; ++l) {
-            const int64_t kl = static_cast<int64_t>(l) * (l + 1) / 2 + k;
-            if (kl < ij) continue;
-            if (use_schwarz) {
-              const double qij = schwarz[static_cast<std::size_t>(i) * nbas + j];
-              const double qkl = schwarz[static_cast<std::size_t>(k) * nbas + l];
-              if (qij * qkl < screening_threshold) {
-                ++screened_count;
-                continue;
-              }
-            }
-            tasks.push_back(Quartet{i, j, k, l});
-          }
-        }
-      }
+      for (int32_t j = i; j < nbas; ++j)
+        pairs.push_back(Pair{i, j});
     }
-    if (out_retained_quartets != nullptr) {
-      *out_retained_quartets = static_cast<int64_t>(tasks.size());
-    }
-    if (out_screened_quartets != nullptr) {
-      *out_screened_quartets = screened_count;
-    }
-    if (tasks.empty()) return PHX_LIBCINT_OK;
 
     const std::size_t max_d = static_cast<std::size_t>(layout.max_dim);
     std::size_t d2 = 0, d4 = 0;
@@ -1626,44 +1760,74 @@ int32_t phx_libcint_direct_jk(int32_t is_sph, const int32_t* atm, int32_t natm, 
     const std::size_t cache_size = query_cache_size_2e(eri_fn, atm_buf.data(), natm, bas_buf.data(),
                                                        nbas, env_buf.data(), opt.get(), nbas);
     const std::size_t workers = std::min<std::size_t>(
-        tasks.size(), static_cast<std::size_t>(std::max<int32_t>(1, num_threads)));
+        pairs.size(), static_cast<std::size_t>(std::max<int32_t>(1, num_threads)));
     std::vector<std::vector<double>> worker_j(workers, std::vector<double>(nao2, 0.0));
     std::vector<std::vector<double>> worker_k(workers, std::vector<double>(nao2, 0.0));
+    std::vector<int64_t> worker_retained(workers, 0);
+    std::vector<int64_t> worker_screened(workers, 0);
 
-    run_deterministic_workers(
-        tasks.size(), static_cast<int32_t>(workers),
-        [&](std::size_t w, std::size_t begin, std::size_t end) {
+    run_deterministic_strided_workers(
+        pairs.size(), static_cast<int32_t>(workers), [&](std::size_t w, std::size_t stride) {
           std::vector<double> buf(d4, 0.0);
           std::vector<double> cache(cache_size, 0.0);
-          double* cache_ptr = cache.empty() ? nullptr : cache.data();
           double* loc_j = worker_j[w].data();
           double* loc_k = worker_k[w].data();
-          for (std::size_t idx = begin; idx < end; ++idx) {
-            const Quartet& q = tasks[idx];
-            const int32_t di = layout.ao_dims[static_cast<std::size_t>(q.i)];
-            const int32_t dj = layout.ao_dims[static_cast<std::size_t>(q.j)];
-            const int32_t dk = layout.ao_dims[static_cast<std::size_t>(q.k)];
-            const int32_t dl = layout.ao_dims[static_cast<std::size_t>(q.l)];
-            int shls[4] = {q.i, q.j, q.k, q.l};
-            int dims[4] = {di, dj, dk, dl};
-            const int nz = eri_fn(buf.data(), dims, shls, atm_buf.data(), natm, bas_buf.data(),
-                                  nbas, env_buf.data(), opt.get(), cache_ptr);
-            if (nz == 0) continue;
-            accumulate_quartet_8fold_jk(q.i, q.j, q.k, q.l,
-                                        layout.ao_offsets[static_cast<std::size_t>(q.i)],
-                                        layout.ao_offsets[static_cast<std::size_t>(q.j)],
-                                        layout.ao_offsets[static_cast<std::size_t>(q.k)],
-                                        layout.ao_offsets[static_cast<std::size_t>(q.l)], di, dj,
-                                        dk, dl, buf.data(), density, nao, loc_j, loc_k);
+          int64_t local_retained = 0;
+          int64_t local_screened = 0;
+          for (std::size_t idx = w; idx < pairs.size(); idx += stride) {
+            const int32_t i = pairs[idx].i;
+            const int32_t j = pairs[idx].j;
+            const int64_t ij = static_cast<int64_t>(j) * (j + 1) / 2 + i;
+            const int32_t di = layout.ao_dims[static_cast<std::size_t>(i)];
+            const int32_t dj = layout.ao_dims[static_cast<std::size_t>(j)];
+            const int32_t oi = layout.ao_offsets[static_cast<std::size_t>(i)];
+            const int32_t oj = layout.ao_offsets[static_cast<std::size_t>(j)];
+            const double qij = use_schwarz ? schwarz[static_cast<std::size_t>(i) * nbas + j] : 0.0;
+            for (int32_t k = 0; k < nbas; ++k) {
+              for (int32_t l = k; l < nbas; ++l) {
+                const int64_t kl = static_cast<int64_t>(l) * (l + 1) / 2 + k;
+                if (kl < ij) continue;
+                if (use_schwarz) {
+                  const double qkl = schwarz[static_cast<std::size_t>(k) * nbas + l];
+                  if (qij * qkl < screening_threshold) {
+                    ++local_screened;
+                    continue;
+                  }
+                }
+                ++local_retained;
+                const int32_t dk = layout.ao_dims[static_cast<std::size_t>(k)];
+                const int32_t dl = layout.ao_dims[static_cast<std::size_t>(l)];
+                int shls[4] = {i, j, k, l};
+                int dims[4] = {di, dj, dk, dl};
+                double* cache_ptr =
+                    ensure_cache_for_shells(eri_fn, shls, atm_buf.data(), natm, bas_buf.data(),
+                                            nbas, env_buf.data(), opt.get(), cache);
+                const int nz = eri_fn(buf.data(), dims, shls, atm_buf.data(), natm, bas_buf.data(),
+                                      nbas, env_buf.data(), opt.get(), cache_ptr);
+                if (nz == 0) continue;
+                accumulate_quartet_8fold_jk(i, j, k, l, oi, oj,
+                                            layout.ao_offsets[static_cast<std::size_t>(k)],
+                                            layout.ao_offsets[static_cast<std::size_t>(l)], di, dj,
+                                            dk, dl, buf.data(), density, nao, loc_j, loc_k);
+              }
+            }
           }
+          worker_retained[w] = local_retained;
+          worker_screened[w] = local_screened;
         });
 
+    int64_t total_retained = 0;
+    int64_t total_screened = 0;
     for (std::size_t w = 0; w < workers; ++w) {
+      total_retained += worker_retained[w];
+      total_screened += worker_screened[w];
       for (std::size_t p = 0; p < nao2; ++p) {
         out_j[p] += worker_j[w][p];
         out_k[p] += worker_k[w][p];
       }
     }
+    if (out_retained_quartets != nullptr) *out_retained_quartets = total_retained;
+    if (out_screened_quartets != nullptr) *out_screened_quartets = total_screened;
     return PHX_LIBCINT_OK;
   });
 }
@@ -1678,19 +1842,24 @@ int32_t phx_libcint_direct_jk_jvp1(int32_t is_sph, const int32_t* atm, int32_t n
                                    const double* d_positions, double screening_threshold,
                                    int32_t num_threads, double* out_dj, double* out_dk) {
   return guarded([&]() -> int32_t {
-    if (density == nullptr || d_positions == nullptr || out_dj == nullptr || out_dk == nullptr ||
-        num_threads <= 0) {
+    if ((is_sph != 0 && is_sph != 1) || density == nullptr || d_positions == nullptr ||
+        out_dj == nullptr || out_dk == nullptr || num_threads <= 0) {
       return PHX_LIBCINT_INVALID_ARGUMENT;
     }
     if (!std::isfinite(screening_threshold) || screening_threshold < 0.0) {
       return PHX_LIBCINT_NONFINITE_INPUT;
     }
     ensure_default_bound();
-    phx_libcint_symbol_table tbl{};
-    if (!snapshot_table(tbl)) return PHX_LIBCINT_NOT_BOUND;
+    const auto lib = snapshot_library();
+    if (lib == nullptr) return PHX_LIBCINT_NOT_BOUND;
+    const phx_libcint_symbol_table& tbl = lib->table;
     const phx_cint_kernel_fn ip1_fn =
         is_sph ? tbl.int2e_sph[PHX_LIBCINT_2E_IP1] : tbl.int2e_cart[PHX_LIBCINT_2E_IP1];
     if (ip1_fn == nullptr) return PHX_LIBCINT_SYMBOL_MISSING;
+    const bool use_schwarz = screening_threshold > 0.0;
+    const phx_cint_kernel_fn eri_fn =
+        is_sph ? tbl.int2e_sph[PHX_LIBCINT_2E_ERI] : tbl.int2e_cart[PHX_LIBCINT_2E_ERI];
+    if (use_schwarz && eri_fn == nullptr) return PHX_LIBCINT_SYMBOL_MISSING;
 
     ShellLayout layout;
     std::vector<int> atm_buf;
@@ -1712,26 +1881,29 @@ int32_t phx_libcint_direct_jk_jvp1(int32_t is_sph, const int32_t* atm, int32_t n
     std::fill(out_dj, out_dj + nao2, 0.0);
     std::fill(out_dk, out_dk + nao2, 0.0);
 
-    struct Quartet {
+    struct Pair {
       int32_t i;
       int32_t j;
-      int32_t k;
-      int32_t l;
     };
-    std::vector<Quartet> tasks;
+    std::vector<Pair> pairs;
     for (int32_t i = 0; i < nbas; ++i) {
       if (!atom_tangent_nonzero(d_positions, layout.shell_atoms[static_cast<std::size_t>(i)])) {
         continue;
       }
-      for (int32_t j = 0; j < nbas; ++j) {
-        for (int32_t k = 0; k < nbas; ++k) {
-          for (int32_t l = k; l < nbas; ++l) {
-            tasks.push_back(Quartet{i, j, k, l});
-          }
-        }
-      }
+      for (int32_t j = 0; j < nbas; ++j)
+        pairs.push_back(Pair{i, j});
     }
-    if (tasks.empty()) return PHX_LIBCINT_OK;
+    if (pairs.empty()) return PHX_LIBCINT_OK;
+
+    std::vector<double> schwarz;
+    if (use_schwarz) {
+      const ScopedCintOpt eri_opt(tbl.int2e_opt_init, tbl.opt_del, atm_buf.data(), natm,
+                                  bas_buf.data(), nbas, env_buf.data());
+      const int32_t s_status =
+          compute_schwarz_internal(eri_fn, eri_opt.get(), atm_buf.data(), natm, bas_buf.data(),
+                                   nbas, env_buf.data(), layout, num_threads, schwarz);
+      if (s_status != PHX_LIBCINT_OK) return s_status;
+    }
 
     const std::size_t max_d = static_cast<std::size_t>(layout.max_dim);
     std::size_t d2 = 0, d4 = 0, buf_elems = 0;
@@ -1742,64 +1914,74 @@ int32_t phx_libcint_direct_jk_jvp1(int32_t is_sph, const int32_t* atm, int32_t n
     const std::size_t cache_size = query_cache_size_2e(ip1_fn, atm_buf.data(), natm, bas_buf.data(),
                                                        nbas, env_buf.data(), nullptr, nbas);
     const std::size_t workers = std::min<std::size_t>(
-        tasks.size(), static_cast<std::size_t>(std::max<int32_t>(1, num_threads)));
+        pairs.size(), static_cast<std::size_t>(std::max<int32_t>(1, num_threads)));
     std::vector<std::vector<double>> worker_j(workers, std::vector<double>(nao2, 0.0));
     std::vector<std::vector<double>> worker_k(workers, std::vector<double>(nao2, 0.0));
 
-    run_deterministic_workers(
-        tasks.size(), static_cast<int32_t>(workers),
-        [&](std::size_t w, std::size_t begin, std::size_t end) {
+    run_deterministic_strided_workers(
+        pairs.size(), static_cast<int32_t>(workers), [&](std::size_t w, std::size_t stride) {
           std::vector<double> buf(buf_elems, 0.0);
           std::vector<double> cache(cache_size, 0.0);
-          double* cache_ptr = cache.empty() ? nullptr : cache.data();
           double* loc_j = worker_j[w].data();
           double* loc_k = worker_k[w].data();
-          for (std::size_t idx = begin; idx < end; ++idx) {
-            const Quartet& q = tasks[idx];
-            const int32_t di = layout.ao_dims[static_cast<std::size_t>(q.i)];
-            const int32_t dj = layout.ao_dims[static_cast<std::size_t>(q.j)];
-            const int32_t dk = layout.ao_dims[static_cast<std::size_t>(q.k)];
-            const int32_t dl = layout.ao_dims[static_cast<std::size_t>(q.l)];
-            const int32_t oi = layout.ao_offsets[static_cast<std::size_t>(q.i)];
-            const int32_t oj = layout.ao_offsets[static_cast<std::size_t>(q.j)];
-            const int32_t ok = layout.ao_offsets[static_cast<std::size_t>(q.k)];
-            const int32_t ol = layout.ao_offsets[static_cast<std::size_t>(q.l)];
-            int shls[4] = {q.i, q.j, q.k, q.l};
-            int dims[4] = {di, dj, dk, dl};
-            const int nz = ip1_fn(buf.data(), dims, shls, atm_buf.data(), natm, bas_buf.data(),
-                                  nbas, env_buf.data(), nullptr, cache_ptr);
-            if (nz == 0) continue;
-            const int32_t atom_i = layout.shell_atoms[static_cast<std::size_t>(q.i)];
+          for (std::size_t idx = w; idx < pairs.size(); idx += stride) {
+            const int32_t i = pairs[idx].i;
+            const int32_t j = pairs[idx].j;
+            const int32_t di = layout.ao_dims[static_cast<std::size_t>(i)];
+            const int32_t dj = layout.ao_dims[static_cast<std::size_t>(j)];
+            const int32_t oi = layout.ao_offsets[static_cast<std::size_t>(i)];
+            const int32_t oj = layout.ao_offsets[static_cast<std::size_t>(j)];
+            const int32_t atom_i = layout.shell_atoms[static_cast<std::size_t>(i)];
             const double dx = -d_positions[static_cast<std::size_t>(atom_i) * 3 + 0];
             const double dy = -d_positions[static_cast<std::size_t>(atom_i) * 3 + 1];
             const double dz = -d_positions[static_cast<std::size_t>(atom_i) * 3 + 2];
-            const std::size_t block = static_cast<std::size_t>(di) * dj * dk * dl;
-            const double* bx = buf.data();
-            const double* by = buf.data() + block;
-            const double* bz = buf.data() + 2 * block;
-            const bool swap_kl = (q.k != q.l);
-            std::size_t pos = 0;
-            for (int32_t ll = 0; ll < dl; ++ll) {
-              const int32_t s = ol + ll;
-              for (int32_t kk = 0; kk < dk; ++kk) {
-                const int32_t r = ok + kk;
-                for (int32_t jj = 0; jj < dj; ++jj) {
-                  const int32_t b = oj + jj;
-                  for (int32_t ii = 0; ii < di; ++ii) {
-                    const double g = dx * bx[pos] + dy * by[pos] + dz * bz[pos];
-                    ++pos;
-                    if (g == 0.0) continue;
-                    const int32_t a = oi + ii;
-                    // All 4 index positions of (a, b | r, s) where `a` is differentiated.
-                    accumulate_ordered_jk(a, b, r, s, g, density, nao, loc_j, loc_k);
-                    accumulate_ordered_jk(b, a, r, s, g, density, nao, loc_j, loc_k);
-                    accumulate_ordered_jk(r, s, a, b, g, density, nao, loc_j, loc_k);
-                    accumulate_ordered_jk(r, s, b, a, g, density, nao, loc_j, loc_k);
-                    if (swap_kl) {
-                      accumulate_ordered_jk(a, b, s, r, g, density, nao, loc_j, loc_k);
-                      accumulate_ordered_jk(b, a, s, r, g, density, nao, loc_j, loc_k);
-                      accumulate_ordered_jk(s, r, a, b, g, density, nao, loc_j, loc_k);
-                      accumulate_ordered_jk(s, r, b, a, g, density, nao, loc_j, loc_k);
+            const double qij = use_schwarz ? schwarz[static_cast<std::size_t>(i) * nbas + j] : 0.0;
+            for (int32_t k = 0; k < nbas; ++k) {
+              for (int32_t l = k; l < nbas; ++l) {
+                if (use_schwarz) {
+                  const double qkl = schwarz[static_cast<std::size_t>(k) * nbas + l];
+                  if (qij * qkl < screening_threshold) continue;
+                }
+                const int32_t dk = layout.ao_dims[static_cast<std::size_t>(k)];
+                const int32_t dl = layout.ao_dims[static_cast<std::size_t>(l)];
+                const int32_t ok = layout.ao_offsets[static_cast<std::size_t>(k)];
+                const int32_t ol = layout.ao_offsets[static_cast<std::size_t>(l)];
+                int shls[4] = {i, j, k, l};
+                int dims[4] = {di, dj, dk, dl};
+                double* cache_ptr =
+                    ensure_cache_for_shells(ip1_fn, shls, atm_buf.data(), natm, bas_buf.data(),
+                                            nbas, env_buf.data(), nullptr, cache);
+                const int nz = ip1_fn(buf.data(), dims, shls, atm_buf.data(), natm, bas_buf.data(),
+                                      nbas, env_buf.data(), nullptr, cache_ptr);
+                if (nz == 0) continue;
+                const std::size_t block = static_cast<std::size_t>(di) * dj * dk * dl;
+                const double* bx = buf.data();
+                const double* by = buf.data() + block;
+                const double* bz = buf.data() + 2 * block;
+                const bool swap_kl = (k != l);
+                std::size_t pos = 0;
+                for (int32_t ll = 0; ll < dl; ++ll) {
+                  const int32_t s = ol + ll;
+                  for (int32_t kk = 0; kk < dk; ++kk) {
+                    const int32_t r = ok + kk;
+                    for (int32_t jj = 0; jj < dj; ++jj) {
+                      const int32_t b = oj + jj;
+                      for (int32_t ii = 0; ii < di; ++ii) {
+                        const double g = dx * bx[pos] + dy * by[pos] + dz * bz[pos];
+                        ++pos;
+                        if (g == 0.0) continue;
+                        const int32_t a = oi + ii;
+                        accumulate_ordered_jk(a, b, r, s, g, density, nao, loc_j, loc_k);
+                        accumulate_ordered_jk(b, a, r, s, g, density, nao, loc_j, loc_k);
+                        accumulate_ordered_jk(r, s, a, b, g, density, nao, loc_j, loc_k);
+                        accumulate_ordered_jk(r, s, b, a, g, density, nao, loc_j, loc_k);
+                        if (swap_kl) {
+                          accumulate_ordered_jk(a, b, s, r, g, density, nao, loc_j, loc_k);
+                          accumulate_ordered_jk(b, a, s, r, g, density, nao, loc_j, loc_k);
+                          accumulate_ordered_jk(s, r, a, b, g, density, nao, loc_j, loc_k);
+                          accumulate_ordered_jk(s, r, b, a, g, density, nao, loc_j, loc_k);
+                        }
+                      }
                     }
                   }
                 }
@@ -1829,16 +2011,17 @@ int32_t phx_libcint_direct_jk_jvp2(int32_t is_sph, const int32_t* atm, int32_t n
                                    double screening_threshold, int32_t num_threads, double* out_ddj,
                                    double* out_ddk) {
   return guarded([&]() -> int32_t {
-    if (density == nullptr || d_positions_1 == nullptr || d_positions_2 == nullptr ||
-        out_ddj == nullptr || out_ddk == nullptr || num_threads <= 0) {
+    if ((is_sph != 0 && is_sph != 1) || density == nullptr || d_positions_1 == nullptr ||
+        d_positions_2 == nullptr || out_ddj == nullptr || out_ddk == nullptr || num_threads <= 0) {
       return PHX_LIBCINT_INVALID_ARGUMENT;
     }
     if (!std::isfinite(screening_threshold) || screening_threshold < 0.0) {
       return PHX_LIBCINT_NONFINITE_INPUT;
     }
     ensure_default_bound();
-    phx_libcint_symbol_table tbl{};
-    if (!snapshot_table(tbl)) return PHX_LIBCINT_NOT_BOUND;
+    const auto lib = snapshot_library();
+    if (lib == nullptr) return PHX_LIBCINT_NOT_BOUND;
+    const phx_libcint_symbol_table& tbl = lib->table;
     const phx_cint_kernel_fn ipip1_fn =
         is_sph ? tbl.int2e_sph[PHX_LIBCINT_2E_IPIP1] : tbl.int2e_cart[PHX_LIBCINT_2E_IPIP1];
     const phx_cint_kernel_fn ipvip1_fn =
@@ -1848,6 +2031,10 @@ int32_t phx_libcint_direct_jk_jvp2(int32_t is_sph, const int32_t* atm, int32_t n
     if (ipip1_fn == nullptr || ipvip1_fn == nullptr || ip1ip2_fn == nullptr) {
       return PHX_LIBCINT_SYMBOL_MISSING;
     }
+    const bool use_schwarz = screening_threshold > 0.0;
+    const phx_cint_kernel_fn eri_fn =
+        is_sph ? tbl.int2e_sph[PHX_LIBCINT_2E_ERI] : tbl.int2e_cart[PHX_LIBCINT_2E_ERI];
+    if (use_schwarz && eri_fn == nullptr) return PHX_LIBCINT_SYMBOL_MISSING;
 
     ShellLayout layout;
     std::vector<int> atm_buf;
@@ -1870,6 +2057,16 @@ int32_t phx_libcint_direct_jk_jvp2(int32_t is_sph, const int32_t* atm, int32_t n
     std::fill(out_ddj, out_ddj + nao2, 0.0);
     std::fill(out_ddk, out_ddk + nao2, 0.0);
 
+    std::vector<double> schwarz;
+    if (use_schwarz) {
+      const ScopedCintOpt eri_opt(tbl.int2e_opt_init, tbl.opt_del, atm_buf.data(), natm,
+                                  bas_buf.data(), nbas, env_buf.data());
+      const int32_t s_status =
+          compute_schwarz_internal(eri_fn, eri_opt.get(), atm_buf.data(), natm, bas_buf.data(),
+                                   nbas, env_buf.data(), layout, num_threads, schwarz);
+      if (s_status != PHX_LIBCINT_OK) return s_status;
+    }
+
     const std::size_t max_d = static_cast<std::size_t>(layout.max_dim);
     std::size_t d2 = 0, d4 = 0, buf_elems = 0;
     if (!checked_mul_size(max_d, max_d, d2) || !checked_mul_size(d2, d2, d4) ||
@@ -1888,90 +2085,96 @@ int32_t phx_libcint_direct_jk_jvp2(int32_t is_sph, const int32_t* atm, int32_t n
       return acc;
     };
 
-    struct Quartet {
+    struct Pair {
       int32_t i;
       int32_t j;
-      int32_t k;
-      int32_t l;
     };
 
     // Pass 1: ipip1 (4 same-index terms).
     {
-      std::vector<Quartet> tasks;
+      std::vector<Pair> pairs;
       for (int32_t i = 0; i < nbas; ++i) {
         const int32_t ai = layout.shell_atoms[static_cast<std::size_t>(i)];
         if (!atom_tangent_nonzero(d_positions_1, ai) || !atom_tangent_nonzero(d_positions_2, ai)) {
           continue;
         }
-        for (int32_t j = 0; j < nbas; ++j) {
-          for (int32_t k = 0; k < nbas; ++k) {
-            for (int32_t l = k; l < nbas; ++l)
-              tasks.push_back(Quartet{i, j, k, l});
-          }
-        }
+        for (int32_t j = 0; j < nbas; ++j)
+          pairs.push_back(Pair{i, j});
       }
-      if (!tasks.empty()) {
+      if (!pairs.empty()) {
         const std::size_t cache_size = query_cache_size_2e(
             ipip1_fn, atm_buf.data(), natm, bas_buf.data(), nbas, env_buf.data(), nullptr, nbas);
         const std::size_t workers = std::min<std::size_t>(
-            tasks.size(), static_cast<std::size_t>(std::max<int32_t>(1, num_threads)));
+            pairs.size(), static_cast<std::size_t>(std::max<int32_t>(1, num_threads)));
         std::vector<std::vector<double>> wj(workers, std::vector<double>(nao2, 0.0));
         std::vector<std::vector<double>> wk(workers, std::vector<double>(nao2, 0.0));
-        run_deterministic_workers(
-            tasks.size(), static_cast<int32_t>(workers),
-            [&](std::size_t w, std::size_t begin, std::size_t end) {
+        run_deterministic_strided_workers(
+            pairs.size(), static_cast<int32_t>(workers), [&](std::size_t w, std::size_t stride) {
               std::vector<double> buf(buf_elems, 0.0);
               std::vector<double> cache(cache_size, 0.0);
-              double* cache_ptr = cache.empty() ? nullptr : cache.data();
-              for (std::size_t idx = begin; idx < end; ++idx) {
-                const Quartet& q = tasks[idx];
-                const int32_t di = layout.ao_dims[static_cast<std::size_t>(q.i)];
-                const int32_t dj = layout.ao_dims[static_cast<std::size_t>(q.j)];
-                const int32_t dk = layout.ao_dims[static_cast<std::size_t>(q.k)];
-                const int32_t dl = layout.ao_dims[static_cast<std::size_t>(q.l)];
-                const int32_t oi = layout.ao_offsets[static_cast<std::size_t>(q.i)];
-                const int32_t oj = layout.ao_offsets[static_cast<std::size_t>(q.j)];
-                const int32_t ok = layout.ao_offsets[static_cast<std::size_t>(q.k)];
-                const int32_t ol = layout.ao_offsets[static_cast<std::size_t>(q.l)];
-                int shls[4] = {q.i, q.j, q.k, q.l};
-                int dims[4] = {di, dj, dk, dl};
-                if (ipip1_fn(buf.data(), dims, shls, atm_buf.data(), natm, bas_buf.data(), nbas,
-                             env_buf.data(), nullptr, cache_ptr) == 0) {
-                  continue;
-                }
-                const int32_t ai = layout.shell_atoms[static_cast<std::size_t>(q.i)];
+              for (std::size_t idx = w; idx < pairs.size(); idx += stride) {
+                const int32_t i = pairs[idx].i;
+                const int32_t j = pairs[idx].j;
+                const int32_t di = layout.ao_dims[static_cast<std::size_t>(i)];
+                const int32_t dj = layout.ao_dims[static_cast<std::size_t>(j)];
+                const int32_t oi = layout.ao_offsets[static_cast<std::size_t>(i)];
+                const int32_t oj = layout.ao_offsets[static_cast<std::size_t>(j)];
+                const int32_t ai = layout.shell_atoms[static_cast<std::size_t>(i)];
                 const double* v1 = d_positions_1 + static_cast<std::size_t>(ai) * 3;
                 const double* v2 = d_positions_2 + static_cast<std::size_t>(ai) * 3;
-                const std::size_t block = static_cast<std::size_t>(di) * dj * dk * dl;
-                const bool swap_kl = (q.k != q.l);
-                std::size_t pos = 0;
-                for (int32_t ll = 0; ll < dl; ++ll) {
-                  const int32_t s = ol + ll;
-                  for (int32_t kk = 0; kk < dk; ++kk) {
-                    const int32_t r = ok + kk;
-                    for (int32_t jj = 0; jj < dj; ++jj) {
-                      const int32_t b = oj + jj;
-                      for (int32_t ii = 0; ii < di; ++ii) {
-                        const double g = contract_9(buf.data(), block, pos++, v1, v2);
-                        if (g == 0.0) continue;
-                        const int32_t a = oi + ii;
-                        accumulate_ordered_jk(a, b, r, s, g, density, nao, wj[w].data(),
-                                              wk[w].data());
-                        accumulate_ordered_jk(b, a, r, s, g, density, nao, wj[w].data(),
-                                              wk[w].data());
-                        accumulate_ordered_jk(r, s, a, b, g, density, nao, wj[w].data(),
-                                              wk[w].data());
-                        accumulate_ordered_jk(r, s, b, a, g, density, nao, wj[w].data(),
-                                              wk[w].data());
-                        if (swap_kl) {
-                          accumulate_ordered_jk(a, b, s, r, g, density, nao, wj[w].data(),
-                                                wk[w].data());
-                          accumulate_ordered_jk(b, a, s, r, g, density, nao, wj[w].data(),
-                                                wk[w].data());
-                          accumulate_ordered_jk(s, r, a, b, g, density, nao, wj[w].data(),
-                                                wk[w].data());
-                          accumulate_ordered_jk(s, r, b, a, g, density, nao, wj[w].data(),
-                                                wk[w].data());
+                const double qij =
+                    use_schwarz ? schwarz[static_cast<std::size_t>(i) * nbas + j] : 0.0;
+                for (int32_t k = 0; k < nbas; ++k) {
+                  for (int32_t l = k; l < nbas; ++l) {
+                    if (use_schwarz) {
+                      const double qkl = schwarz[static_cast<std::size_t>(k) * nbas + l];
+                      if (qij * qkl < screening_threshold) continue;
+                    }
+                    const int32_t dk = layout.ao_dims[static_cast<std::size_t>(k)];
+                    const int32_t dl = layout.ao_dims[static_cast<std::size_t>(l)];
+                    const int32_t ok = layout.ao_offsets[static_cast<std::size_t>(k)];
+                    const int32_t ol = layout.ao_offsets[static_cast<std::size_t>(l)];
+                    int shls[4] = {i, j, k, l};
+                    int dims[4] = {di, dj, dk, dl};
+                    double* cache_ptr = ensure_cache_for_shells(ipip1_fn, shls, atm_buf.data(),
+                                                                natm, bas_buf.data(), nbas,
+                                                                env_buf.data(), nullptr, cache);
+                    if (ipip1_fn(buf.data(), dims, shls, atm_buf.data(), natm, bas_buf.data(), nbas,
+                                 env_buf.data(), nullptr, cache_ptr) == 0) {
+                      continue;
+                    }
+                    const std::size_t block = static_cast<std::size_t>(di) * dj * dk * dl;
+                    const bool swap_kl = (k != l);
+                    std::size_t pos = 0;
+                    for (int32_t ll = 0; ll < dl; ++ll) {
+                      const int32_t s = ol + ll;
+                      for (int32_t kk = 0; kk < dk; ++kk) {
+                        const int32_t r = ok + kk;
+                        for (int32_t jj = 0; jj < dj; ++jj) {
+                          const int32_t b = oj + jj;
+                          for (int32_t ii = 0; ii < di; ++ii) {
+                            const double g = contract_9(buf.data(), block, pos++, v1, v2);
+                            if (g == 0.0) continue;
+                            const int32_t a = oi + ii;
+                            accumulate_ordered_jk(a, b, r, s, g, density, nao, wj[w].data(),
+                                                  wk[w].data());
+                            accumulate_ordered_jk(b, a, r, s, g, density, nao, wj[w].data(),
+                                                  wk[w].data());
+                            accumulate_ordered_jk(r, s, a, b, g, density, nao, wj[w].data(),
+                                                  wk[w].data());
+                            accumulate_ordered_jk(r, s, b, a, g, density, nao, wj[w].data(),
+                                                  wk[w].data());
+                            if (swap_kl) {
+                              accumulate_ordered_jk(a, b, s, r, g, density, nao, wj[w].data(),
+                                                    wk[w].data());
+                              accumulate_ordered_jk(b, a, s, r, g, density, nao, wj[w].data(),
+                                                    wk[w].data());
+                              accumulate_ordered_jk(s, r, a, b, g, density, nao, wj[w].data(),
+                                                    wk[w].data());
+                              accumulate_ordered_jk(s, r, b, a, g, density, nao, wj[w].data(),
+                                                    wk[w].data());
+                            }
+                          }
                         }
                       }
                     }
@@ -1990,7 +2193,7 @@ int32_t phx_libcint_direct_jk_jvp2(int32_t is_sph, const int32_t* atm, int32_t n
 
     // Pass 2: ipvip1 (4 same-electron cross terms).
     {
-      std::vector<Quartet> tasks;
+      std::vector<Pair> pairs;
       for (int32_t i = 0; i < nbas; ++i) {
         if (!atom_tangent_nonzero(d_positions_1, layout.shell_atoms[static_cast<std::size_t>(i)])) {
           continue;
@@ -2000,77 +2203,86 @@ int32_t phx_libcint_direct_jk_jvp2(int32_t is_sph, const int32_t* atm, int32_t n
                                     layout.shell_atoms[static_cast<std::size_t>(j)])) {
             continue;
           }
-          for (int32_t k = 0; k < nbas; ++k) {
-            for (int32_t l = k; l < nbas; ++l)
-              tasks.push_back(Quartet{i, j, k, l});
-          }
+          pairs.push_back(Pair{i, j});
         }
       }
-      if (!tasks.empty()) {
+      if (!pairs.empty()) {
         const std::size_t cache_size = query_cache_size_2e(
             ipvip1_fn, atm_buf.data(), natm, bas_buf.data(), nbas, env_buf.data(), nullptr, nbas);
         const std::size_t workers = std::min<std::size_t>(
-            tasks.size(), static_cast<std::size_t>(std::max<int32_t>(1, num_threads)));
+            pairs.size(), static_cast<std::size_t>(std::max<int32_t>(1, num_threads)));
         std::vector<std::vector<double>> wj(workers, std::vector<double>(nao2, 0.0));
         std::vector<std::vector<double>> wk(workers, std::vector<double>(nao2, 0.0));
-        run_deterministic_workers(
-            tasks.size(), static_cast<int32_t>(workers),
-            [&](std::size_t w, std::size_t begin, std::size_t end) {
+        run_deterministic_strided_workers(
+            pairs.size(), static_cast<int32_t>(workers), [&](std::size_t w, std::size_t stride) {
               std::vector<double> buf(buf_elems, 0.0);
               std::vector<double> cache(cache_size, 0.0);
-              double* cache_ptr = cache.empty() ? nullptr : cache.data();
-              for (std::size_t idx = begin; idx < end; ++idx) {
-                const Quartet& q = tasks[idx];
-                const int32_t di = layout.ao_dims[static_cast<std::size_t>(q.i)];
-                const int32_t dj = layout.ao_dims[static_cast<std::size_t>(q.j)];
-                const int32_t dk = layout.ao_dims[static_cast<std::size_t>(q.k)];
-                const int32_t dl = layout.ao_dims[static_cast<std::size_t>(q.l)];
-                const int32_t oi = layout.ao_offsets[static_cast<std::size_t>(q.i)];
-                const int32_t oj = layout.ao_offsets[static_cast<std::size_t>(q.j)];
-                const int32_t ok = layout.ao_offsets[static_cast<std::size_t>(q.k)];
-                const int32_t ol = layout.ao_offsets[static_cast<std::size_t>(q.l)];
-                int shls[4] = {q.i, q.j, q.k, q.l};
-                int dims[4] = {di, dj, dk, dl};
-                if (ipvip1_fn(buf.data(), dims, shls, atm_buf.data(), natm, bas_buf.data(), nbas,
-                              env_buf.data(), nullptr, cache_ptr) == 0) {
-                  continue;
-                }
+              for (std::size_t idx = w; idx < pairs.size(); idx += stride) {
+                const int32_t i = pairs[idx].i;
+                const int32_t j = pairs[idx].j;
+                const int32_t di = layout.ao_dims[static_cast<std::size_t>(i)];
+                const int32_t dj = layout.ao_dims[static_cast<std::size_t>(j)];
+                const int32_t oi = layout.ao_offsets[static_cast<std::size_t>(i)];
+                const int32_t oj = layout.ao_offsets[static_cast<std::size_t>(j)];
                 const double* v1 =
                     d_positions_1 +
-                    static_cast<std::size_t>(layout.shell_atoms[static_cast<std::size_t>(q.i)]) * 3;
+                    static_cast<std::size_t>(layout.shell_atoms[static_cast<std::size_t>(i)]) * 3;
                 const double* v2 =
                     d_positions_2 +
-                    static_cast<std::size_t>(layout.shell_atoms[static_cast<std::size_t>(q.j)]) * 3;
-                const std::size_t block = static_cast<std::size_t>(di) * dj * dk * dl;
-                const bool swap_kl = (q.k != q.l);
-                std::size_t pos = 0;
-                for (int32_t ll = 0; ll < dl; ++ll) {
-                  const int32_t s = ol + ll;
-                  for (int32_t kk = 0; kk < dk; ++kk) {
-                    const int32_t r = ok + kk;
-                    for (int32_t jj = 0; jj < dj; ++jj) {
-                      const int32_t b = oj + jj;
-                      for (int32_t ii = 0; ii < di; ++ii) {
-                        const double g = contract_9(buf.data(), block, pos++, v1, v2);
-                        if (g == 0.0) continue;
-                        const int32_t a = oi + ii;
-                        accumulate_ordered_jk(a, b, r, s, g, density, nao, wj[w].data(),
-                                              wk[w].data());
-                        accumulate_ordered_jk(b, a, r, s, g, density, nao, wj[w].data(),
-                                              wk[w].data());
-                        accumulate_ordered_jk(r, s, a, b, g, density, nao, wj[w].data(),
-                                              wk[w].data());
-                        accumulate_ordered_jk(r, s, b, a, g, density, nao, wj[w].data(),
-                                              wk[w].data());
-                        if (swap_kl) {
-                          accumulate_ordered_jk(a, b, s, r, g, density, nao, wj[w].data(),
-                                                wk[w].data());
-                          accumulate_ordered_jk(b, a, s, r, g, density, nao, wj[w].data(),
-                                                wk[w].data());
-                          accumulate_ordered_jk(s, r, a, b, g, density, nao, wj[w].data(),
-                                                wk[w].data());
-                          accumulate_ordered_jk(s, r, b, a, g, density, nao, wj[w].data(),
-                                                wk[w].data());
+                    static_cast<std::size_t>(layout.shell_atoms[static_cast<std::size_t>(j)]) * 3;
+                const double qij =
+                    use_schwarz ? schwarz[static_cast<std::size_t>(i) * nbas + j] : 0.0;
+                for (int32_t k = 0; k < nbas; ++k) {
+                  for (int32_t l = k; l < nbas; ++l) {
+                    if (use_schwarz) {
+                      const double qkl = schwarz[static_cast<std::size_t>(k) * nbas + l];
+                      if (qij * qkl < screening_threshold) continue;
+                    }
+                    const int32_t dk = layout.ao_dims[static_cast<std::size_t>(k)];
+                    const int32_t dl = layout.ao_dims[static_cast<std::size_t>(l)];
+                    const int32_t ok = layout.ao_offsets[static_cast<std::size_t>(k)];
+                    const int32_t ol = layout.ao_offsets[static_cast<std::size_t>(l)];
+                    int shls[4] = {i, j, k, l};
+                    int dims[4] = {di, dj, dk, dl};
+                    double* cache_ptr = ensure_cache_for_shells(ipvip1_fn, shls, atm_buf.data(),
+                                                                natm, bas_buf.data(), nbas,
+                                                                env_buf.data(), nullptr, cache);
+                    if (ipvip1_fn(buf.data(), dims, shls, atm_buf.data(), natm, bas_buf.data(),
+                                  nbas, env_buf.data(), nullptr, cache_ptr) == 0) {
+                      continue;
+                    }
+                    const std::size_t block = static_cast<std::size_t>(di) * dj * dk * dl;
+                    const bool swap_kl = (k != l);
+                    std::size_t pos = 0;
+                    for (int32_t ll = 0; ll < dl; ++ll) {
+                      const int32_t s = ol + ll;
+                      for (int32_t kk = 0; kk < dk; ++kk) {
+                        const int32_t r = ok + kk;
+                        for (int32_t jj = 0; jj < dj; ++jj) {
+                          const int32_t b = oj + jj;
+                          for (int32_t ii = 0; ii < di; ++ii) {
+                            const double g = contract_9(buf.data(), block, pos++, v1, v2);
+                            if (g == 0.0) continue;
+                            const int32_t a = oi + ii;
+                            accumulate_ordered_jk(a, b, r, s, g, density, nao, wj[w].data(),
+                                                  wk[w].data());
+                            accumulate_ordered_jk(b, a, r, s, g, density, nao, wj[w].data(),
+                                                  wk[w].data());
+                            accumulate_ordered_jk(r, s, a, b, g, density, nao, wj[w].data(),
+                                                  wk[w].data());
+                            accumulate_ordered_jk(r, s, b, a, g, density, nao, wj[w].data(),
+                                                  wk[w].data());
+                            if (swap_kl) {
+                              accumulate_ordered_jk(a, b, s, r, g, density, nao, wj[w].data(),
+                                                    wk[w].data());
+                              accumulate_ordered_jk(b, a, s, r, g, density, nao, wj[w].data(),
+                                                    wk[w].data());
+                              accumulate_ordered_jk(s, r, a, b, g, density, nao, wj[w].data(),
+                                                    wk[w].data());
+                              accumulate_ordered_jk(s, r, b, a, g, density, nao, wj[w].data(),
+                                                    wk[w].data());
+                            }
+                          }
                         }
                       }
                     }
@@ -2089,7 +2301,7 @@ int32_t phx_libcint_direct_jk_jvp2(int32_t is_sph, const int32_t* atm, int32_t n
 
     // Pass 3: ip1ip2 (8 different-electron cross terms).
     {
-      std::vector<Quartet> tasks;
+      std::vector<Pair> pairs;
       for (int32_t i = 0; i < nbas; ++i) {
         if (!atom_tangent_nonzero(d_positions_1, layout.shell_atoms[static_cast<std::size_t>(i)])) {
           continue;
@@ -2099,75 +2311,84 @@ int32_t phx_libcint_direct_jk_jvp2(int32_t is_sph, const int32_t* atm, int32_t n
                                     layout.shell_atoms[static_cast<std::size_t>(k)])) {
             continue;
           }
-          for (int32_t j = 0; j < nbas; ++j) {
-            for (int32_t l = 0; l < nbas; ++l)
-              tasks.push_back(Quartet{i, j, k, l});
-          }
+          pairs.push_back(Pair{i, k});
         }
       }
-      if (!tasks.empty()) {
+      if (!pairs.empty()) {
         const std::size_t cache_size = query_cache_size_2e(
             ip1ip2_fn, atm_buf.data(), natm, bas_buf.data(), nbas, env_buf.data(), nullptr, nbas);
         const std::size_t workers = std::min<std::size_t>(
-            tasks.size(), static_cast<std::size_t>(std::max<int32_t>(1, num_threads)));
+            pairs.size(), static_cast<std::size_t>(std::max<int32_t>(1, num_threads)));
         std::vector<std::vector<double>> wj(workers, std::vector<double>(nao2, 0.0));
         std::vector<std::vector<double>> wk(workers, std::vector<double>(nao2, 0.0));
-        run_deterministic_workers(
-            tasks.size(), static_cast<int32_t>(workers),
-            [&](std::size_t w, std::size_t begin, std::size_t end) {
+        run_deterministic_strided_workers(
+            pairs.size(), static_cast<int32_t>(workers), [&](std::size_t w, std::size_t stride) {
               std::vector<double> buf(buf_elems, 0.0);
               std::vector<double> cache(cache_size, 0.0);
-              double* cache_ptr = cache.empty() ? nullptr : cache.data();
-              for (std::size_t idx = begin; idx < end; ++idx) {
-                const Quartet& q = tasks[idx];
-                const int32_t di = layout.ao_dims[static_cast<std::size_t>(q.i)];
-                const int32_t dj = layout.ao_dims[static_cast<std::size_t>(q.j)];
-                const int32_t dk = layout.ao_dims[static_cast<std::size_t>(q.k)];
-                const int32_t dl = layout.ao_dims[static_cast<std::size_t>(q.l)];
-                const int32_t oi = layout.ao_offsets[static_cast<std::size_t>(q.i)];
-                const int32_t oj = layout.ao_offsets[static_cast<std::size_t>(q.j)];
-                const int32_t ok = layout.ao_offsets[static_cast<std::size_t>(q.k)];
-                const int32_t ol = layout.ao_offsets[static_cast<std::size_t>(q.l)];
-                int shls[4] = {q.i, q.j, q.k, q.l};
-                int dims[4] = {di, dj, dk, dl};
-                if (ip1ip2_fn(buf.data(), dims, shls, atm_buf.data(), natm, bas_buf.data(), nbas,
-                              env_buf.data(), nullptr, cache_ptr) == 0) {
-                  continue;
-                }
+              for (std::size_t idx = w; idx < pairs.size(); idx += stride) {
+                const int32_t i = pairs[idx].i;
+                const int32_t k = pairs[idx].j;
+                const int32_t di = layout.ao_dims[static_cast<std::size_t>(i)];
+                const int32_t dk = layout.ao_dims[static_cast<std::size_t>(k)];
+                const int32_t oi = layout.ao_offsets[static_cast<std::size_t>(i)];
+                const int32_t ok = layout.ao_offsets[static_cast<std::size_t>(k)];
                 const double* v1 =
                     d_positions_1 +
-                    static_cast<std::size_t>(layout.shell_atoms[static_cast<std::size_t>(q.i)]) * 3;
+                    static_cast<std::size_t>(layout.shell_atoms[static_cast<std::size_t>(i)]) * 3;
                 const double* v2 =
                     d_positions_2 +
-                    static_cast<std::size_t>(layout.shell_atoms[static_cast<std::size_t>(q.k)]) * 3;
-                const std::size_t block = static_cast<std::size_t>(di) * dj * dk * dl;
-                std::size_t pos = 0;
-                for (int32_t ll = 0; ll < dl; ++ll) {
-                  const int32_t s = ol + ll;
-                  for (int32_t kk = 0; kk < dk; ++kk) {
-                    const int32_t r = ok + kk;
-                    for (int32_t jj = 0; jj < dj; ++jj) {
-                      const int32_t b = oj + jj;
-                      for (int32_t ii = 0; ii < di; ++ii) {
-                        const double g = contract_9(buf.data(), block, pos++, v1, v2);
-                        if (g == 0.0) continue;
-                        const int32_t a = oi + ii;
-                        accumulate_ordered_jk(a, b, r, s, g, density, nao, wj[w].data(),
-                                              wk[w].data());
-                        accumulate_ordered_jk(a, b, s, r, g, density, nao, wj[w].data(),
-                                              wk[w].data());
-                        accumulate_ordered_jk(b, a, r, s, g, density, nao, wj[w].data(),
-                                              wk[w].data());
-                        accumulate_ordered_jk(b, a, s, r, g, density, nao, wj[w].data(),
-                                              wk[w].data());
-                        accumulate_ordered_jk(r, s, a, b, g, density, nao, wj[w].data(),
-                                              wk[w].data());
-                        accumulate_ordered_jk(r, s, b, a, g, density, nao, wj[w].data(),
-                                              wk[w].data());
-                        accumulate_ordered_jk(s, r, a, b, g, density, nao, wj[w].data(),
-                                              wk[w].data());
-                        accumulate_ordered_jk(s, r, b, a, g, density, nao, wj[w].data(),
-                                              wk[w].data());
+                    static_cast<std::size_t>(layout.shell_atoms[static_cast<std::size_t>(k)]) * 3;
+                for (int32_t j = 0; j < nbas; ++j) {
+                  const double qij =
+                      use_schwarz ? schwarz[static_cast<std::size_t>(i) * nbas + j] : 0.0;
+                  const int32_t dj = layout.ao_dims[static_cast<std::size_t>(j)];
+                  const int32_t oj = layout.ao_offsets[static_cast<std::size_t>(j)];
+                  for (int32_t l = 0; l < nbas; ++l) {
+                    if (use_schwarz) {
+                      const double qkl = schwarz[static_cast<std::size_t>(k) * nbas + l];
+                      if (qij * qkl < screening_threshold) continue;
+                    }
+                    const int32_t dl = layout.ao_dims[static_cast<std::size_t>(l)];
+                    const int32_t ol = layout.ao_offsets[static_cast<std::size_t>(l)];
+                    int shls[4] = {i, j, k, l};
+                    int dims[4] = {di, dj, dk, dl};
+                    double* cache_ptr = ensure_cache_for_shells(ip1ip2_fn, shls, atm_buf.data(),
+                                                                natm, bas_buf.data(), nbas,
+                                                                env_buf.data(), nullptr, cache);
+                    if (ip1ip2_fn(buf.data(), dims, shls, atm_buf.data(), natm, bas_buf.data(),
+                                  nbas, env_buf.data(), nullptr, cache_ptr) == 0) {
+                      continue;
+                    }
+                    const std::size_t block = static_cast<std::size_t>(di) * dj * dk * dl;
+                    std::size_t pos = 0;
+                    for (int32_t ll = 0; ll < dl; ++ll) {
+                      const int32_t s = ol + ll;
+                      for (int32_t kk = 0; kk < dk; ++kk) {
+                        const int32_t r = ok + kk;
+                        for (int32_t jj = 0; jj < dj; ++jj) {
+                          const int32_t b = oj + jj;
+                          for (int32_t ii = 0; ii < di; ++ii) {
+                            const double g = contract_9(buf.data(), block, pos++, v1, v2);
+                            if (g == 0.0) continue;
+                            const int32_t a = oi + ii;
+                            accumulate_ordered_jk(a, b, r, s, g, density, nao, wj[w].data(),
+                                                  wk[w].data());
+                            accumulate_ordered_jk(a, b, s, r, g, density, nao, wj[w].data(),
+                                                  wk[w].data());
+                            accumulate_ordered_jk(b, a, r, s, g, density, nao, wj[w].data(),
+                                                  wk[w].data());
+                            accumulate_ordered_jk(b, a, s, r, g, density, nao, wj[w].data(),
+                                                  wk[w].data());
+                            accumulate_ordered_jk(r, s, a, b, g, density, nao, wj[w].data(),
+                                                  wk[w].data());
+                            accumulate_ordered_jk(r, s, b, a, g, density, nao, wj[w].data(),
+                                                  wk[w].data());
+                            accumulate_ordered_jk(s, r, a, b, g, density, nao, wj[w].data(),
+                                                  wk[w].data());
+                            accumulate_ordered_jk(s, r, b, a, g, density, nao, wj[w].data(),
+                                                  wk[w].data());
+                          }
+                        }
                       }
                     }
                   }
@@ -2187,6 +2408,195 @@ int32_t phx_libcint_direct_jk_jvp2(int32_t is_sph, const int32_t* atm, int32_t n
 }
 
 // ---------------------------------------------------------------------------
+// Integral-direct 1st-order nuclear VJP (adjoint) of (J, K) via int2e_ip1
+// ---------------------------------------------------------------------------
+
+int32_t phx_libcint_direct_jk_vjp(int32_t is_sph, const int32_t* atm, int32_t natm,
+                                  const int32_t* bas, int32_t nbas, const double* env,
+                                  int64_t env_size, const double* density,
+                                  const double* cotangent_j, const double* cotangent_k,
+                                  int32_t nao_arg, double screening_threshold, int32_t num_threads,
+                                  double* out_grad_positions) {
+  return guarded([&]() -> int32_t {
+    if ((is_sph != 0 && is_sph != 1) || density == nullptr || cotangent_j == nullptr ||
+        cotangent_k == nullptr || out_grad_positions == nullptr || num_threads <= 0) {
+      return PHX_LIBCINT_INVALID_ARGUMENT;
+    }
+    if (!std::isfinite(screening_threshold) || screening_threshold < 0.0) {
+      return PHX_LIBCINT_NONFINITE_INPUT;
+    }
+    ensure_default_bound();
+    const auto lib = snapshot_library();
+    if (lib == nullptr) return PHX_LIBCINT_NOT_BOUND;
+    const phx_libcint_symbol_table& tbl = lib->table;
+    const phx_cint_kernel_fn ip1_fn =
+        is_sph ? tbl.int2e_sph[PHX_LIBCINT_2E_IP1] : tbl.int2e_cart[PHX_LIBCINT_2E_IP1];
+    if (ip1_fn == nullptr) return PHX_LIBCINT_SYMBOL_MISSING;
+    const bool use_schwarz = screening_threshold > 0.0;
+    const phx_cint_kernel_fn eri_fn =
+        is_sph ? tbl.int2e_sph[PHX_LIBCINT_2E_ERI] : tbl.int2e_cart[PHX_LIBCINT_2E_ERI];
+    if (use_schwarz && eri_fn == nullptr) return PHX_LIBCINT_SYMBOL_MISSING;
+
+    ShellLayout layout;
+    std::vector<int> atm_buf;
+    std::vector<int> bas_buf;
+    std::vector<double> env_buf;
+    const int32_t val_status =
+        validate_atm_bas_env(atm, natm, bas, nbas, nbas, env, env_size, is_sph, false, layout,
+                             atm_buf, bas_buf, env_buf);
+    if (val_status != PHX_LIBCINT_OK) return val_status;
+    if (nao_arg != layout.nao) return PHX_LIBCINT_INVALID_ARGUMENT;
+
+    const std::size_t nao = static_cast<std::size_t>(layout.nao);
+    std::size_t nao2 = 0;
+    if (!checked_mul_size(nao, nao, nao2)) return PHX_LIBCINT_INDEX_RANGE_ERROR;
+    if (!all_finite(density, static_cast<int64_t>(nao2)) ||
+        !all_finite(cotangent_j, static_cast<int64_t>(nao2)) ||
+        !all_finite(cotangent_k, static_cast<int64_t>(nao2))) {
+      return PHX_LIBCINT_NONFINITE_INPUT;
+    }
+    const std::size_t grad_elems = static_cast<std::size_t>(natm) * 3;
+    std::fill(out_grad_positions, out_grad_positions + grad_elems, 0.0);
+
+    std::vector<double> j_sym(nao2, 0.0);
+    std::vector<double> d_sym(nao2, 0.0);
+    for (std::size_t a = 0; a < nao; ++a) {
+      for (std::size_t b = 0; b < nao; ++b) {
+        j_sym[a * nao + b] = cotangent_j[a * nao + b] + cotangent_j[b * nao + a];
+        d_sym[a * nao + b] = density[a * nao + b] + density[b * nao + a];
+      }
+    }
+
+    std::vector<double> schwarz;
+    if (use_schwarz) {
+      const ScopedCintOpt eri_opt(tbl.int2e_opt_init, tbl.opt_del, atm_buf.data(), natm,
+                                  bas_buf.data(), nbas, env_buf.data());
+      const int32_t s_status =
+          compute_schwarz_internal(eri_fn, eri_opt.get(), atm_buf.data(), natm, bas_buf.data(),
+                                   nbas, env_buf.data(), layout, num_threads, schwarz);
+      if (s_status != PHX_LIBCINT_OK) return s_status;
+    }
+
+    struct Pair {
+      int32_t i;
+      int32_t j;
+    };
+    std::vector<Pair> pairs;
+    pairs.reserve(static_cast<std::size_t>(nbas) * static_cast<std::size_t>(nbas));
+    for (int32_t i = 0; i < nbas; ++i) {
+      for (int32_t j = 0; j < nbas; ++j)
+        pairs.push_back(Pair{i, j});
+    }
+
+    const std::size_t max_d = static_cast<std::size_t>(layout.max_dim);
+    std::size_t d2 = 0, d4 = 0, buf_elems = 0;
+    if (!checked_mul_size(max_d, max_d, d2) || !checked_mul_size(d2, d2, d4) ||
+        !checked_mul_size(d4, std::size_t{3}, buf_elems)) {
+      return PHX_LIBCINT_INDEX_RANGE_ERROR;
+    }
+    const std::size_t cache_size = query_cache_size_2e(ip1_fn, atm_buf.data(), natm, bas_buf.data(),
+                                                       nbas, env_buf.data(), nullptr, nbas);
+    const std::size_t workers = std::min<std::size_t>(
+        pairs.size(), static_cast<std::size_t>(std::max<int32_t>(1, num_threads)));
+    std::vector<std::vector<double>> worker_grad(workers, std::vector<double>(grad_elems, 0.0));
+
+    run_deterministic_strided_workers(
+        pairs.size(), static_cast<int32_t>(workers), [&](std::size_t w, std::size_t stride) {
+          std::vector<double> buf(buf_elems, 0.0);
+          std::vector<double> cache(cache_size, 0.0);
+          double* loc_grad = worker_grad[w].data();
+          for (std::size_t idx = w; idx < pairs.size(); idx += stride) {
+            const int32_t i = pairs[idx].i;
+            const int32_t j = pairs[idx].j;
+            const int32_t di = layout.ao_dims[static_cast<std::size_t>(i)];
+            const int32_t dj = layout.ao_dims[static_cast<std::size_t>(j)];
+            const int32_t oi = layout.ao_offsets[static_cast<std::size_t>(i)];
+            const int32_t oj = layout.ao_offsets[static_cast<std::size_t>(j)];
+            const std::size_t atom_off =
+                static_cast<std::size_t>(layout.shell_atoms[static_cast<std::size_t>(i)]) * 3;
+            const double qij = use_schwarz ? schwarz[static_cast<std::size_t>(i) * nbas + j] : 0.0;
+            for (int32_t k = 0; k < nbas; ++k) {
+              for (int32_t l = k; l < nbas; ++l) {
+                if (use_schwarz) {
+                  const double qkl = schwarz[static_cast<std::size_t>(k) * nbas + l];
+                  if (qij * qkl < screening_threshold) continue;
+                }
+                const int32_t dk = layout.ao_dims[static_cast<std::size_t>(k)];
+                const int32_t dl = layout.ao_dims[static_cast<std::size_t>(l)];
+                const int32_t ok = layout.ao_offsets[static_cast<std::size_t>(k)];
+                const int32_t ol = layout.ao_offsets[static_cast<std::size_t>(l)];
+                int shls[4] = {i, j, k, l};
+                int dims[4] = {di, dj, dk, dl};
+                double* cache_ptr =
+                    ensure_cache_for_shells(ip1_fn, shls, atm_buf.data(), natm, bas_buf.data(),
+                                            nbas, env_buf.data(), nullptr, cache);
+                const int nz = ip1_fn(buf.data(), dims, shls, atm_buf.data(), natm, bas_buf.data(),
+                                      nbas, env_buf.data(), nullptr, cache_ptr);
+                if (nz == 0) continue;
+                const std::size_t block = static_cast<std::size_t>(di) * dj * dk * dl;
+                const double* bx = buf.data();
+                const double* by = buf.data() + block;
+                const double* bz = buf.data() + 2 * block;
+                const bool swap_kl = (k != l);
+                double gx = 0.0;
+                double gy = 0.0;
+                double gz = 0.0;
+                std::size_t pos = 0;
+                for (int32_t ll = 0; ll < dl; ++ll) {
+                  const std::size_t s = static_cast<std::size_t>(ol + ll);
+                  for (int32_t kk = 0; kk < dk; ++kk) {
+                    const std::size_t r = static_cast<std::size_t>(ok + kk);
+                    const double d_rs = density[r * nao + s];
+                    const double j_rs = cotangent_j[r * nao + s];
+                    const double d_sr = swap_kl ? density[s * nao + r] : 0.0;
+                    const double j_sr = swap_kl ? cotangent_j[s * nao + r] : 0.0;
+                    for (int32_t jj = 0; jj < dj; ++jj) {
+                      const std::size_t b = static_cast<std::size_t>(oj + jj);
+                      const double d_bs = density[b * nao + s];
+                      const double d_sb = density[s * nao + b];
+                      const double k_br = cotangent_k[b * nao + r];
+                      const double k_rb = cotangent_k[r * nao + b];
+                      const double d_br = swap_kl ? density[b * nao + r] : 0.0;
+                      const double d_rb = swap_kl ? density[r * nao + b] : 0.0;
+                      const double k_bs = swap_kl ? cotangent_k[b * nao + s] : 0.0;
+                      const double k_sb = swap_kl ? cotangent_k[s * nao + b] : 0.0;
+                      for (int32_t ii = 0; ii < di; ++ii) {
+                        const std::size_t a = static_cast<std::size_t>(oi + ii);
+                        double weight =
+                            j_sym[a * nao + b] * d_rs + j_rs * d_sym[a * nao + b] +
+                            cotangent_k[a * nao + r] * d_bs + k_br * density[a * nao + s] +
+                            cotangent_k[r * nao + a] * d_sb + k_rb * density[s * nao + a];
+                        if (swap_kl) {
+                          weight += j_sym[a * nao + b] * d_sr + j_sr * d_sym[a * nao + b] +
+                                    cotangent_k[a * nao + s] * d_br + k_bs * density[a * nao + r] +
+                                    cotangent_k[s * nao + a] * d_rb + k_sb * density[r * nao + a];
+                        }
+                        gx -= bx[pos] * weight;
+                        gy -= by[pos] * weight;
+                        gz -= bz[pos] * weight;
+                        ++pos;
+                      }
+                    }
+                  }
+                }
+                loc_grad[atom_off + 0] += gx;
+                loc_grad[atom_off + 1] += gy;
+                loc_grad[atom_off + 2] += gz;
+              }
+            }
+          }
+        });
+
+    for (std::size_t w = 0; w < workers; ++w) {
+      for (std::size_t p = 0; p < grad_elems; ++p) {
+        out_grad_positions[p] += worker_grad[w][p];
+      }
+    }
+    return PHX_LIBCINT_OK;
+  });
+}
+
+// ---------------------------------------------------------------------------
 // 3-center 2-electron density-fitting integrals -> (ncomp, naux, nao, nao)
 // ---------------------------------------------------------------------------
 
@@ -2195,8 +2605,9 @@ int32_t phx_libcint_int3c2e(int32_t op_code, int32_t is_sph, const int32_t* atm,
                             const double* env, int64_t env_size, int32_t num_threads, double* out,
                             int64_t out_size) {
   return guarded([&]() -> int32_t {
-    if (op_code < PHX_LIBCINT_DF_3C2E || op_code > PHX_LIBCINT_DF_3C2E_IPIP2 || nbas_orb <= 0 ||
-        nbas_aux <= 0 || num_threads <= 0 || out == nullptr) {
+    if (op_code < PHX_LIBCINT_DF_3C2E || op_code > PHX_LIBCINT_DF_3C2E_IPIP2 ||
+        (is_sph != 0 && is_sph != 1) || nbas_orb <= 0 || nbas_aux <= 0 || num_threads <= 0 ||
+        out == nullptr) {
       return PHX_LIBCINT_INVALID_ARGUMENT;
     }
     if (nbas_orb > std::numeric_limits<int32_t>::max() - nbas_aux) {
@@ -2204,8 +2615,9 @@ int32_t phx_libcint_int3c2e(int32_t op_code, int32_t is_sph, const int32_t* atm,
     }
     const int32_t nbas_total = nbas_orb + nbas_aux;
     ensure_default_bound();
-    phx_libcint_symbol_table tbl{};
-    if (!snapshot_table(tbl)) return PHX_LIBCINT_NOT_BOUND;
+    const auto lib = snapshot_library();
+    if (lib == nullptr) return PHX_LIBCINT_NOT_BOUND;
+    const phx_libcint_symbol_table& tbl = lib->table;
     const phx_cint_kernel_fn fn = is_sph ? tbl.df_sph[op_code] : tbl.df_cart[op_code];
     if (fn == nullptr) return PHX_LIBCINT_SYMBOL_MISSING;
 
@@ -2270,7 +2682,6 @@ int32_t phx_libcint_int3c2e(int32_t op_code, int32_t is_sph, const int32_t* atm,
         tasks.size(), num_threads, [&](std::size_t, std::size_t begin, std::size_t end) {
           std::vector<double> buf(buf_elems, 0.0);
           std::vector<double> cache(cache_size, 0.0);
-          double* cache_ptr = cache.empty() ? nullptr : cache.data();
           for (std::size_t idx = begin; idx < end; ++idx) {
             const Triple& t = tasks[idx];
             const int32_t ks = nbas_orb + t.k;
@@ -2283,6 +2694,9 @@ int32_t phx_libcint_int3c2e(int32_t op_code, int32_t is_sph, const int32_t* atm,
                 layout.ao_offsets[static_cast<std::size_t>(ks)] - static_cast<int32_t>(nao);
             int shls[3] = {t.i, t.j, ks};
             int dims[3] = {di, dj, dk};
+            double* cache_ptr =
+                ensure_cache_for_shells(fn, shls, atm_buf.data(), natm, bas_buf.data(), nbas_total,
+                                        env_buf.data(), opt.get(), cache);
             const int nz = fn(buf.data(), dims, shls, atm_buf.data(), natm, bas_buf.data(),
                               nbas_total, env_buf.data(), opt.get(), cache_ptr);
             if (nz == 0) continue;
@@ -2320,13 +2734,14 @@ int32_t phx_libcint_int2c2e(int32_t op_code, int32_t is_sph, const int32_t* atm,
                             const int32_t* bas, int32_t nbas_aux, const double* env,
                             int64_t env_size, int32_t num_threads, double* out, int64_t out_size) {
   return guarded([&]() -> int32_t {
-    if (op_code < PHX_LIBCINT_DF_2C2E || op_code >= PHX_LIBCINT_DF_COUNT || nbas_aux <= 0 ||
-        num_threads <= 0 || out == nullptr) {
+    if (op_code < PHX_LIBCINT_DF_2C2E || op_code >= PHX_LIBCINT_DF_COUNT ||
+        (is_sph != 0 && is_sph != 1) || nbas_aux <= 0 || num_threads <= 0 || out == nullptr) {
       return PHX_LIBCINT_INVALID_ARGUMENT;
     }
     ensure_default_bound();
-    phx_libcint_symbol_table tbl{};
-    if (!snapshot_table(tbl)) return PHX_LIBCINT_NOT_BOUND;
+    const auto lib = snapshot_library();
+    if (lib == nullptr) return PHX_LIBCINT_NOT_BOUND;
+    const phx_libcint_symbol_table& tbl = lib->table;
     const phx_cint_kernel_fn fn = is_sph ? tbl.df_sph[op_code] : tbl.df_cart[op_code];
     if (fn == nullptr) return PHX_LIBCINT_SYMBOL_MISSING;
 
@@ -2373,14 +2788,13 @@ int32_t phx_libcint_int2c2e(int32_t op_code, int32_t is_sph, const int32_t* atm,
         !checked_mul_size(d2, static_cast<std::size_t>(ncomp), buf_elems)) {
       return PHX_LIBCINT_INDEX_RANGE_ERROR;
     }
-    const std::size_t cache_size = query_cache_size_1e(fn, atm_buf.data(), natm, bas_buf.data(),
-                                                       nbas_aux, env_buf.data(), nbas_aux);
+    const std::size_t cache_size = query_cache_size_1e(
+        fn, atm_buf.data(), natm, bas_buf.data(), nbas_aux, env_buf.data(), opt.get(), nbas_aux);
 
     run_deterministic_workers(
         pairs.size(), num_threads, [&](std::size_t, std::size_t begin, std::size_t end) {
           std::vector<double> buf(buf_elems, 0.0);
           std::vector<double> cache(cache_size, 0.0);
-          double* cache_ptr = cache.empty() ? nullptr : cache.data();
           for (std::size_t idx = begin; idx < end; ++idx) {
             const Pair& p = pairs[idx];
             const int32_t di = layout.ao_dims[static_cast<std::size_t>(p.i)];
@@ -2389,6 +2803,9 @@ int32_t phx_libcint_int2c2e(int32_t op_code, int32_t is_sph, const int32_t* atm,
             const int32_t oj = layout.ao_offsets[static_cast<std::size_t>(p.j)];
             int shls[2] = {p.i, p.j};
             int dims[2] = {di, dj};
+            double* cache_ptr =
+                ensure_cache_for_shells(fn, shls, atm_buf.data(), natm, bas_buf.data(), nbas_aux,
+                                        env_buf.data(), opt.get(), cache);
             const int nz = fn(buf.data(), dims, shls, atm_buf.data(), natm, bas_buf.data(),
                               nbas_aux, env_buf.data(), opt.get(), cache_ptr);
             if (nz == 0) continue;

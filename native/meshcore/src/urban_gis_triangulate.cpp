@@ -35,7 +35,12 @@ inline double dist3(const double* a, const double* b) noexcept {
 }
 
 // Match Python round(x) (round-half-to-even via std::nearbyint in round-to-nearest mode).
-inline int64_t round_to_i64(double x) noexcept { return static_cast<int64_t>(std::nearbyint(x)); }
+// Guard against float-to-int64 overflow UB and leave headroom for +/-1 neighbor lookups.
+inline bool round_to_i64(double scaled, int64_t& out) noexcept {
+  if (!std::isfinite(scaled) || std::fabs(scaled) >= 9.0e18) return false;
+  out = static_cast<int64_t>(std::nearbyint(scaled));
+  return true;
+}
 
 bool ear_clip_2d_vec(int64_t n, const double* coords, std::vector<int32_t>& out_tris) {
   out_tris.clear();
@@ -221,30 +226,37 @@ int32_t urban_ear_clip_2d(int64_t point_count, const double* poly_xy, int64_t tr
   return PHX_MC_OK;
 }
 
-bool urban_triangulate_lod2(int64_t ring_count, const int64_t* ring_offsets, const double* ring_xyz,
-                            double weld_tol, UrbanLod2Result& out) {
+int32_t urban_triangulate_lod2(int64_t ring_count, const int64_t* ring_offsets,
+                               const double* ring_xyz, double weld_tol, UrbanLod2Result& out) {
   out = UrbanLod2Result{};
   if (ring_count < 0 || ring_offsets == nullptr || !std::isfinite(weld_tol) || weld_tol < 0.0) {
     out.error_kind = PHX_MC_IO_ERR_MALFORMED;
     out.error_message = "Invalid LoD2 triangulation arguments.";
-    return false;
+    return PHX_MC_INVALID_INPUT;
   }
   if (ring_offsets[0] != 0) {
     out.error_kind = PHX_MC_IO_ERR_MALFORMED;
     out.error_message = "LoD2 ring_offsets must start at zero.";
-    return false;
+    return PHX_MC_INVALID_INPUT;
+  }
+  for (int64_t r = 0; r < ring_count; ++r) {
+    if (ring_offsets[r + 1] < ring_offsets[r]) {
+      out.error_kind = PHX_MC_IO_ERR_MALFORMED;
+      out.error_message = "LoD2 ring_offsets must be nondecreasing.";
+      return PHX_MC_INVALID_INPUT;
+    }
   }
   const int64_t total_pts = ring_offsets[ring_count];
-  if (total_pts < 0 || (total_pts > 0 && ring_xyz == nullptr)) {
+  if (total_pts > 0 && ring_xyz == nullptr) {
     out.error_kind = PHX_MC_IO_ERR_MALFORMED;
     out.error_message = "Invalid LoD2 ring_xyz buffer.";
-    return false;
+    return PHX_MC_INVALID_INPUT;
   }
   const GradualNearestScope fp_mode;
   if (!fp_mode.established()) {
     out.error_kind = PHX_MC_IO_ERR_MALFORMED;
     out.error_message = "Failed to establish binary64 mode.";
-    return false;
+    return PHX_MC_INTERNAL_ERROR;
   }
 
   const double cell_size = std::max(weld_tol, 1.0e-6);
@@ -254,10 +266,16 @@ bool urban_triangulate_lod2(int64_t ring_count, const int64_t* ring_offsets, con
   FlatHashMap<CellKey, int32_t> bucket_head;
   std::vector<int32_t> vertex_next;
 
-  auto intern_vertex = [&](const double* pt) -> int32_t {
-    const int64_t gx = round_to_i64(pt[0] / cell_size);
-    const int64_t gy = round_to_i64(pt[1] / cell_size);
-    const int64_t gz = round_to_i64(pt[2] / cell_size);
+  auto intern_vertex = [&](const double* pt, int32_t& out_idx) -> bool {
+    int64_t gx = 0;
+    int64_t gy = 0;
+    int64_t gz = 0;
+    if (!round_to_i64(pt[0] / cell_size, gx) || !round_to_i64(pt[1] / cell_size, gy) ||
+        !round_to_i64(pt[2] / cell_size, gz)) {
+      out.error_kind = PHX_MC_IO_ERR_LIMIT;
+      out.error_message = "CityGML ring coordinate exceeds int64 spatial-hash grid range.";
+      return false;
+    }
     for (int64_t dx = -1; dx <= 1; ++dx) {
       for (int64_t dy = -1; dy <= 1; ++dy) {
         for (int64_t dz = -1; dz <= 1; ++dz) {
@@ -266,7 +284,8 @@ bool urban_triangulate_lod2(int64_t ring_count, const int64_t* ring_offsets, con
           for (int32_t idx = it->second; idx != -1;
                idx = vertex_next[static_cast<std::size_t>(idx)]) {
             if (dist3(out.vertices.data() + static_cast<std::size_t>(idx) * 3U, pt) <= match_tol) {
-              return idx;
+              out_idx = idx;
+              return true;
             }
           }
         }
@@ -288,7 +307,8 @@ bool urban_triangulate_lod2(int64_t ring_count, const int64_t* ring_offsets, con
       }
       vertex_next[static_cast<std::size_t>(tail)] = new_idx;
     }
-    return new_idx;
+    out_idx = new_idx;
+    return true;
   };
 
   std::vector<double> coords_2d;
@@ -302,7 +322,7 @@ bool urban_triangulate_lod2(int64_t ring_count, const int64_t* ring_offsets, con
     if (n < 3) {
       out.error_kind = PHX_MC_IO_ERR_DEGENERATE;
       out.error_message = "CityGML semantic polygon ring must have at least 3 vertices.";
-      return false;
+      return PHX_MC_INVALID_INPUT;
     }
     const double* ring = ring_xyz + beg * 3;
     // Newell normal
@@ -315,7 +335,7 @@ bool urban_triangulate_lod2(int64_t ring_count, const int64_t* ring_offsets, con
       if (!std::isfinite(p[0]) || !std::isfinite(p[1]) || !std::isfinite(p[2])) {
         out.error_kind = PHX_MC_IO_ERR_MALFORMED;
         out.error_message = "CityGML ring coordinates must be finite.";
-        return false;
+        return PHX_MC_INVALID_INPUT;
       }
       nx += (p[1] - q[1]) * (p[2] + q[2]);
       ny += (p[2] - q[2]) * (p[0] + q[0]);
@@ -325,7 +345,7 @@ bool urban_triangulate_lod2(int64_t ring_count, const int64_t* ring_offsets, con
     if (norm <= 1.0e-12) {
       out.error_kind = PHX_MC_IO_ERR_DEGENERATE;
       out.error_message = "CityGML semantic polygon ring is degenerate.";
-      return false;
+      return PHX_MC_INVALID_INPUT;
     }
     nx /= norm;
     ny /= norm;
@@ -356,11 +376,15 @@ bool urban_triangulate_lod2(int64_t ring_count, const int64_t* ring_offsets, con
     if (!ear_clip_2d_vec(n, coords_2d.data(), local_tris)) {
       out.error_kind = PHX_MC_IO_ERR_DEGENERATE;
       out.error_message = "Polygon encloses zero area.";
-      return false;
+      return PHX_MC_INVALID_INPUT;
     }
     ring_vids.resize(static_cast<std::size_t>(n));
     for (int64_t k = 0; k < n; ++k) {
-      ring_vids[static_cast<std::size_t>(k)] = intern_vertex(ring + k * 3);
+      int32_t vid = 0;
+      if (!intern_vertex(ring + k * 3, vid)) {
+        return PHX_MC_RANGE_ERROR;
+      }
+      ring_vids[static_cast<std::size_t>(k)] = vid;
     }
     for (std::size_t t = 0; t < local_tris.size(); t += 3U) {
       const int32_t va = ring_vids[static_cast<std::size_t>(local_tris[t + 0U])];
@@ -374,7 +398,7 @@ bool urban_triangulate_lod2(int64_t ring_count, const int64_t* ring_offsets, con
       }
     }
   }
-  return true;
+  return PHX_MC_OK;
 }
 
 }  // namespace phx::mc::mesh_io

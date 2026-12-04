@@ -629,7 +629,9 @@ def _single_local_update(
         jnp.zeros_like(log_target_ratio) if overrelax else -log_target_ratio
     )
     exact_correction = (
-        jnp.abs(log_target_ratio) <= 2e-5 if overrelax else jnp.asarray(True)
+        jnp.abs(log_target_ratio) <= 2e-5
+        if overrelax
+        else jnp.asarray(True, dtype=jnp.bool_)
     )
     proposed_member = _group_contains(
         prepared.small_group_linalg,
@@ -638,7 +640,7 @@ def _single_local_update(
     )
     committed = accepted & exact_correction & proposed_member
     updated = jnp.where(committed, proposed, old)
-    exhausted = jnp.asarray(False) if overrelax else ~accepted
+    exhausted = jnp.asarray(False, dtype=jnp.bool_) if overrelax else ~accepted
     status = jnp.where(
         ~proposed_member,
         GaugeUpdateStatus.GROUP_MEMBERSHIP_FAILURE,

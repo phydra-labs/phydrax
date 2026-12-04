@@ -8,6 +8,7 @@
 #include <cmath>
 #include <complex>
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 #include "check.hpp"
@@ -150,11 +151,171 @@ void test_lattice_symmetry() {
   PHX_CHECK_NEAR(seeds[1], 0.0, 1e-12);
 }
 
+void test_audit_regressions_quantum() {
+  // C5: n_spatial == 32 FCI build_hamiltonian, matvec, and determinant bit layout (bit 31 & bit
+  // 63).
+  {
+    const int32_t m = 32;
+    const std::size_t m2 = static_cast<std::size_t>(m) * m;
+    const std::size_t m4 = m2 * m2;
+    std::vector<double> one(m2, 0.0);
+    std::vector<double> two(m4, 0.0);
+    for (int32_t i = 0; i < m; ++i) {
+      one[static_cast<std::size_t>(i * m + i)] = -2.0 + 0.05 * static_cast<double>(i);
+    }
+    one[0 * m + 31] = -0.25;
+    one[31 * m + 0] = -0.25;
+    // (32, 1, 0): dim = 32 (alpha bits 0..31, beta = 0).
+    std::vector<double> h32(32 * 32, 0.0);
+    std::vector<uint64_t> dets32(32, 0);
+    PHX_CHECK(phx_compute_fci_build_hamiltonian(32, 1, 0, 0, 0.5, one.data(), nullptr, two.data(),
+                                                nullptr, h32.data(), nullptr,
+                                                dets32.data()) == PHX_COMPUTE_OK);
+    PHX_CHECK(dets32[0] == (uint64_t{1} << 0));
+    PHX_CHECK(dets32[31] == (uint64_t{1} << 31));
+    // (32, 0, 1): dim = 32 (beta bits 32..63).
+    PHX_CHECK(phx_compute_fci_build_hamiltonian(32, 0, 1, 0, 0.5, one.data(), nullptr, two.data(),
+                                                nullptr, h32.data(), nullptr,
+                                                dets32.data()) == PHX_COMPUTE_OK);
+    PHX_CHECK(dets32[31] == (uint64_t{1} << 63));
+    // Verify real matvec agrees with dense H * c for n_spatial == 32.
+    std::vector<double> c(32, 0.0), hc(32, 0.0);
+    c[0] = 0.6;
+    c[31] = -0.8;
+    PHX_CHECK(phx_compute_fci_matvec(32, 0, 1, 0, 0.5, one.data(), nullptr, two.data(), nullptr,
+                                     c.data(), nullptr, hc.data(), nullptr) == PHX_COMPUTE_OK);
+    for (std::size_t i = 0; i < 32; ++i) {
+      double expected = 0.0;
+      for (std::size_t j = 0; j < 32; ++j)
+        expected += h32[i * 32 + j] * c[j];
+      PHX_CHECK_NEAR(hc[i], expected, 1e-12);
+    }
+
+    // H8: Combinatorial overflow (32, 16, 16) refused BEFORE allocating string spaces.
+    double dummy_h = 0.0;
+    PHX_CHECK(phx_compute_fci_build_hamiltonian(32, 16, 16, 0, 0.0, one.data(), nullptr, two.data(),
+                                                nullptr, &dummy_h, nullptr,
+                                                nullptr) == PHX_COMPUTE_INDEX_RANGE_ERROR);
+  }
+
+  // M6.2 & H9: Real-valued FCI Davidson parity with complex path (zero imag) + tiny 1e-20 scale
+  // Jacobi tolerance scaling + non-finite input refusal.
+  {
+    const int32_t m = 6;
+    std::vector<double> h1(36, 0.0), h1_zero(36, 0.0);
+    std::vector<double> g2(36 * 36, 0.0), g2_zero(36 * 36, 0.0);
+    for (int i = 0; i < m; ++i) {
+      h1[static_cast<std::size_t>(i * m + i)] = -1.2 + 0.35 * i;
+      if (i + 1 < m) {
+        h1[static_cast<std::size_t>(i * m + (i + 1))] = -0.25;
+        h1[static_cast<std::size_t>((i + 1) * m + i)] = -0.25;
+      }
+      g2[static_cast<std::size_t>((i * m + i) * 36 + (i * m + i))] = 0.4;
+    }
+    double e_real[2] = {}, r_real[2] = {}, e_cplx[2] = {}, r_cplx[2] = {};
+    std::vector<double> vr(225 * 2), vc_r(225 * 2), vc_i(225 * 2);
+    uint8_t conv_r = 0, conv_c = 0;
+    PHX_CHECK(phx_compute_fci_davidson(m, 2, 2, 0, 0.1, h1.data(), nullptr, g2.data(), nullptr, 2,
+                                       1e-10, 80, e_real, vr.data(), nullptr, r_real, &conv_r,
+                                       nullptr) == PHX_COMPUTE_OK);
+    PHX_CHECK(phx_compute_fci_davidson(m, 2, 2, 1, 0.1, h1.data(), h1_zero.data(), g2.data(),
+                                       g2_zero.data(), 2, 1e-10, 80, e_cplx, vc_r.data(),
+                                       vc_i.data(), r_cplx, &conv_c, nullptr) == PHX_COMPUTE_OK);
+    PHX_CHECK(conv_r == 1 && conv_c == 1);
+    PHX_CHECK_NEAR(e_real[0], e_cplx[0], 1e-10);
+    PHX_CHECK_NEAR(e_real[1], e_cplx[1], 1e-10);
+
+    // H9: Tiny 1e-20 Hamiltonian (dim=4 direct Jacobi path) must still diagonalize accurately.
+    const double one_tiny[4] = {0.0, 1.0e-20, 1.0e-20, 0.0};
+    const double two_tiny[16] = {};
+    double et[1] = {}, rt[1] = {}, vt[4] = {};
+    uint8_t conv_t = 0;
+    PHX_CHECK(phx_compute_fci_davidson(2, 1, 1, 0, 0.0, one_tiny, nullptr, two_tiny, nullptr, 1,
+                                       1e-30, 50, et, vt, nullptr, rt, &conv_t,
+                                       nullptr) == PHX_COMPUTE_OK);
+    PHX_CHECK(conv_t == 1);
+    PHX_CHECK_NEAR(et[0], -2.0e-20, 1e-33);
+
+    // H9: Non-finite integral refused.
+    double one_bad[4] = {std::numeric_limits<double>::quiet_NaN(), 0.0, 0.0, 0.0};
+    PHX_CHECK(phx_compute_fci_davidson(2, 1, 1, 0, 0.0, one_bad, nullptr, two_tiny, nullptr, 1,
+                                       1e-10, 10, et, vt, nullptr, rt, &conv_t,
+                                       nullptr) == PHX_COMPUTE_NONFINITE_INPUT);
+  }
+
+  // C7 & C8: Phonon RTA zero/negative/NaN frequency refusal + OOB atom_triplets refusal.
+  {
+    const int32_t shape[1] = {2};
+    const int32_t qidx[2] = {0, 1};
+    const double qw[2] = {0.5, 0.5};
+    const double freq_zero[2] = {0.0, 1.0};
+    const double freq_neg[2] = {-0.5, 1.0};
+    const double freq_nan[2] = {std::numeric_limits<double>::quiet_NaN(), 1.0};
+    std::vector<double> vert(2 * 1 * 2 * 1 * 1 * 2, 0.0);
+    double dec[2] = {}, coal[2] = {}, num = 0.0, den = 0.0;
+    PHX_CHECK(phx_compute_phonon_rta_scatter(2, 1, 1, shape, qidx, qw, freq_zero, vert.data(),
+                                             vert.data(), 1.0, 0.1, 1, dec, coal, &num,
+                                             &den) == PHX_COMPUTE_RANGE_ERROR);
+    PHX_CHECK(phx_compute_phonon_rta_scatter(2, 1, 1, shape, qidx, qw, freq_neg, vert.data(),
+                                             vert.data(), 1.0, 0.1, 1, dec, coal, &num,
+                                             &den) == PHX_COMPUTE_RANGE_ERROR);
+    PHX_CHECK(phx_compute_phonon_rta_scatter(2, 1, 1, shape, qidx, qw, freq_nan, vert.data(),
+                                             vert.data(), 1.0, 0.1, 1, dec, coal, &num,
+                                             &den) == PHX_COMPUTE_NONFINITE_INPUT);
+
+    // OOB atom_triplets in phonon_ifc3_vertices.
+    const double fq[2] = {0.0, 0.5};
+    std::vector<double> modes(2 * 1 * 3 * 3 * 2, 0.0);
+    const int32_t bad_trip[3] = {0, 1, 0};  // atom_count == 1 -> index 1 is OOB!
+    const double trans[2] = {0.0, 0.0};
+    const double ifc3[27] = {};
+    std::vector<double> odec(2 * 3 * 2 * 3 * 3 * 2, 0.0);
+    std::vector<double> ocoal(2 * 3 * 2 * 3 * 3 * 2, 0.0);
+    PHX_CHECK(phx_compute_phonon_ifc3_vertices(2, 3, 1, 1, 1, shape, qidx, fq, modes.data(),
+                                               bad_trip, trans, ifc3, 1, odec.data(),
+                                               ocoal.data()) == PHX_COMPUTE_INDEX_RANGE_ERROR);
+  }
+
+  // H1 & C8 & H10: Non-unitary cocycle modulus error + OOB mult_table + NaN phase refusal.
+  {
+    // Trivial group G={e} (order=1) with non-unitary 1x1 matrix M = [2.0]:
+    // prod = M*M = [4.0], tr(prod * M^H) / 1 = 8.0 -> |phase| = 8.0, modulus error = |8 - 1| = 7.0!
+    const int32_t mt[1] = {0};
+    const double mats[2] = {2.0, 0.0};
+    const uint8_t anti[1] = {0};
+    double coc[2] = {}, max_res = 0.0, max_mod = 0.0, coc_res = 0.0;
+    int32_t err = 0;
+    PHX_CHECK(phx_compute_lattice_irrep_cocycle(1, 1, mt, mats, anti, 1, 1e-8, coc, &max_res,
+                                                &max_mod, &coc_res, &err) == PHX_COMPUTE_OK);
+    PHX_CHECK(err == 4);
+    PHX_CHECK_NEAR(max_mod, 7.0, 1e-12);
+
+    // OOB mult_table rejected.
+    const int32_t bad_mt[1] = {5};
+    PHX_CHECK(phx_compute_lattice_irrep_cocycle(1, 1, bad_mt, mats, anti, 1, 1e-8, coc, &max_res,
+                                                &max_mod, &coc_res,
+                                                &err) == PHX_COMPUTE_INDEX_RANGE_ERROR);
+
+    // H10: NaN phase in generator_table must fail closed with err == 3 (not unitary).
+    const int32_t coords[2] = {0, 1};
+    const int32_t sp[1] = {0};
+    const int32_t off[2] = {0, 2};
+    const int32_t lmap[2] = {0, 1};
+    const double lph_nan[4] = {std::numeric_limits<double>::quiet_NaN(), 0.0, 1.0, 0.0};
+    int32_t out_p[2] = {};
+    double out_ph[4] = {};
+    PHX_CHECK(phx_compute_lattice_generator_table(2, 1, coords, sp, off, lmap, lph_nan, 0, nullptr,
+                                                  out_p, out_ph, &err) == PHX_COMPUTE_OK);
+    PHX_CHECK(err == 3);
+  }
+}
+
 }  // namespace
 
 int main() {
   test_fci_real_and_complex();
   test_phonon_rta_determinism();
   test_lattice_symmetry();
+  test_audit_regressions_quantum();
   return phx::compute::test::finish("test_domain_quantum");
 }

@@ -110,9 +110,17 @@ double midpoint_value(double lo, double hi, bool f32) noexcept {
   if (f32) {
     const float lo32 = static_cast<float>(lo);
     const float hi32 = static_cast<float>(hi);
-    return static_cast<double>(lo32 + (hi32 - lo32) * 0.5f);
+    const float diff = hi32 - lo32;
+    if (std::isfinite(diff)) {
+      return static_cast<double>(lo32 + diff * 0.5f);
+    }
+    return static_cast<double>(0.5f * lo32 + 0.5f * hi32);
   }
-  return lo + (hi - lo) * 0.5;
+  const double diff = hi - lo;
+  if (std::isfinite(diff)) {
+    return lo + diff * 0.5;
+  }
+  return 0.5 * lo + 0.5 * hi;
 }
 
 std::vector<int32_t> jax_permutation(ThreefryKey key, int32_t n) {
@@ -303,8 +311,7 @@ int32_t build_tree_impl(const phx_ml_tree_params* p, const double* x, const doub
                         const uint8_t* root_mask, const int8_t* feature_kinds,
                         const int8_t* monotonic_constraints, const int32_t* interaction_offsets,
                         const int32_t* interaction_features, const phx_ml_tree_outputs* out) {
-  if (p == nullptr || out == nullptr || x == nullptr || target_real == nullptr ||
-      weight_or_hess == nullptr || root_mask == nullptr || feature_kinds == nullptr) {
+  if (p == nullptr || out == nullptr || feature_kinds == nullptr) {
     return PHX_COMPUTE_INVALID_ARGUMENT;
   }
   if (out->feature_index == nullptr || out->threshold == nullptr || out->left_child == nullptr ||
@@ -321,17 +328,57 @@ int32_t build_tree_impl(const phx_ml_tree_params* p, const double* x, const doub
       p->selected_feature_count > p->n_features || p->num_interaction_groups < 0) {
     return PHX_COMPUTE_INVALID_ARGUMENT;
   }
+  if (p->n_samples > std::numeric_limits<int32_t>::max() ||
+      p->n_features > std::numeric_limits<int32_t>::max()) {
+    return PHX_COMPUTE_INDEX_RANGE_ERROR;
+  }
   if (p->split_search < PHX_ML_SPLIT_EXACT || p->split_search > PHX_ML_SPLIT_RANDOM) {
+    return PHX_COMPUTE_INVALID_ARGUMENT;
+  }
+  if (!std::isfinite(p->min_weight_leaf) || p->min_weight_leaf < 0.0 ||
+      !std::isfinite(p->min_gain) || !std::isfinite(p->l2_regularization) ||
+      p->l2_regularization < 0.0 || !std::isfinite(p->l1_regularization) ||
+      p->l1_regularization < 0.0 || !std::isfinite(p->gamma) || p->gamma < 0.0 ||
+      (p->has_max_delta_step != 0 &&
+       (!std::isfinite(p->max_delta_step) || p->max_delta_step <= 0.0))) {
+    return PHX_COMPUTE_INVALID_ARGUMENT;
+  }
+  if (p->has_key == 0 &&
+      (p->split_search == PHX_ML_SPLIT_RANDOM || p->selected_feature_count < p->n_features)) {
     return PHX_COMPUTE_INVALID_ARGUMENT;
   }
   const bool is_newton = p->is_newton != 0;
   const bool is_complex = p->is_complex != 0;
-  if (is_complex && (target_imag == nullptr || out->leaf_value_imag == nullptr)) {
+  if (p->n_samples > 0 && (x == nullptr || target_real == nullptr || weight_or_hess == nullptr ||
+                           root_mask == nullptr)) {
     return PHX_COMPUTE_INVALID_ARGUMENT;
   }
-  if (p->num_interaction_groups > 0 &&
-      (interaction_offsets == nullptr || interaction_features == nullptr)) {
+  if (is_complex &&
+      ((p->n_samples > 0 && target_imag == nullptr) || out->leaf_value_imag == nullptr)) {
     return PHX_COMPUTE_INVALID_ARGUMENT;
+  }
+  if (p->num_interaction_groups > 0) {
+    if (interaction_offsets == nullptr) {
+      return PHX_COMPUTE_INVALID_ARGUMENT;
+    }
+    if (interaction_offsets[0] < 0) {
+      return PHX_COMPUTE_INVALID_ARGUMENT;
+    }
+    for (int32_t g = 0; g < p->num_interaction_groups; ++g) {
+      if (interaction_offsets[g + 1] < interaction_offsets[g]) {
+        return PHX_COMPUTE_INVALID_ARGUMENT;
+      }
+    }
+    const int32_t total_inter = interaction_offsets[p->num_interaction_groups];
+    if (total_inter > 0 && interaction_features == nullptr) {
+      return PHX_COMPUTE_INVALID_ARGUMENT;
+    }
+    for (int32_t k = interaction_offsets[0]; k < total_inter; ++k) {
+      if (interaction_features[k] < 0 ||
+          static_cast<int64_t>(interaction_features[k]) >= p->n_features) {
+        return PHX_COMPUTE_INDEX_RANGE_ERROR;
+      }
+    }
   }
   if (!addressable(p->n_samples, p->n_features, sizeof(double)) ||
       !addressable(p->n_samples, p->n_outputs, sizeof(double)) ||
@@ -494,6 +541,7 @@ int32_t build_tree_impl(const phx_ml_tree_params* p, const double* x, const doub
     // Feature bank selection (exact JAX permutation PRNG if subsampled).
     std::vector<int32_t> feature_bank;
     if (p->selected_feature_count < p->n_features) {
+      if (p->has_key == 0) return PHX_COMPUTE_INVALID_ARGUMENT;
       const ThreefryKey next_k = split_at(node_key, 0u);
       const ThreefryKey feat_k = split_at(node_key, 1u);
       node_key = next_k;
@@ -552,8 +600,7 @@ int32_t build_tree_impl(const phx_ml_tree_params* p, const double* x, const doub
                      left_s.cover >= p->min_weight_leaf && right_s.cover >= p->min_weight_leaf &&
                      std::isfinite(gain);
         if (valid && mono != 0) {
-          const bool ordering = lv0 <= rv0;
-          valid = (mono > 0) ? ordering : !ordering;
+          valid = (mono > 0) ? (lv0 <= rv0) : (lv0 >= rv0);
         }
         scores[def_idx] = valid ? gain : -std::numeric_limits<double>::infinity();
         lval0[def_idx] = lv0;
@@ -586,6 +633,7 @@ int32_t build_tree_impl(const phx_ml_tree_params* p, const double* x, const doub
       // Random split consumes PRNG key even if present_count == 0.
       double random_thresh = 0.0;
       if (!categorical && p->split_search == PHX_ML_SPLIT_RANDOM) {
+        if (p->has_key == 0) return PHX_COMPUTE_INVALID_ARGUMENT;
         const ThreefryKey next_k = split_at(node_key, 0u);
         const ThreefryKey draw_k = split_at(node_key, 1u);
         node_key = next_k;
@@ -599,10 +647,15 @@ int32_t build_tree_impl(const phx_ml_tree_params* p, const double* x, const doub
           const float lo32 = static_cast<float>(lo);
           const float hi32 = static_cast<float>(hi);
           const float u = uniform_f32(draw_k, 0u);
-          random_thresh = static_cast<double>(std::max(lo32, u * (hi32 - lo32) + lo32));
+          const float span32 = hi32 - lo32;
+          const float draw32 =
+              std::isfinite(span32) ? (u * span32 + lo32) : ((1.0f - u) * lo32 + u * hi32);
+          random_thresh = static_cast<double>(std::max(lo32, draw32));
         } else {
           const double u = uniform_f64(draw_k, 0u);
-          random_thresh = std::max(lo, u * (hi - lo) + lo);
+          const double span = hi - lo;
+          const double draw = std::isfinite(span) ? (u * span + lo) : ((1.0 - u) * lo + u * hi);
+          random_thresh = std::max(lo, draw);
         }
       } else if (categorical) {
         if (m == 0) continue;
@@ -765,7 +818,7 @@ int32_t build_tree_impl(const phx_ml_tree_params* p, const double* x, const doub
             const double next_val =
                 x[static_cast<std::size_t>(sorted[pos]) * n_features + static_cast<std::size_t>(f)];
             const double mid = midpoint_value(val, next_val, thresh_f32);
-            if (mid < next_val) {
+            if (std::isfinite(mid) && mid < next_val) {
               if (!eval_val) {
                 const NodeAccumulator ord_right = subtract_acc(present_total, ord_left);
                 evaluate_partition(f, mid, int8_t{0}, mono, ord_left, ord_right, missing_acc,
@@ -782,7 +835,7 @@ int32_t build_tree_impl(const phx_ml_tree_params* p, const double* x, const doub
     if (best.feature < 0 || best.gain <= p->min_gain) {
       continue;
     }
-    if (next_node + 1 >= p->node_capacity) {
+    if (next_node >= p->node_capacity - 1) {
       *out->capacity_exhausted = 1;
       continue;
     }

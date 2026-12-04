@@ -19,11 +19,11 @@ import numpy as np
 from jax import Array
 
 from ._runtime import (
+    _load_library,
     compute_available,
     ComputeError,
-    ComputeLibrary,
     ComputeStatus,
-    load_compute,
+    ComputeUnavailableError,
     register_cpu_ffi_targets,
     register_signatures,
 )
@@ -644,38 +644,17 @@ _SPARSE_SIGNATURES: dict[str, tuple[Any, tuple[Any, ...]]] = {
 
 register_signatures(_SPARSE_SIGNATURES)
 
-_LATE_BOUND: dict[int, dict[str, Any]] = {}
 _REQUIRED_FFI_SENTINEL = "phydrax_cpu_supernodal_factor_f64"
-
-
-def _bind_sparse_symbol(library: ComputeLibrary, name: str, /) -> Any:
-    """Resolve one sparse C ABI symbol, binding lazily if loaded before import."""
-    bound = library._functions.get(name)
-    if bound is not None:
-        return bound
-    lib_id = id(library._library)
-    cache = _LATE_BOUND.setdefault(lib_id, {})
-    cached = cache.get(name)
-    if cached is not None:
-        return cached
-    restype, argtypes = _SPARSE_SIGNATURES[name]
-    func = library._library[name]
-    func.restype = restype
-    func.argtypes = argtypes
-    cache[name] = func
-    return func
 
 
 def sparse_cpu_available() -> bool:
     """Whether the native compute library with ``phx_sparse_cpu`` symbols is loaded."""
     if not compute_available():
         return False
-    library = load_compute()
-    if "phx_compute_sparse_amd" in library._functions:
-        return True
+    library = _load_library()
     try:
-        _bind_sparse_symbol(library, "phx_compute_sparse_amd")
-    except AttributeError:
+        _ = library["phx_compute_sparse_amd"]
+    except ComputeUnavailableError:
         return False
     return True
 
@@ -684,10 +663,15 @@ def sparse_cpu_ffi_available() -> bool:
     """Whether the native compute library exposes ``phx_sparse_cpu`` CPU XLA FFI."""
     if not compute_available():
         return False
-    library = load_compute()
+    library = _load_library()
     if not library.has_xla_ffi:
         return False
     return any(name == _REQUIRED_FFI_SENTINEL for name, _ in library.ffi_handlers)
+
+
+def _trim_1d(array: np.ndarray, length: int, /) -> np.ndarray:
+    """Trim an over-allocated 1D output buffer to ``length`` without retaining excess memory."""
+    return array if array.size == length else array[:length].copy()
 
 
 def _check_status(status: int, operation: str, /) -> None:
@@ -803,8 +787,7 @@ def sparse_amd(
     work_limit: int | None = None,
 ) -> NativeOrderingResult:
     """Run native AMD ordering on a square CSR pattern."""
-    lib = load_compute()
-    fn = _bind_sparse_symbol(lib, "phx_compute_sparse_amd")
+    fn = _load_library()["phx_compute_sparse_amd"]
     c_indptr = _contig_i64(indptr)
     c_indices = _contig_i64(indices)
     out_perm = np.empty(size, dtype=np.int64)
@@ -824,7 +807,10 @@ def sparse_amd(
         )
     )
     refusal = SparseOrderingRefusal(out_refusal.value)
-    if ComputeStatus(status) is ComputeStatus.CAPACITY_EXCEEDED and refusal is not SparseOrderingRefusal.NONE:
+    if (
+        ComputeStatus(status) is ComputeStatus.CAPACITY_EXCEEDED
+        and refusal is not SparseOrderingRefusal.NONE
+    ):
         return NativeOrderingResult(
             permutation=out_perm,
             work=out_work.value,
@@ -849,8 +835,7 @@ def sparse_colamd(
     work_limit: int | None = None,
 ) -> NativeOrderingResult:
     """Run native COLAMD column ordering on a CSR pattern."""
-    lib = load_compute()
-    fn = _bind_sparse_symbol(lib, "phx_compute_sparse_colamd")
+    fn = _load_library()["phx_compute_sparse_colamd"]
     c_indptr = _contig_i64(indptr)
     c_indices = _contig_i64(indices)
     out_perm = np.empty(n_cols, dtype=np.int64)
@@ -871,7 +856,10 @@ def sparse_colamd(
         )
     )
     refusal = SparseOrderingRefusal(out_refusal.value)
-    if ComputeStatus(status) is ComputeStatus.CAPACITY_EXCEEDED and refusal is not SparseOrderingRefusal.NONE:
+    if (
+        ComputeStatus(status) is ComputeStatus.CAPACITY_EXCEEDED
+        and refusal is not SparseOrderingRefusal.NONE
+    ):
         return NativeOrderingResult(
             permutation=out_perm,
             work=out_work.value,
@@ -895,8 +883,7 @@ def sparse_rcm(
     work_limit: int | None = None,
 ) -> NativeOrderingResult:
     """Run native Reverse Cuthill-McKee ordering on a square CSR pattern."""
-    lib = load_compute()
-    fn = _bind_sparse_symbol(lib, "phx_compute_sparse_rcm")
+    fn = _load_library()["phx_compute_sparse_rcm"]
     c_indptr = _contig_i64(indptr)
     c_indices = _contig_i64(indices)
     out_perm = np.empty(size, dtype=np.int64)
@@ -916,7 +903,10 @@ def sparse_rcm(
         )
     )
     refusal = SparseOrderingRefusal(out_refusal.value)
-    if ComputeStatus(status) is ComputeStatus.CAPACITY_EXCEEDED and refusal is not SparseOrderingRefusal.NONE:
+    if (
+        ComputeStatus(status) is ComputeStatus.CAPACITY_EXCEEDED
+        and refusal is not SparseOrderingRefusal.NONE
+    ):
         return NativeOrderingResult(
             permutation=out_perm,
             work=out_work.value,
@@ -943,12 +933,13 @@ def sparse_nested_dissection(
     work_limit: int | None = None,
 ) -> NativeOrderingResult:
     """Run native graph or geometric nested dissection."""
-    lib = load_compute()
-    fn = _bind_sparse_symbol(lib, "phx_compute_sparse_nested_dissection")
+    fn = _load_library()["phx_compute_sparse_nested_dissection"]
     c_indptr = _contig_i64(indptr)
     c_indices = _contig_i64(indices)
     c_coords = (
-        None if coordinates is None else np.ascontiguousarray(coordinates, dtype=np.float64)
+        None
+        if coordinates is None
+        else np.ascontiguousarray(coordinates, dtype=np.float64)
     )
     coord_dim = 0 if c_coords is None else c_coords.shape[1]
     out_perm = np.empty(size, dtype=np.int64)
@@ -983,7 +974,10 @@ def sparse_nested_dissection(
         )
     )
     refusal = SparseOrderingRefusal(out_refusal.value)
-    if ComputeStatus(status) is ComputeStatus.CAPACITY_EXCEEDED and refusal is not SparseOrderingRefusal.NONE:
+    if (
+        ComputeStatus(status) is ComputeStatus.CAPACITY_EXCEEDED
+        and refusal is not SparseOrderingRefusal.NONE
+    ):
         return NativeOrderingResult(
             permutation=out_perm,
             work=out_work.value,
@@ -1012,8 +1006,7 @@ def sparse_column_etree_counts(
     /,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, bool]:
     """Compute column etree, DFS postorder, GNP column counts, and structural rank."""
-    lib = load_compute()
-    fn = _bind_sparse_symbol(lib, "phx_compute_sparse_column_etree_counts")
+    fn = _load_library()["phx_compute_sparse_column_etree_counts"]
     c_indptr = _contig_i64(indptr)
     c_indices = _contig_i64(indices)
     c_inv = _contig_i64(inverse_col_perm)
@@ -1064,8 +1057,7 @@ def sparse_supernodal_counts(
     /,
 ) -> NativeSupernodalCounts:
     """Run Phase 1 of supernodal Cholesky symbolic analysis."""
-    lib = load_compute()
-    fn = _bind_sparse_symbol(lib, "phx_compute_sparse_supernodal_counts")
+    fn = _load_library()["phx_compute_sparse_supernodal_counts"]
     c_indptr = _contig_i64(indptr)
     c_indices = _contig_i64(indices)
     c_inv = _contig_i64(inverse_perm)
@@ -1156,8 +1148,7 @@ def sparse_supernodal_analyze(
     /,
 ) -> NativeSupernodalAnalysis:
     """Run Phase 2 of supernodal Cholesky symbolic analysis."""
-    lib = load_compute()
-    fn = _bind_sparse_symbol(lib, "phx_compute_sparse_supernodal_analyze")
+    fn = _load_library()["phx_compute_sparse_supernodal_analyze"]
     num_supernodes = counts.row_counts.size
     num_pairs = counts.source_positions.size
     rows_total = int(np.sum(counts.row_counts, dtype=np.int64))
@@ -1291,8 +1282,7 @@ def sparse_ilu_symbolic(
     initial_symbolic_work: int,
 ) -> NativeIluSymbolicResult:
     """Build symbolic ILU/IC/LU/Cholesky elimination schedule in C++."""
-    lib = load_compute()
-    fn = _bind_sparse_symbol(lib, "phx_compute_sparse_ilu_symbolic")
+    fn = _load_library()["phx_compute_sparse_ilu_symbolic"]
     c_indptr = _contig_i64(indptr)
     c_indices = _contig_i64(indices)
     c_perm = _contig_i64(permutation)
@@ -1309,33 +1299,125 @@ def sparse_ilu_symbolic(
     )
     level = -1 if fill_level is None else fill_level
 
-    # Probe exact output capacities with zero-length buffers first (no over-allocation).
-    probe = _PhxIluSymbolicOut()
-    probe.factor_capacity = 0
-    probe.strictly_lower_capacity = 0
-    probe.lower_capacity = 0
-    probe.upper_capacity = 0
-    status = int(
-        fn(
-            size,
-            _ptr_i64(c_indptr),
-            _ptr_i64(c_indices),
-            c_indices.size,
-            _ptr_i64(c_perm),
-            1 if is_cholesky else 0,
-            level,
-            ctypes.byref(caps),
-            ctypes.byref(probe),
+    # Estimate capacities up front for single-pass execution; retry only on CAPACITY_EXCEEDED.
+    nnz = c_indices.size
+    if size == 0:
+        f_cap = 0
+        sl_cap = 0
+        l_cap = 0
+        u_cap = 0
+    else:
+        level_factor = (
+            4 if (fill_level is None or fill_level < 0) else min(fill_level + 2, 16)
         )
-    )
-    refusal = SparseSymbolicRefusal(probe.refusal_kind)
+        f_cap = max(nnz * level_factor, size * 8, 64)
+        if max_factor_nnz is not None and max_factor_nnz >= 0:
+            f_cap = min(f_cap, max(max_factor_nnz, size))
+        sl_cap = f_cap
+        l_cap = f_cap
+        u_cap = 0 if is_cholesky else f_cap
+
+    factor_indptr = np.empty(size + 1, dtype=np.int64)
+    diagonal_positions = np.empty(size, dtype=np.int64)
+    column_offsets = np.empty(size + 1, dtype=np.int64)
+    lower_indptr = np.empty(size + 1, dtype=np.int64)
+    upper_indptr = None if is_cholesky else np.empty(size + 1, dtype=np.int64)
+
+    def _run_ilu(
+        factor_cap: int,
+        strict_lower_cap: int,
+        lower_cap: int,
+        upper_cap: int,
+    ) -> tuple[
+        int,
+        _PhxIluSymbolicOut,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray | None,
+        np.ndarray | None,
+    ]:
+        f_idx = np.empty(factor_cap, dtype=np.int64)
+        f_rows = np.empty(factor_cap, dtype=np.int64)
+        in_pos = np.empty(factor_cap, dtype=np.int64)
+        in_conj_u8 = np.empty(factor_cap, dtype=np.uint8)
+        col_pos = np.empty(strict_lower_cap, dtype=np.int64)
+        l_idx = np.empty(lower_cap, dtype=np.int64)
+        l_pos = np.empty(lower_cap, dtype=np.int64)
+        u_idx = None if is_cholesky else np.empty(upper_cap, dtype=np.int64)
+        u_pos = None if is_cholesky else np.empty(upper_cap, dtype=np.int64)
+        out_struct = _PhxIluSymbolicOut(
+            factor_capacity=factor_cap,
+            strictly_lower_capacity=strict_lower_cap,
+            lower_capacity=lower_cap,
+            upper_capacity=upper_cap,
+            factor_indptr=_ptr_i64(factor_indptr),
+            factor_indices=_ptr_i64(f_idx),
+            factor_rows=_ptr_i64(f_rows),
+            input_positions=_ptr_i64(in_pos),
+            input_conjugate=_ptr_u8(in_conj_u8),
+            diagonal_positions=_ptr_i64(diagonal_positions),
+            column_offsets=_ptr_i64(column_offsets),
+            column_positions=_ptr_i64(col_pos),
+            lower_indptr=_ptr_i64(lower_indptr),
+            lower_indices=_ptr_i64(l_idx),
+            lower_positions=_ptr_i64(l_pos),
+            upper_indptr=_ptr_i64(upper_indptr),
+            upper_indices=_ptr_i64(u_idx),
+            upper_positions=_ptr_i64(u_pos),
+        )
+        call_status = int(
+            fn(
+                size,
+                _ptr_i64(c_indptr),
+                _ptr_i64(c_indices),
+                nnz,
+                _ptr_i64(c_perm),
+                1 if is_cholesky else 0,
+                level,
+                ctypes.byref(caps),
+                ctypes.byref(out_struct),
+            )
+        )
+        return (
+            call_status,
+            out_struct,
+            f_idx,
+            f_rows,
+            in_pos,
+            in_conj_u8,
+            col_pos,
+            l_idx,
+            l_pos,
+            u_idx,
+            u_pos,
+        )
+
+    (
+        status,
+        out,
+        factor_indices,
+        factor_rows,
+        input_positions,
+        input_conjugate_u8,
+        column_positions,
+        lower_indices,
+        lower_positions,
+        upper_indices,
+        upper_positions,
+    ) = _run_ilu(f_cap, sl_cap, l_cap, u_cap)
+    refusal = SparseSymbolicRefusal(out.refusal_kind)
     empty_i64 = np.empty(0, dtype=np.int64)
     empty_b = np.empty(0, dtype=np.bool_)
     if refusal is not SparseSymbolicRefusal.NONE:
         return NativeIluSymbolicResult(
             refusal=refusal,
-            refusal_required=probe.refusal_required,
-            refusal_limit=probe.refusal_limit,
+            refusal_required=out.refusal_required,
+            refusal_limit=out.refusal_limit,
             factor_indptr=empty_i64,
             factor_indices=empty_i64,
             factor_rows=empty_i64,
@@ -1350,90 +1432,59 @@ def sparse_ilu_symbolic(
             upper_indptr=None,
             upper_indices=None,
             upper_positions=None,
-            factor_nnz=probe.factor_nnz,
-            row_width=probe.row_width,
-            column_width=probe.column_width,
-            upper_width=probe.upper_width,
-            factor_flops=probe.factor_flops,
-            factor_bytes=probe.factor_bytes,
-            symbolic_work=probe.symbolic_work,
+            factor_nnz=out.factor_nnz,
+            row_width=out.row_width,
+            column_width=out.column_width,
+            upper_width=out.upper_width,
+            factor_flops=out.factor_flops,
+            factor_bytes=out.factor_bytes,
+            symbolic_work=out.symbolic_work,
         )
-    if ComputeStatus(status) not in (ComputeStatus.OK, ComputeStatus.CAPACITY_EXCEEDED):
-        _check_status(status, "phx_compute_sparse_ilu_symbolic")
-
-    f_nnz = probe.factor_nnz
-    sl_nnz = probe.strictly_lower_nnz
-    l_nnz = probe.lower_nnz
-    u_nnz = probe.upper_nnz
-
-    factor_indptr = np.empty(size + 1, dtype=np.int64)
-    factor_indices = np.empty(f_nnz, dtype=np.int64)
-    factor_rows = np.empty(f_nnz, dtype=np.int64)
-    input_positions = np.empty(f_nnz, dtype=np.int64)
-    input_conjugate_u8 = np.empty(f_nnz, dtype=np.uint8)
-    diagonal_positions = np.empty(size, dtype=np.int64)
-    column_offsets = np.empty(size + 1, dtype=np.int64)
-    column_positions = np.empty(sl_nnz, dtype=np.int64)
-    lower_indptr = np.empty(size + 1, dtype=np.int64)
-    lower_indices = np.empty(l_nnz, dtype=np.int64)
-    lower_positions = np.empty(l_nnz, dtype=np.int64)
-    upper_indptr = None if is_cholesky else np.empty(size + 1, dtype=np.int64)
-    upper_indices = None if is_cholesky else np.empty(u_nnz, dtype=np.int64)
-    upper_positions = None if is_cholesky else np.empty(u_nnz, dtype=np.int64)
-
-    out = _PhxIluSymbolicOut(
-        factor_capacity=f_nnz,
-        strictly_lower_capacity=sl_nnz,
-        lower_capacity=l_nnz,
-        upper_capacity=u_nnz,
-        factor_indptr=_ptr_i64(factor_indptr),
-        factor_indices=_ptr_i64(factor_indices),
-        factor_rows=_ptr_i64(factor_rows),
-        input_positions=_ptr_i64(input_positions),
-        input_conjugate=_ptr_u8(input_conjugate_u8),
-        diagonal_positions=_ptr_i64(diagonal_positions),
-        column_offsets=_ptr_i64(column_offsets),
-        column_positions=_ptr_i64(column_positions),
-        lower_indptr=_ptr_i64(lower_indptr),
-        lower_indices=_ptr_i64(lower_indices),
-        lower_positions=_ptr_i64(lower_positions),
-        upper_indptr=_ptr_i64(upper_indptr),
-        upper_indices=_ptr_i64(upper_indices),
-        upper_positions=_ptr_i64(upper_positions),
-    )
-    status = int(
-        fn(
-            size,
-            _ptr_i64(c_indptr),
-            _ptr_i64(c_indices),
-            c_indices.size,
-            _ptr_i64(c_perm),
-            1 if is_cholesky else 0,
-            level,
-            ctypes.byref(caps),
-            ctypes.byref(out),
+    if ComputeStatus(status) is ComputeStatus.CAPACITY_EXCEEDED:
+        (
+            status,
+            out,
+            factor_indices,
+            factor_rows,
+            input_positions,
+            input_conjugate_u8,
+            column_positions,
+            lower_indices,
+            lower_positions,
+            upper_indices,
+            upper_positions,
+        ) = _run_ilu(
+            out.factor_nnz,
+            out.strictly_lower_nnz,
+            out.lower_nnz,
+            out.upper_nnz,
         )
-    )
     _check_status(status, "phx_compute_sparse_ilu_symbolic")
+    f_nnz = out.factor_nnz
+    sl_nnz = out.strictly_lower_nnz
+    l_nnz = out.lower_nnz
+    u_nnz = out.upper_nnz
     return NativeIluSymbolicResult(
         refusal=SparseSymbolicRefusal.NONE,
         refusal_required=0,
         refusal_limit=0,
         factor_indptr=factor_indptr,
-        factor_indices=factor_indices,
-        factor_rows=factor_rows,
-        input_positions=input_positions,
-        input_conjugate=input_conjugate_u8.astype(np.bool_, copy=True),
+        factor_indices=_trim_1d(factor_indices, f_nnz),
+        factor_rows=_trim_1d(factor_rows, f_nnz),
+        input_positions=_trim_1d(input_positions, f_nnz),
+        input_conjugate=input_conjugate_u8[:f_nnz].astype(np.bool_, copy=True),
         diagonal_positions=diagonal_positions,
         column_offsets=column_offsets,
-        column_positions=column_positions,
+        column_positions=_trim_1d(column_positions, sl_nnz),
         lower_indptr=lower_indptr,
-        lower_indices=lower_indices,
-        lower_positions=lower_positions,
+        lower_indices=_trim_1d(lower_indices, l_nnz),
+        lower_positions=_trim_1d(lower_positions, l_nnz),
         upper_indptr=upper_indptr,
-        upper_indices=upper_indices,
-        upper_positions=upper_positions,
-        factor_nnz=out.factor_nnz,
+        upper_indices=None if upper_indices is None else _trim_1d(upper_indices, u_nnz),
+        upper_positions=(
+            None if upper_positions is None else _trim_1d(upper_positions, u_nnz)
+        ),
+        factor_nnz=f_nnz,
         row_width=out.row_width,
         column_width=out.column_width,
         upper_width=out.upper_width,
@@ -1476,8 +1527,7 @@ def sparse_triangular_levels(
     unit_diagonal: bool,
 ) -> NativeTriangularLevelsResult:
     """Validate CSR triangular matrix and compute forward + transpose level schedules."""
-    lib = load_compute()
-    fn = _bind_sparse_symbol(lib, "phx_compute_sparse_triangular_levels")
+    fn = _load_library()["phx_compute_sparse_triangular_levels"]
     c_indptr = _contig_i64(indptr)
     c_indices = _contig_i64(indices)
     nnz = c_indices.size
@@ -1603,8 +1653,7 @@ def sparse_ata_kkt_pattern(
     max_symbolic_work: int,
 ) -> NativeAtaKktResult:
     """Build reduced conic KKT canonical CSR pattern and scatter routes."""
-    lib = load_compute()
-    fn = _bind_sparse_symbol(lib, "phx_compute_sparse_ata_kkt_pattern")
+    fn = _load_library()["phx_compute_sparse_ata_kkt_pattern"]
     c_zero = _contig_i64(zero_rows)
     c_ar = _contig_i64(a_rows)
     c_ac = _contig_i64(a_cols)
@@ -1615,33 +1664,109 @@ def sparse_ata_kkt_pattern(
     c_be = _contig_i64(block_stops)
     c_bk = _contig_i32(block_kinds)
 
-    probe = _PhxAtaKktOut()
-    status = int(
-        fn(
-            n,
-            m,
-            c_zero.size,
-            _ptr_i64(c_zero),
-            _ptr_i64(c_ar),
-            _ptr_i64(c_ac),
-            _ptr_i64(c_ae),
-            c_ar.size,
-            _ptr_i64(c_qr),
-            _ptr_i64(c_qc),
-            c_qr.size,
-            c_bs.size,
-            _ptr_i64(c_bs),
-            _ptr_i64(c_be),
-            _ptr_i32(c_bk),
-            max_symbolic_work,
-            ctypes.byref(probe),
+    a_nnz = c_ar.size
+    q_nnz = c_qr.size
+    p_cap = max(a_nnz * 4, 64)
+    if max_symbolic_work > 0:
+        p_cap = min(p_cap, max_symbolic_work)
+    c_cap = max(2 * a_nnz, 64)
+    e_cap = max(q_nnz + n + c_zero.size + 2 * a_nnz + p_cap, 64)
+
+    quadratic_positions = np.empty(q_nnz, dtype=np.int32)
+    primal_diagonal = np.empty(n, dtype=np.int32)
+    dual_diagonal = np.empty(c_zero.size, dtype=np.int32)
+
+    def _run_ata(
+        entry_cap: int,
+        product_cap: int,
+        constraint_cap: int,
+    ) -> tuple[
+        int,
+        _PhxAtaKktOut,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+    ]:
+        e_rows = np.empty(entry_cap, dtype=np.int32)
+        e_cols = np.empty(entry_cap, dtype=np.int32)
+        p_pos = np.empty(product_cap, dtype=np.int32)
+        p_left = np.empty(product_cap, dtype=np.int32)
+        p_right = np.empty(product_cap, dtype=np.int32)
+        p_weights = np.empty(product_cap, dtype=np.int32)
+        c_pos = np.empty(constraint_cap, dtype=np.int32)
+        c_edges = np.empty(constraint_cap, dtype=np.int32)
+        out_struct = _PhxAtaKktOut(
+            entry_capacity=entry_cap,
+            product_capacity=product_cap,
+            constraint_capacity=constraint_cap,
+            entry_rows=_ptr_i32(e_rows),
+            entry_columns=_ptr_i32(e_cols),
+            quadratic_positions=_ptr_i32(quadratic_positions),
+            product_positions=_ptr_i32(p_pos),
+            product_left=_ptr_i32(p_left),
+            product_right=_ptr_i32(p_right),
+            product_weights=_ptr_i32(p_weights),
+            constraint_positions=_ptr_i32(c_pos),
+            constraint_edges=_ptr_i32(c_edges),
+            primal_diagonal=_ptr_i32(primal_diagonal),
+            dual_diagonal=_ptr_i32(dual_diagonal),
         )
-    )
+        call_status = int(
+            fn(
+                n,
+                m,
+                c_zero.size,
+                _ptr_i64(c_zero),
+                _ptr_i64(c_ar),
+                _ptr_i64(c_ac),
+                _ptr_i64(c_ae),
+                a_nnz,
+                _ptr_i64(c_qr),
+                _ptr_i64(c_qc),
+                q_nnz,
+                c_bs.size,
+                _ptr_i64(c_bs),
+                _ptr_i64(c_be),
+                _ptr_i32(c_bk),
+                max_symbolic_work,
+                ctypes.byref(out_struct),
+            )
+        )
+        return (
+            call_status,
+            out_struct,
+            e_rows,
+            e_cols,
+            p_pos,
+            p_left,
+            p_right,
+            p_weights,
+            c_pos,
+            c_edges,
+        )
+
+    (
+        status,
+        out,
+        entry_rows,
+        entry_columns,
+        product_positions,
+        product_left,
+        product_right,
+        product_weights,
+        constraint_positions,
+        constraint_edges,
+    ) = _run_ata(e_cap, p_cap, c_cap)
     empty_i32 = np.empty(0, dtype=np.int32)
-    if probe.work_exceeded != 0:
+    if out.work_exceeded != 0:
         return NativeAtaKktResult(
             work_exceeded=True,
-            total_work=probe.total_work,
+            total_work=out.total_work,
             entry_rows=empty_i32,
             entry_columns=empty_i32,
             quadratic_positions=empty_i32,
@@ -1654,75 +1779,35 @@ def sparse_ata_kkt_pattern(
             primal_diagonal=empty_i32,
             dual_diagonal=empty_i32,
         )
-    if ComputeStatus(status) not in (ComputeStatus.OK, ComputeStatus.CAPACITY_EXCEEDED):
-        _check_status(status, "phx_compute_sparse_ata_kkt_pattern")
-
-    n_entries = probe.num_entries
-    n_products = probe.num_products
-    n_constraints = probe.num_constraints
-
-    entry_rows = np.empty(n_entries, dtype=np.int32)
-    entry_columns = np.empty(n_entries, dtype=np.int32)
-    quadratic_positions = np.empty(c_qr.size, dtype=np.int32)
-    product_positions = np.empty(n_products, dtype=np.int32)
-    product_left = np.empty(n_products, dtype=np.int32)
-    product_right = np.empty(n_products, dtype=np.int32)
-    product_weights = np.empty(n_products, dtype=np.int32)
-    constraint_positions = np.empty(n_constraints, dtype=np.int32)
-    constraint_edges = np.empty(n_constraints, dtype=np.int32)
-    primal_diagonal = np.empty(n, dtype=np.int32)
-    dual_diagonal = np.empty(c_zero.size, dtype=np.int32)
-
-    out = _PhxAtaKktOut(
-        entry_capacity=n_entries,
-        product_capacity=n_products,
-        constraint_capacity=n_constraints,
-        entry_rows=_ptr_i32(entry_rows),
-        entry_columns=_ptr_i32(entry_columns),
-        quadratic_positions=_ptr_i32(quadratic_positions),
-        product_positions=_ptr_i32(product_positions),
-        product_left=_ptr_i32(product_left),
-        product_right=_ptr_i32(product_right),
-        product_weights=_ptr_i32(product_weights),
-        constraint_positions=_ptr_i32(constraint_positions),
-        constraint_edges=_ptr_i32(constraint_edges),
-        primal_diagonal=_ptr_i32(primal_diagonal),
-        dual_diagonal=_ptr_i32(dual_diagonal),
-    )
-    status = int(
-        fn(
-            n,
-            m,
-            c_zero.size,
-            _ptr_i64(c_zero),
-            _ptr_i64(c_ar),
-            _ptr_i64(c_ac),
-            _ptr_i64(c_ae),
-            c_ar.size,
-            _ptr_i64(c_qr),
-            _ptr_i64(c_qc),
-            c_qr.size,
-            c_bs.size,
-            _ptr_i64(c_bs),
-            _ptr_i64(c_be),
-            _ptr_i32(c_bk),
-            max_symbolic_work,
-            ctypes.byref(out),
-        )
-    )
+    if ComputeStatus(status) is ComputeStatus.CAPACITY_EXCEEDED:
+        (
+            status,
+            out,
+            entry_rows,
+            entry_columns,
+            product_positions,
+            product_left,
+            product_right,
+            product_weights,
+            constraint_positions,
+            constraint_edges,
+        ) = _run_ata(out.num_entries, out.num_products, out.num_constraints)
     _check_status(status, "phx_compute_sparse_ata_kkt_pattern")
+    n_entries = out.num_entries
+    n_products = out.num_products
+    n_constraints = out.num_constraints
     return NativeAtaKktResult(
         work_exceeded=False,
         total_work=out.total_work,
-        entry_rows=entry_rows,
-        entry_columns=entry_columns,
+        entry_rows=_trim_1d(entry_rows, n_entries),
+        entry_columns=_trim_1d(entry_columns, n_entries),
         quadratic_positions=quadratic_positions,
-        product_positions=product_positions,
-        product_left=product_left,
-        product_right=product_right,
-        product_weights=product_weights,
-        constraint_positions=constraint_positions,
-        constraint_edges=constraint_edges,
+        product_positions=_trim_1d(product_positions, n_products),
+        product_left=_trim_1d(product_left, n_products),
+        product_right=_trim_1d(product_right, n_products),
+        product_weights=_trim_1d(product_weights, n_products),
+        constraint_positions=_trim_1d(constraint_positions, n_constraints),
+        constraint_edges=_trim_1d(constraint_edges, n_constraints),
         primal_diagonal=primal_diagonal,
         dual_diagonal=dual_diagonal,
     )
@@ -1757,8 +1842,7 @@ def sparse_augmented_kkt_pattern(
     /,
 ) -> NativeAugmentedKktResult:
     """Build canonical sorted CSR pattern for bound-form augmented KKT."""
-    lib = load_compute()
-    fn = _bind_sparse_symbol(lib, "phx_compute_sparse_augmented_kkt_pattern")
+    fn = _load_library()["phx_compute_sparse_augmented_kkt_pattern"]
     c_eq = _contig_i32(equality_indices)
     c_gen = _contig_i32(general_indices)
     c_hr = _contig_i32(h_rows)
@@ -1768,85 +1852,97 @@ def sparse_augmented_kkt_pattern(
     nc = c_eq.size
     nd = c_gen.size
 
-    probe = _PhxAugmentedKktOut()
-    status = int(
-        fn(
-            n,
-            nc,
-            nd,
-            _ptr_i32(c_eq),
-            _ptr_i32(c_gen),
-            _ptr_i32(c_hr),
-            _ptr_i32(c_hc),
-            c_hr.size,
-            _ptr_i32(c_jr),
-            _ptr_i32(c_jc),
-            c_jr.size,
-            ctypes.byref(probe),
-        )
-    )
-    if ComputeStatus(status) not in (ComputeStatus.OK, ComputeStatus.CAPACITY_EXCEEDED):
-        _check_status(status, "phx_compute_sparse_augmented_kkt_pattern")
+    h_nnz = c_hr.size
+    j_nnz = c_jr.size
+    eq_cap = max(2 * j_nnz, 1)
+    gen_cap = max(2 * j_nnz, 1)
+    e_cap = max(h_nnz + n + nc + 4 * nd + 4 * j_nnz, 64)
 
-    n_entries = probe.num_entries
-    n_eq = probe.num_equality_entries
-    n_gen = probe.num_general_entries
-
-    entry_rows = np.empty(n_entries, dtype=np.int32)
-    entry_columns = np.empty(n_entries, dtype=np.int32)
-    hessian_positions = np.empty(c_hr.size, dtype=np.int32)
-    eq_pos = np.empty(n_eq, dtype=np.int32)
-    eq_src = np.empty(n_eq, dtype=np.int32)
-    gen_pos = np.empty(n_gen, dtype=np.int32)
-    gen_src = np.empty(n_gen, dtype=np.int32)
+    hessian_positions = np.empty(h_nnz, dtype=np.int32)
     primal_diag = np.empty(n, dtype=np.int32)
     slack_diag = np.empty(nd, dtype=np.int32)
     eq_dual_diag = np.empty(nc, dtype=np.int32)
     gen_dual_diag = np.empty(nd, dtype=np.int32)
     slack_constraint = np.empty(2 * nd, dtype=np.int32)
 
-    out = _PhxAugmentedKktOut(
-        entry_capacity=n_entries,
-        equality_capacity=n_eq,
-        general_capacity=n_gen,
-        entry_rows=_ptr_i32(entry_rows),
-        entry_columns=_ptr_i32(entry_columns),
-        hessian_positions=_ptr_i32(hessian_positions),
-        equality_jacobian_positions=_ptr_i32(eq_pos),
-        equality_jacobian_sources=_ptr_i32(eq_src),
-        general_jacobian_positions=_ptr_i32(gen_pos),
-        general_jacobian_sources=_ptr_i32(gen_src),
-        primal_diagonal_positions=_ptr_i32(primal_diag),
-        slack_diagonal_positions=_ptr_i32(slack_diag),
-        equality_dual_diag_positions=_ptr_i32(eq_dual_diag),
-        general_dual_diag_positions=_ptr_i32(gen_dual_diag),
-        slack_constraint_positions=_ptr_i32(slack_constraint),
-    )
-    status = int(
-        fn(
-            n,
-            nc,
-            nd,
-            _ptr_i32(c_eq),
-            _ptr_i32(c_gen),
-            _ptr_i32(c_hr),
-            _ptr_i32(c_hc),
-            c_hr.size,
-            _ptr_i32(c_jr),
-            _ptr_i32(c_jc),
-            c_jr.size,
-            ctypes.byref(out),
+    def _run_aug(
+        entry_cap: int,
+        equality_cap: int,
+        general_cap: int,
+    ) -> tuple[
+        int,
+        _PhxAugmentedKktOut,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+    ]:
+        e_rows = np.empty(entry_cap, dtype=np.int32)
+        e_cols = np.empty(entry_cap, dtype=np.int32)
+        ep = np.empty(equality_cap, dtype=np.int32)
+        es = np.empty(equality_cap, dtype=np.int32)
+        gp = np.empty(general_cap, dtype=np.int32)
+        gs = np.empty(general_cap, dtype=np.int32)
+        out_struct = _PhxAugmentedKktOut(
+            entry_capacity=entry_cap,
+            equality_capacity=equality_cap,
+            general_capacity=general_cap,
+            entry_rows=_ptr_i32(e_rows),
+            entry_columns=_ptr_i32(e_cols),
+            hessian_positions=_ptr_i32(hessian_positions),
+            equality_jacobian_positions=_ptr_i32(ep),
+            equality_jacobian_sources=_ptr_i32(es),
+            general_jacobian_positions=_ptr_i32(gp),
+            general_jacobian_sources=_ptr_i32(gs),
+            primal_diagonal_positions=_ptr_i32(primal_diag),
+            slack_diagonal_positions=_ptr_i32(slack_diag),
+            equality_dual_diag_positions=_ptr_i32(eq_dual_diag),
+            general_dual_diag_positions=_ptr_i32(gen_dual_diag),
+            slack_constraint_positions=_ptr_i32(slack_constraint),
         )
+        call_status = int(
+            fn(
+                n,
+                nc,
+                nd,
+                _ptr_i32(c_eq),
+                _ptr_i32(c_gen),
+                _ptr_i32(c_hr),
+                _ptr_i32(c_hc),
+                h_nnz,
+                _ptr_i32(c_jr),
+                _ptr_i32(c_jc),
+                j_nnz,
+                ctypes.byref(out_struct),
+            )
+        )
+        return call_status, out_struct, e_rows, e_cols, ep, es, gp, gs
+
+    status, out, entry_rows, entry_columns, eq_pos, eq_src, gen_pos, gen_src = _run_aug(
+        e_cap, eq_cap, gen_cap
     )
+    if ComputeStatus(status) is ComputeStatus.CAPACITY_EXCEEDED:
+        status, out, entry_rows, entry_columns, eq_pos, eq_src, gen_pos, gen_src = (
+            _run_aug(
+                out.num_entries,
+                out.num_equality_entries,
+                out.num_general_entries,
+            )
+        )
     _check_status(status, "phx_compute_sparse_augmented_kkt_pattern")
+    n_entries = out.num_entries
+    n_eq = out.num_equality_entries
+    n_gen = out.num_general_entries
     return NativeAugmentedKktResult(
-        entry_rows=entry_rows,
-        entry_columns=entry_columns,
+        entry_rows=_trim_1d(entry_rows, n_entries),
+        entry_columns=_trim_1d(entry_columns, n_entries),
         hessian_positions=hessian_positions,
-        equality_jacobian_positions=eq_pos,
-        equality_jacobian_sources=eq_src,
-        general_jacobian_positions=gen_pos,
-        general_jacobian_sources=gen_src,
+        equality_jacobian_positions=_trim_1d(eq_pos, n_eq),
+        equality_jacobian_sources=_trim_1d(eq_src, n_eq),
+        general_jacobian_positions=_trim_1d(gen_pos, n_gen),
+        general_jacobian_sources=_trim_1d(gen_src, n_gen),
         primal_diagonal_positions=primal_diag,
         slack_diagonal_positions=slack_diag,
         equality_dual_diag_positions=eq_dual_diag,
@@ -1959,8 +2055,7 @@ def supernodal_factor(
     np.ndarray,
 ]:
     """Run native multifrontal supernodal Cholesky factorization."""
-    lib = load_compute()
-    fn = _bind_sparse_symbol(lib, "phx_compute_supernodal_factor")
+    fn = _load_library()["phx_compute_supernodal_factor"]
     c_values = np.ascontiguousarray(values)
     dt = _dtype_code(c_values.dtype)
     rdtype = _real_dtype(c_values.dtype)
@@ -2055,8 +2150,7 @@ def supernodal_admit(
     replacement_value: float,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Run native multifrontal supernodal admission without panel output."""
-    lib = load_compute()
-    fn = _bind_sparse_symbol(lib, "phx_compute_supernodal_admit")
+    fn = _load_library()["phx_compute_supernodal_admit"]
     c_values = np.ascontiguousarray(values)
     dt = _dtype_code(c_values.dtype)
     rdtype = _real_dtype(c_values.dtype)
@@ -2128,8 +2222,7 @@ def supernodal_solve(
     rhs: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Run native supernodal triangular solve (supports mixed factor/RHS dtypes)."""
-    lib = load_compute()
-    fn = _bind_sparse_symbol(lib, "phx_compute_supernodal_solve")
+    fn = _load_library()["phx_compute_supernodal_solve"]
     out_dtype = np.result_type(panels.dtype, rhs.dtype)
     panel_batch = panels.shape[:-1]
     rhs_batch = rhs.shape[:-2]
@@ -2196,10 +2289,11 @@ def supernodal_tangent(
     seed: np.ndarray,
 ) -> np.ndarray:
     """Run native multifrontal supernodal Cholesky tangent pushforward."""
-    lib = load_compute()
-    fn = _bind_sparse_symbol(lib, "phx_compute_supernodal_tangent")
+    fn = _load_library()["phx_compute_supernodal_tangent"]
     out_dtype = np.result_type(panels.dtype, seed.dtype)
-    batch_shape = np.broadcast_shapes(panels.shape[:-1], pivot_kinds.shape[:-1], seed.shape[:-1])
+    batch_shape = np.broadcast_shapes(
+        panels.shape[:-1], pivot_kinds.shape[:-1], seed.shape[:-1]
+    )
     batch_count = prod(batch_shape) if batch_shape else 1
 
     c_panels = np.ascontiguousarray(np.broadcast_to(panels, (*batch_shape, factor_size)))
@@ -2257,8 +2351,7 @@ def supernodal_product(
     right: np.ndarray,
 ) -> np.ndarray:
     """Run native multifrontal symmetric panel product ``U V^H + V U^H``."""
-    lib = load_compute()
-    fn = _bind_sparse_symbol(lib, "phx_compute_supernodal_product")
+    fn = _load_library()["phx_compute_supernodal_product"]
     out_dtype = np.result_type(left.dtype, right.dtype)
     batch_shape = np.broadcast_shapes(left.shape[:-1], right.shape[:-1])
     batch_count = prod(batch_shape) if batch_shape else 1
@@ -2313,8 +2406,7 @@ def sparse_csr_trsv(
     pivot_tolerance: float,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Run native unpadded CSR triangular solve."""
-    lib = load_compute()
-    fn = _bind_sparse_symbol(lib, "phx_compute_sparse_csr_trsv")
+    fn = _load_library()["phx_compute_sparse_csr_trsv"]
     dtype = np.result_type(values.dtype, rhs.dtype)
     batch_shape = np.broadcast_shapes(values.shape[:-1], rhs.shape[:-2])
     batch_count = prod(batch_shape) if batch_shape else 1
@@ -2378,8 +2470,7 @@ def _sparse_csr_factor_common(
     allow_replacement: bool,
     replacement_value: float,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    lib = load_compute()
-    fn = _bind_sparse_symbol(lib, symbol)
+    fn = _load_library()[symbol]
     c_vals = np.ascontiguousarray(input_values)
     dt = _dtype_code(c_vals.dtype)
     batch_shape = c_vals.shape[:-1]
@@ -2533,8 +2624,7 @@ def amg_strength_graph(
     threshold: float,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]:
     """Build symmetrized AMG strength graph in sorted CSR."""
-    lib = load_compute()
-    fn = _bind_sparse_symbol(lib, "phx_compute_amg_strength_graph")
+    fn = _load_library()["phx_compute_amg_strength_graph"]
     c_indptr = _contig_i64(indptr)
     c_indices = _contig_i64(indices)
     c_vals = np.ascontiguousarray(values)
@@ -2615,8 +2705,7 @@ def amg_vanek_aggregates(
     /,
 ) -> tuple[np.ndarray, int]:
     """Run native 3-pass Vanek-Mandel-Brezina greedy aggregation."""
-    lib = load_compute()
-    fn = _bind_sparse_symbol(lib, "phx_compute_amg_vanek_aggregates")
+    fn = _load_library()["phx_compute_amg_vanek_aggregates"]
     c_indptr = _contig_i64(indptr)
     c_indices = _contig_i64(indices)
     c_weights = np.ascontiguousarray(weights, dtype=np.float64)
@@ -2648,8 +2737,7 @@ def amg_pairwise_match(
     node_priority: np.ndarray | None = None,
 ) -> tuple[np.ndarray, int]:
     """Run native deterministic heavy-edge / Notay pairwise matching."""
-    lib = load_compute()
-    fn = _bind_sparse_symbol(lib, "phx_compute_amg_pairwise_match")
+    fn = _load_library()["phx_compute_amg_pairwise_match"]
     c_indptr = _contig_i64(indptr)
     c_indices = _contig_i64(indices)
     c_weights = np.ascontiguousarray(weights, dtype=np.float64)
@@ -2684,8 +2772,7 @@ def amg_tentative_prolongator(
     parallelism: int = 1,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Build tentative prolongator CSR and coarse near-nullspace via parallel QR."""
-    lib = load_compute()
-    fn = _bind_sparse_symbol(lib, "phx_compute_amg_tentative_prolongator")
+    fn = _load_library()["phx_compute_amg_tentative_prolongator"]
     c_agg = _contig_i64(aggregate)
     c_cand = np.ascontiguousarray(candidates)
     dt = _dtype_code(c_cand.dtype)
@@ -2742,8 +2829,7 @@ def amg_arnoldi_radius(
     max_steps: int = 15,
 ) -> float:
     """Estimate spectral radius of ``D^{-1} A`` via deterministic MGS Arnoldi."""
-    lib = load_compute()
-    fn = _bind_sparse_symbol(lib, "phx_compute_amg_arnoldi_radius")
+    fn = _load_library()["phx_compute_amg_arnoldi_radius"]
     c_indptr = _contig_i64(indptr)
     c_indices = _contig_i64(indices)
     c_vals = np.ascontiguousarray(values)
@@ -2784,8 +2870,7 @@ def amg_galerkin_rap(
     parallelism: int = 1,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Compute multi-threaded CSR ``R @ A @ P`` (or ``A @ P`` when ``r_indptr`` is None)."""
-    lib = load_compute()
-    fn = _bind_sparse_symbol(lib, "phx_compute_amg_galerkin_rap")
+    fn = _load_library()["phx_compute_amg_galerkin_rap"]
     dtype = (
         np.result_type(a_values.dtype, p_values.dtype)
         if r_values is None
@@ -2807,7 +2892,10 @@ def amg_galerkin_rap(
     out_nnz = _I64(0)
     r_nnz = 0 if c_r_indices is None else c_r_indices.size
 
-    # First pass with zero capacity gives exact output nnz and indptr.
+    # Estimate initial output capacity for single-pass SpGEMM; retry only on CAPACITY_EXCEEDED.
+    cap = max(c_a_indices.size * 4, c_p_indices.size * 4, 64)
+    out_indices = np.empty(cap, dtype=np.int64)
+    out_values = np.empty(cap, dtype=dtype)
     status = int(
         fn(
             int(dt),
@@ -2829,20 +2917,17 @@ def amg_galerkin_rap(
             c_p_indices.size,
             1 if drop_zeros else 0,
             parallelism,
-            0,
+            cap,
             _ptr_i64(out_indptr),
-            ctypes.cast(0, _PI64),
-            ctypes.c_void_p(0),
+            _ptr_i64(out_indices),
+            _ptr_void(out_values),
             ctypes.byref(out_nnz),
         )
     )
-    if ComputeStatus(status) not in (ComputeStatus.OK, ComputeStatus.CAPACITY_EXCEEDED):
-        _check_status(status, "phx_compute_amg_galerkin_rap")
-
-    nnz = out_nnz.value
-    out_indices = np.empty(nnz, dtype=np.int64)
-    out_values = np.empty(nnz, dtype=dtype)
-    if nnz > 0:
+    if ComputeStatus(status) is ComputeStatus.CAPACITY_EXCEEDED:
+        nnz = out_nnz.value
+        out_indices = np.empty(nnz, dtype=np.int64)
+        out_values = np.empty(nnz, dtype=dtype)
         status = int(
             fn(
                 int(dt),
@@ -2871,8 +2956,9 @@ def amg_galerkin_rap(
                 ctypes.byref(out_nnz),
             )
         )
-        _check_status(status, "phx_compute_amg_galerkin_rap")
-    return out_indptr, out_indices, out_values
+    _check_status(status, "phx_compute_amg_galerkin_rap")
+    nnz = out_nnz.value
+    return out_indptr, _trim_1d(out_indices, nnz), _trim_1d(out_values, nnz)
 
 
 # ----------------------------------------------------------- CPU XLA FFI
@@ -3173,20 +3259,38 @@ def ffi_sparse_trsv(
     rhs: Array,
 ) -> Array:
     """Call stateless CPU XLA FFI unpadded CSR triangular solve."""
+    if size < 0:
+        raise ValueError(f"size must be non-negative, got {size}.")
+    indptr_arr = _as_i64_operand(indptr)
+    indices_arr = _as_i64_operand(indices)
+    if indptr_arr.ndim != 1 or indptr_arr.shape[0] != size + 1:
+        raise ValueError(f"indptr must have shape ({size + 1},), got {indptr_arr.shape}.")
+    if indices_arr.ndim != 1:
+        raise ValueError(f"indices must be 1D, got shape {indices_arr.shape}.")
+    nnz = indices_arr.shape[0]
+    if off_values.ndim < 1 or off_values.shape[-1] != nnz:
+        raise ValueError(
+            f"off_values must have trailing dimension {nnz}, got {off_values.shape}."
+        )
+    if safe_diagonal.ndim < 1 or safe_diagonal.shape[-1] != size:
+        raise ValueError(
+            f"safe_diagonal must have trailing dimension {size}, got {safe_diagonal.shape}."
+        )
+    if rhs.ndim < 2 or rhs.shape[-2] != size:
+        raise ValueError(f"rhs must have shape (..., {size}, k), got {rhs.shape}.")
     out_dtype = jnp.result_type(off_values.dtype, safe_diagonal.dtype, rhs.dtype)
     batch_shape = jnp.broadcast_shapes(
         off_values.shape[:-1], safe_diagonal.shape[:-1], rhs.shape[:-2]
     )
     nrhs = rhs.shape[-1]
-    nnz = off_values.shape[-1]
     off_b = jnp.broadcast_to(off_values.astype(out_dtype), (*batch_shape, nnz))
     diag_b = jnp.broadcast_to(safe_diagonal.astype(out_dtype), (*batch_shape, size))
     rhs_b = jnp.broadcast_to(rhs.astype(out_dtype), (*batch_shape, size, nrhs))
     target = f"phydrax_cpu_sparse_trsv_{_ffi_suffix(np.dtype(out_dtype))}"
     result_type = jax.ShapeDtypeStruct((*batch_shape, size, nrhs), out_dtype)
     operands = (
-        _as_i64_operand(indptr),
-        _as_i64_operand(indices),
+        indptr_arr,
+        indices_arr,
         off_b,
         diag_b,
         rhs_b,

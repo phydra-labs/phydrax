@@ -44,6 +44,7 @@ FIRST_PARTY = (
     "native/meshcore/python",
     "native/compute/python",
     "native/libcint_ffi/python",
+    "native/cuda/cmake/windows_toolkit.py",
     "native/cuda13",
     "native/cuda13_pjrt",
     "native/cuest_runtime",

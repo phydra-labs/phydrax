@@ -2,6 +2,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <utility>
 #include <vector>
 
@@ -251,6 +252,20 @@ void test_solve_local_transfer() {
                                                 x_d.data()) == PHX_MC_OK);
   PHX_CHECK(rank == 1);
   PHX_CHECK(consistent == 1);
+
+  // Overflowing buffer dimensions must be rejected cleanly with PHX_MC_RANGE_ERROR.
+  int32_t continuous = 0;
+  uint8_t dummy_byte = 0;
+  int64_t dummy_off = 0;
+  int32_t dummy_i32 = 0;
+  PHX_CHECK(phx_mc_tspline_verify_trace_continuity(
+                std::numeric_limits<int64_t>::max(), 0, 4, &dummy_byte, &dummy_byte, &dummy_off,
+                &dummy_i32, &dummy_byte, &dummy_byte, &continuous) == PHX_MC_RANGE_ERROR);
+  int32_t denom_pos = 0;
+  PHX_CHECK(phx_mc_tspline_piece_jacobian_bounds(
+                std::numeric_limits<int64_t>::max() / 4, 2, 4, &dummy_byte, &dummy_byte,
+                &dummy_byte, &dummy_byte, &denom_pos, &dummy_byte, &dummy_byte, &dummy_byte,
+                &dummy_byte, &dummy_byte, &dummy_byte, &dummy_byte) == PHX_MC_RANGE_ERROR);
 }
 
 }  // namespace

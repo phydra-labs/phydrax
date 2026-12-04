@@ -481,6 +481,24 @@ void test_parallelism_determinism_and_refusals() {
                                               &bad) == PHX_MC_DEGENERATE_INPUT);
   PHX_CHECK(bad == nullptr);
 
+  // Huge leaf_size is clamped cleanly to cell_count (no excessive allocation).
+  {
+    phx_mc_polyhedral_locator* huge_leaf_raw = nullptr;
+    PHX_CHECK(phx_mc_polyhedral_locator_prepare(
+                  static_cast<int64_t>(vertices.size() / 3), vertices.data(), 27, offsets.data(),
+                  static_cast<int64_t>(tris.size() / 3), tris.data(), nullptr, nullptr,
+                  1000000000LL, &huge_leaf_raw) == PHX_MC_OK);
+    PHX_CHECK(huge_leaf_raw != nullptr);
+    if (huge_leaf_raw != nullptr) {
+      const PolyLocator huge_loc(huge_leaf_raw, phx_mc_polyhedral_locator_free);
+      int32_t hc = 0, hcell = -1, hs = -1;
+      const double hp[3] = {0.5, 0.5, 0.5};
+      PHX_CHECK(phx_mc_polyhedral_locator_query(huge_loc.get(), nullptr, 1, hp, 1, 1, &hc, &hcell,
+                                                &hs) == PHX_MC_OK);
+      PHX_CHECK(hs == PHX_MC_POLY_LOCATE_INTERIOR && hc == 1 && hcell == 0);
+    }
+  }
+
   // Invalid query arguments.
   int32_t c_tmp = 0, s_tmp = 0, cell_tmp = 0;
   const double q0[3] = {0.5, 0.5, 0.5};

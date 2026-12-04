@@ -77,17 +77,19 @@ _ParallelChunkCallback = ctypes.CFUNCTYPE(_I32, _P, _I64, _I64, _I64)
 
 
 _SIGNATURES: dict[str, tuple[Any, tuple[Any, ...]]] = {}
+_SIGNATURES_LOCK = threading.Lock()
 
 
 def register_signatures(signatures: Mapping[str, tuple[Any, tuple[Any, ...]]], /) -> None:
     """Register native C ABI entry-point signatures into the central loader."""
-    for name, signature in signatures.items():
-        existing = _SIGNATURES.get(name)
-        if existing is not None and existing != signature:
-            raise ValueError(
-                f"Conflicting meshcore C ABI signature registration for {name!r}."
-            )
-        _SIGNATURES[name] = signature
+    with _SIGNATURES_LOCK:
+        for name, signature in signatures.items():
+            existing = _SIGNATURES.get(name)
+            if existing is not None and existing != signature:
+                raise ValueError(
+                    f"Conflicting meshcore C ABI signature registration for {name!r}."
+                )
+            _SIGNATURES[name] = signature
 
 
 def _library_location(configured: str, /) -> Path | str:
@@ -126,6 +128,7 @@ class MeshcoreLibrary:
         "_implicit_face_proposals_checked",
         "_implicit_face_proposals_lock",
         "_library",
+        "_lock",
         "build_hash",
         "path",
         "version",
@@ -141,7 +144,8 @@ class MeshcoreLibrary:
         /,
     ) -> None:
         self._library = library
-        self._functions = functions
+        self._functions: dict[str, Callable[..., object]] = dict(functions)
+        self._lock = threading.Lock()
         self.path = path
         self.version = version
         self.build_hash = build_hash
@@ -153,7 +157,28 @@ class MeshcoreLibrary:
         self._implicit_face_proposals_lock = threading.Lock()
 
     def __getitem__(self, name: str, /) -> Any:
-        return self._functions[name]
+        cached = self._functions.get(name)
+        if cached is not None:
+            return cached
+        with self._lock:
+            cached = self._functions.get(name)
+            if cached is not None:
+                return cached
+            with _SIGNATURES_LOCK:
+                signature = _SIGNATURES.get(name)
+            if signature is None:
+                raise KeyError(name)
+            restype, argtypes = signature
+            try:
+                function = self._library[name]
+            except AttributeError as error:
+                raise MeshcoreUnavailableError(
+                    f"meshcore library {str(self.path)!r} lacks required symbol {name!r}."
+                ) from error
+            function.restype = restype
+            function.argtypes = argtypes
+            self._functions[name] = function
+            return function
 
     def implicit_face_proposals(self, /) -> Any:
         """Resolve the optional proposal entry once for this loaded library."""
@@ -222,7 +247,9 @@ def _bind(library: ctypes.CDLL, path: Path, /) -> MeshcoreLibrary | str:
 
     functions = {}
     missing = []
-    for name, (restype, argtypes) in _SIGNATURES.items():
+    with _SIGNATURES_LOCK:
+        registered = tuple(_SIGNATURES.items())
+    for name, (restype, argtypes) in registered:
         # ctypes reports an unresolved symbol only as AttributeError.
         try:
             function = library[name]

@@ -10,6 +10,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <cfenv>
 #include <cmath>
 #include <complex>
 #include <cstddef>
@@ -731,6 +732,65 @@ void test_blas_registration_and_dispatch() {
   PHX_CHECK(counting_dpotrf_calls.load() == 2);
 }
 
+void test_base_audit_regressions() {
+  // MEDIUM-2: phx_compute_self_test reports non-nearest host rounding honestly.
+  {
+    const int saved_round = std::fegetround();
+    struct RoundRestore {
+      int mode;
+      ~RoundRestore() { std::fesetround(mode); }
+    } restore{saved_round};
+    if (std::fesetround(FE_TOWARDZERO) == 0) {
+      int32_t failed = 0;
+      PHX_CHECK(phx_compute_self_test(&failed) == PHX_COMPUTE_INTERNAL_ERROR);
+      PHX_CHECK(failed == 1);
+    }
+  }
+  {
+    int32_t failed = -1;
+    PHX_CHECK(phx_compute_self_test(&failed) == PHX_COMPUTE_OK);
+    PHX_CHECK(failed == 0);
+  }
+
+  // LOW-3: blas_fallback::geqp3 preserves fixed jpvt columns when m == 0.
+  namespace fb = phx::compute::blas_fallback;
+  {
+    std::vector<int32_t> jpvt = {0, 1, 0, 1};
+    std::vector<double> work(16, 0.0);
+    int32_t info = -1;
+    fb::geqp3(0, 4, static_cast<double*>(nullptr), 1, jpvt.data(), static_cast<double*>(nullptr),
+              work.data(), 16, info);
+    PHX_CHECK(info == 0);
+    PHX_CHECK(jpvt[0] == 2 && jpvt[1] == 4);
+    PHX_CHECK((jpvt[2] == 1 && jpvt[3] == 3) || (jpvt[2] == 3 && jpvt[3] == 1));
+  }
+  {
+    std::vector<int32_t> jpvt = {0, 1, 0, 1};
+    std::vector<C128> work(16, C128{0.0, 0.0});
+    std::vector<double> rwork(8, 0.0);
+    int32_t info = -1;
+    fb::geqp3(0, 4, static_cast<C128*>(nullptr), 1, jpvt.data(), static_cast<C128*>(nullptr),
+              work.data(), 16, rwork.data(), info);
+    PHX_CHECK(info == 0);
+    PHX_CHECK(jpvt[0] == 2 && jpvt[1] == 4);
+    PHX_CHECK((jpvt[2] == 1 && jpvt[3] == 3) || (jpvt[2] == 3 && jpvt[3] == 1));
+  }
+
+  // LOW-3: larfg_impl propagates NaN instead of silently returning tau = 0.
+  {
+    const double qnan = std::numeric_limits<double>::quiet_NaN();
+    std::vector<double> a = {1.0, qnan, 0.0};
+    std::vector<int32_t> jpvt = {1};
+    std::vector<double> tau(1, 0.0);
+    std::vector<double> work(8, 0.0);
+    int32_t info = -1;
+    fb::geqp3(3, 1, a.data(), 3, jpvt.data(), tau.data(), work.data(), 8, info);
+    PHX_CHECK(info == 0);
+    PHX_CHECK(std::isnan(tau[0]));
+    PHX_CHECK(std::isnan(a[0]));
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -743,5 +803,6 @@ int main() {
   test_blas_fallback_syrk_herk();
   test_blas_fallback_geqp3();
   test_blas_registration_and_dispatch();
+  test_base_audit_regressions();
   return phx::compute::test::finish("test_compute_base");
 }

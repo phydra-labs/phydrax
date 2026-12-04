@@ -310,7 +310,7 @@ bool checked_pow4_int64(int32_t value, int64_t& out) noexcept {
 }
 
 bool compute_byte_estimates(int64_t face_count, int64_t exception_count, int32_t regular_order,
-                            int32_t singular_order, int32_t near_order,
+                            int32_t singular_order, int32_t near_order, bool is_complex,
                             int64_t (&class_workspace_bytes)[5],
                             int64_t& preparation_workspace_bytes,
                             int64_t& resident_bytes) noexcept {
@@ -318,6 +318,12 @@ bool compute_byte_estimates(int64_t face_count, int64_t exception_count, int32_t
   constexpr int64_t kInt32Bytes = 4;
   constexpr int64_t kInt64Bytes = 8;
   constexpr int64_t kMax = std::numeric_limits<int64_t>::max();
+  constexpr int32_t kMaxOrder = std::numeric_limits<int32_t>::max() - 2;
+
+  if (regular_order < 1 || singular_order < 1 || near_order < 1 || regular_order > kMaxOrder ||
+      singular_order > kMaxOrder || near_order > kMaxOrder) {
+    return false;
+  }
 
   const int64_t reg_pts = static_cast<int64_t>(regular_order) * static_cast<int64_t>(regular_order);
   const int64_t high_reg_ord = static_cast<int64_t>(regular_order) + 2;
@@ -371,7 +377,8 @@ bool compute_byte_estimates(int64_t face_count, int64_t exception_count, int32_t
   int64_t exc_res = 0;
   int64_t reg_res_pts = 0;
   int64_t reg_res = 0;
-  const int64_t exc_entry_bytes = kInt64Bytes + 3 * kInt32Bytes + kFloatBytes;
+  const int64_t exc_value_bytes = kFloatBytes * (is_complex ? 2 : 1);
+  const int64_t exc_entry_bytes = kInt64Bytes + 3 * kInt32Bytes + exc_value_bytes;
   if (!mul_checked(exception_count, exc_entry_bytes, exc_res) ||
       !mul_checked(face_count, reg_pts, reg_res_pts) ||
       !mul_checked(reg_res_pts, 4 * kFloatBytes, reg_res) || exc_res > kMax - reg_res) {
@@ -504,6 +511,7 @@ inline int32_t classify_surface_pair(int32_t target, int32_t source, const FaceG
   const std::size_t ti = static_cast<std::size_t>(target);
   const std::size_t si = static_cast<std::size_t>(source);
   const int32_t shared = shared_vertex_count(geom.faces[ti], geom.faces[si]);
+  if (shared == 3) return 0;
   if (shared == 2) return 1;
   if (shared == 1) return 2;
   const double gap = box_gap_norm(geom.bmin[ti].data(), geom.bmax[ti].data(), geom.bmin[si].data(),
@@ -1038,7 +1046,21 @@ int32_t execute_bem_assembly(const FaceGeometry& geom,
             }
             Triangle3 test_tri = geom.triangles[ti];
             Triangle3 trial_tri = geom.triangles[si];
-            if (pair_class == 1) {
+            if (pair_class == 0 && target != source) {
+              // Align distinct faces that share all 3 vertices so coincident Duffy mapping matches.
+              Triangle3 aligned{};
+              for (int k = 0; k < 3; ++k) {
+                const int32_t v = geom.faces[ti][static_cast<std::size_t>(k)];
+                aligned.v[k] = test_tri.v[k];
+                for (int b = 0; b < 3; ++b) {
+                  if (geom.faces[si][static_cast<std::size_t>(b)] == v) {
+                    aligned.v[k] = trial_tri.v[b];
+                    break;
+                  }
+                }
+              }
+              trial_tri = aligned;
+            } else if (pair_class == 1) {
               // Find the 2 shared global vertices in ascending order.
               int32_t shared[2] = {0, 0};
               int found = 0;
@@ -1219,6 +1241,9 @@ PHX_COMPUTE_API int32_t phx_compute_bem_prepare_surface_pairs_3d(
     }
     if (num_faces > static_cast<int64_t>(std::numeric_limits<int32_t>::max()) ||
         num_vertices > static_cast<int64_t>(std::numeric_limits<int32_t>::max()) ||
+        regular_order > std::numeric_limits<int32_t>::max() - 2 ||
+        singular_order > std::numeric_limits<int32_t>::max() - 2 ||
+        near_order > std::numeric_limits<int32_t>::max() - 2 ||
         !phx::compute::addressable(num_vertices, 3, sizeof(double)) ||
         !phx::compute::addressable(num_faces, 3, sizeof(int32_t))) {
       return PHX_COMPUTE_INDEX_RANGE_ERROR;
@@ -1234,7 +1259,7 @@ PHX_COMPUTE_API int32_t phx_compute_bem_prepare_surface_pairs_3d(
     int64_t min_ws = 0;
     int64_t min_res = 0;
     if (!compute_byte_estimates(num_faces, num_faces, regular_order, singular_order, near_order,
-                                out_summary->class_workspace_bytes, min_ws, min_res)) {
+                                is_complex, out_summary->class_workspace_bytes, min_ws, min_res)) {
       return PHX_COMPUTE_INDEX_RANGE_ERROR;
     }
     if (num_faces > max_exception_pairs) {
@@ -1250,6 +1275,12 @@ PHX_COMPUTE_API int32_t phx_compute_bem_prepare_surface_pairs_3d(
       return PHX_COMPUTE_CAPACITY_EXCEEDED;
     }
 
+    // Validate finite vertex coordinates even when num_faces == 0.
+    const std::size_t nv = static_cast<std::size_t>(num_vertices);
+    for (std::size_t i = 0; i < nv * 3; ++i) {
+      if (!std::isfinite(vertices[i])) return PHX_COMPUTE_NONFINITE_INPUT;
+    }
+
     if (num_faces == 0) {
       out_summary->preparation_workspace_bytes = min_ws;
       out_summary->resident_bytes = min_res;
@@ -1258,12 +1289,6 @@ PHX_COMPUTE_API int32_t phx_compute_bem_prepare_surface_pairs_3d(
       empty->is_complex = out_summary->is_complex;
       *out_result = empty.release();
       return PHX_COMPUTE_OK;
-    }
-
-    // Validate finite vertex coordinates.
-    const std::size_t nv = static_cast<std::size_t>(num_vertices);
-    for (std::size_t i = 0; i < nv * 3; ++i) {
-      if (!std::isfinite(vertices[i])) return PHX_COMPUTE_NONFINITE_INPUT;
     }
 
     // Extract face geometry, bounding boxes, diameters, Jacobians, and unit normals.
@@ -1344,8 +1369,8 @@ PHX_COMPUTE_API int32_t phx_compute_bem_prepare_surface_pairs_3d(
     int64_t ws_bytes = 0;
     int64_t res_bytes = 0;
     if (!compute_byte_estimates(num_faces, exception_count, regular_order, singular_order,
-                                near_order, out_summary->class_workspace_bytes, ws_bytes,
-                                res_bytes)) {
+                                near_order, is_complex, out_summary->class_workspace_bytes,
+                                ws_bytes, res_bytes)) {
       return PHX_COMPUTE_INDEX_RANGE_ERROR;
     }
     if (max_preparation_workspace_bytes > 0 && ws_bytes > max_preparation_workspace_bytes) {

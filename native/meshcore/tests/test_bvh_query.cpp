@@ -1146,6 +1146,35 @@ void test_exact_triangle_distance_bounds() {
                 nullptr, nullptr, 1, w_lo, w_hi, w_face, w_st) == PHX_MC_OK);
   PHX_CHECK(w_st[0] == PHX_MC_OK && w_lo[0] == 0.5 && w_hi[0] == 0.5);
   PHX_CHECK(w_st[1] == PHX_MC_RANGE_ERROR && std::isnan(w_lo[1]) && std::isnan(w_hi[1]));
+
+  // 4. C2 regression: large-scale triangle (~2^1022 .. 2^1023) where unnormalized
+  //    wide_top64 ratio previously pushed half > 1030 and caused O(2^52) ULP looping.
+  {
+    const double s = std::ldexp(1.0, 1022);  // 2^1022; vertices at [0, 2^1022]
+    const std::vector<double> big_v = {
+        0.0, 0.0, 0.0, s, 0.0, 0.0, 0.0, s, 0.0,
+    };
+    const std::vector<int32_t> big_f = {0, 1, 2};
+    const Tree big_tree = build_tree(big_v, big_f, 3, 1);
+    const phx_mc_bvh_tree_view big_view = big_tree.view();
+    // Query directly above the triangle interior at z = 2^1023 -> exact distance = 2^1023!
+    // Also query at (0, 0, s + 2^1021) -> exact distance = 1.5 * 2^1022, and
+    // query at (0, 0, 2^1023 + 2^1022) = 1.5 * 2^1023, plus centroid mode at 2^1022.
+    const double z_exact = std::ldexp(1.0, 1023);
+    const double big_q[6] = {
+        std::ldexp(1.0, 1020), std::ldexp(1.0, 1020), z_exact,
+        std::ldexp(1.0, 1020), std::ldexp(1.0, 1020), std::ldexp(1.0, 1022),
+    };
+    double b_lo[2] = {}, b_hi[2] = {};
+    int32_t b_face[2] = {}, b_st[2] = {};
+    PHX_CHECK(phx_mc_bvh_exact_triangle_distance_bounds(
+                  &big_view, 3, big_v.data(), big_f.data(), PHX_MC_EXACT_DIST_POINTS, 2, big_q,
+                  nullptr, nullptr, 1, b_lo, b_hi, b_face, b_st) == PHX_MC_OK);
+    PHX_CHECK(b_st[0] == PHX_MC_OK && b_face[0] == 0);
+    PHX_CHECK(b_lo[0] == z_exact && b_hi[0] == z_exact);
+    PHX_CHECK(b_st[1] == PHX_MC_OK && b_face[1] == 0);
+    PHX_CHECK(b_lo[1] == s && b_hi[1] == s);
+  }
 }
 
 }  // namespace

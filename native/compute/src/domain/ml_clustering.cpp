@@ -19,7 +19,29 @@
 namespace {
 
 using phx::compute::addressable;
+using phx::compute::checked_mul_size;
 using phx::compute::guarded;
+
+bool addressable3(int64_t a, int64_t b, int64_t c, std::size_t item_bytes) noexcept {
+  if (a < 0 || b < 0 || c < 0 || item_bytes == 0) return false;
+  if (a == 0 || b == 0 || c == 0) return true;
+  std::size_t ab = 0;
+  if (!checked_mul_size(static_cast<std::size_t>(a), static_cast<std::size_t>(b), ab)) {
+    return false;
+  }
+  if (ab > static_cast<std::size_t>(std::numeric_limits<int64_t>::max())) return false;
+  return addressable(static_cast<int64_t>(ab), c, item_bytes);
+}
+
+// Strict total order on (distance, index) placing NaN deterministically after +Inf.
+bool dist_index_less(const std::pair<double, int32_t>& a,
+                     const std::pair<double, int32_t>& b) noexcept {
+  const bool a_nan = std::isnan(a.first);
+  const bool b_nan = std::isnan(b.first);
+  if (a_nan != b_nan) return !a_nan;
+  if (!a_nan && a.first != b.first) return a.first < b.first;
+  return a.second < b.second;
+}
 
 // ============================================================================
 // Balanced KD-tree for real Euclidean / Squared-Euclidean / Manhattan queries
@@ -53,7 +75,6 @@ class KdTree {
   template <class Callback>
   void radius_query_euclidean(const double* query, double radius, Callback&& cb) const {
     if (nodes_.empty()) return;
-    const double r2 = radius * radius;
     std::vector<int32_t> stack;
     stack.reserve(64);
     stack.push_back(0);
@@ -61,7 +82,7 @@ class KdTree {
       const int32_t nid = stack.back();
       stack.pop_back();
       const KdNode& node = nodes_[static_cast<std::size_t>(nid)];
-      if (bbox_dist_sq(node, query) > r2) continue;
+      if (std::sqrt(bbox_dist_sq(node, query)) > radius) continue;
       if (node.split_dim < 0) {
         for (int32_t pos = node.begin; pos < node.end; ++pos) {
           const int32_t idx = order_[static_cast<std::size_t>(pos)];
@@ -71,8 +92,9 @@ class KdTree {
             const double diff = query[d] - pt[d];
             d2 += diff * diff;
           }
-          if (std::sqrt(d2) <= radius) {
-            cb(idx, std::sqrt(d2));
+          const double dist = std::sqrt(d2);
+          if (dist <= radius) {
+            cb(idx, dist);
           }
         }
       } else {
@@ -116,11 +138,6 @@ class KdTree {
                    std::vector<std::pair<double, int32_t>>& heap) const {
     heap.clear();
     if (nodes_.empty() || k <= 0) return;
-    const auto worse = [](const std::pair<double, int32_t>& a,
-                          const std::pair<double, int32_t>& b) {
-      if (a.first != b.first) return a.first < b.first;
-      return a.second < b.second;
-    };
     const std::size_t ku = static_cast<std::size_t>(k);
 
     struct Frame {
@@ -143,14 +160,14 @@ class KdTree {
           const int32_t idx = order_[static_cast<std::size_t>(pos)];
           const double d =
               point_dist(query, points_ + static_cast<std::size_t>(idx) * dim_, metric);
+          const std::pair<double, int32_t> cand{d, idx};
           if (heap.size() < ku) {
-            heap.emplace_back(d, idx);
-            std::push_heap(heap.begin(), heap.end(), worse);
-          } else if (d < heap.front().first ||
-                     (d == heap.front().first && idx < heap.front().second)) {
-            std::pop_heap(heap.begin(), heap.end(), worse);
-            heap.back() = {d, idx};
-            std::push_heap(heap.begin(), heap.end(), worse);
+            heap.push_back(cand);
+            std::push_heap(heap.begin(), heap.end(), dist_index_less);
+          } else if (dist_index_less(cand, heap.front())) {
+            std::pop_heap(heap.begin(), heap.end(), dist_index_less);
+            heap.back() = cand;
+            std::push_heap(heap.begin(), heap.end(), dist_index_less);
           }
         }
       } else {
@@ -166,7 +183,7 @@ class KdTree {
         }
       }
     }
-    std::sort(heap.begin(), heap.end(), worse);
+    std::sort(heap.begin(), heap.end(), dist_index_less);
   }
 
  private:
@@ -315,7 +332,8 @@ double pair_distance(const double* a_r, const double* a_i, const double* b_r, co
     }
     const double den = norm_a * norm_b;
     const double sim = (den > 0.0) ? (dot / den) : 0.0;
-    return 1.0 - sim;
+    const double dist = 1.0 - sim;
+    return (dist < 0.0) ? 0.0 : dist;
   }
   double d2 = 0.0;
   for (std::size_t d = 0; d < dim; ++d) {
@@ -354,18 +372,55 @@ int32_t agglomerative_one(std::size_t n, std::size_t p, bool is_complex, double 
                           const double* x_i, const double* w, double* out_centers_r,
                           double* out_centers_i, double* out_mass, int32_t* out_labels,
                           int32_t* out_final_count) {
-  // Collect active indices (w > 0).
+  // Validate finiteness of all coordinates and weights before any arithmetic.
+  for (std::size_t i = 0; i < n; ++i) {
+    if (!std::isfinite(w[i])) return PHX_COMPUTE_NONFINITE_INPUT;
+  }
+  const std::size_t np = n * p;
+  for (std::size_t idx = 0; idx < np; ++idx) {
+    if (!std::isfinite(x_r[idx])) return PHX_COMPUTE_NONFINITE_INPUT;
+    if (is_complex && !std::isfinite(x_i[idx])) return PHX_COMPUTE_NONFINITE_INPUT;
+  }
+
+  // Collect active indices (w > 0) and determine exact power-of-2 scaling if extreme.
   std::vector<int32_t> active_orig;
   active_orig.reserve(n);
+  double max_abs_x = 0.0;
+  double max_w = 0.0;
   for (std::size_t i = 0; i < n; ++i) {
-    if (w[i] > 0.0) active_orig.push_back(static_cast<int32_t>(i));
+    if (w[i] > 0.0) {
+      active_orig.push_back(static_cast<int32_t>(i));
+      if (w[i] > max_w) max_w = w[i];
+      for (std::size_t d = 0; d < p; ++d) {
+        const double ar = std::abs(x_r[i * p + d]);
+        if (ar > max_abs_x) max_abs_x = ar;
+        if (is_complex) {
+          const double ai = std::abs(x_i[i * p + d]);
+          if (ai > max_abs_x) max_abs_x = ai;
+        }
+      }
+    }
   }
   const std::size_t m = active_orig.size();
 
+  double x_scale = 1.0;
+  double inv_x_scale = 1.0;
+  if (max_abs_x > 1.0e100 || (max_abs_x > 0.0 && max_abs_x < 1.0e-100)) {
+    const int exp = std::clamp(std::ilogb(max_abs_x), -1022, 1022);
+    x_scale = std::ldexp(1.0, exp);
+    inv_x_scale = std::ldexp(1.0, -exp);
+  }
+  double inv_w_scale = 1.0;
+  if (max_w > 1.0e100 || (max_w > 0.0 && max_w < 1.0e-100)) {
+    const int exp = std::clamp(std::ilogb(max_w), -1022, 1022);
+    inv_w_scale = std::ldexp(1.0, -exp);
+  }
+  const double scaled_tiny = std::max(tiny * inv_w_scale, std::numeric_limits<double>::min());
+
   // Initialize centers & masses for all samples (matching _agglomerate_one).
-  std::vector<double> centers_r(x_r, x_r + n * p);
+  std::vector<double> centers_r(x_r, x_r + np);
   std::vector<double> centers_i;
-  if (is_complex) centers_i.assign(x_i, x_i + n * p);
+  if (is_complex) centers_i.assign(x_i, x_i + np);
   std::vector<double> mass(w, w + n);
   std::vector<uint8_t> is_active(n, 0);
   for (int32_t idx : active_orig)
@@ -373,23 +428,28 @@ int32_t agglomerative_one(std::size_t n, std::size_t p, bool is_complex, double 
   std::vector<int32_t> roots(n);
   std::iota(roots.begin(), roots.end(), 0);
 
-  auto sq_dist = [&](std::size_t i, std::size_t j) noexcept {
+  auto sq_dist_scaled = [&](std::size_t i, std::size_t j) noexcept {
     double s = 0.0;
     const double* ar = centers_r.data() + i * p;
     const double* br = centers_r.data() + j * p;
     for (std::size_t d = 0; d < p; ++d) {
-      const double dr = ar[d] - br[d];
+      const double dr = (ar[d] - br[d]) * inv_x_scale;
       s += dr * dr;
     }
     if (is_complex) {
       const double* ai = centers_i.data() + i * p;
       const double* bi = centers_i.data() + j * p;
       for (std::size_t d = 0; d < p; ++d) {
-        const double di = ai[d] - bi[d];
+        const double di = (ai[d] - bi[d]) * inv_x_scale;
         s += di * di;
       }
     }
     return s;
+  };
+
+  auto euclid_dist_scaled = [&](std::size_t i, std::size_t j) noexcept {
+    const double s = sq_dist_scaled(i, j);
+    return std::sqrt(s > 0.0 ? s : 0.0);
   };
 
   if (m > static_cast<std::size_t>(cluster_count)) {
@@ -407,8 +467,8 @@ int32_t agglomerative_one(std::size_t n, std::size_t p, bool is_complex, double 
         const std::size_t oa = static_cast<std::size_t>(active_orig[a]);
         for (std::size_t b = a + 1; b < m; ++b) {
           if (!alive[b]) continue;
-          const double d = sq_dist(oa, static_cast<std::size_t>(active_orig[b]));
-          if (d < best_d) {
+          const double d = sq_dist_scaled(oa, static_cast<std::size_t>(active_orig[b]));
+          if (best_b < 0 || d < best_d) {
             best_d = d;
             best_b = static_cast<int32_t>(b);
           }
@@ -424,26 +484,37 @@ int32_t agglomerative_one(std::size_t n, std::size_t p, bool is_complex, double 
         double best_d = std::numeric_limits<double>::infinity();
         std::size_t best_a = 0;
         std::size_t best_b = 0;
+        bool found = false;
         for (std::size_t a = 0; a < m; ++a) {
           if (!alive[a] || nn_idx[a] < 0) continue;
-          if (nn_dist[a] < best_d) {
+          if (!found || nn_dist[a] < best_d) {
+            found = true;
             best_d = nn_dist[a];
             best_a = a;
             best_b = static_cast<std::size_t>(nn_idx[a]);
           }
+        }
+        if (!found || best_a == best_b) {
+          return PHX_COMPUTE_INTERNAL_ERROR;
         }
         const int32_t left = active_orig[best_a];
         const int32_t right = active_orig[best_b];
         const std::size_t lu = static_cast<std::size_t>(left);
         const std::size_t ru = static_cast<std::size_t>(right);
         const double total = mass[lu] + mass[ru];
-        const double denom = std::max(total, tiny);
+        const double ml_s = mass[lu] * inv_w_scale;
+        const double mr_s = mass[ru] * inv_w_scale;
+        const double denom_s = std::max(ml_s + mr_s, scaled_tiny);
         for (std::size_t d = 0; d < p; ++d) {
-          centers_r[lu * p + d] =
-              (mass[lu] * centers_r[lu * p + d] + mass[ru] * centers_r[ru * p + d]) / denom;
+          centers_r[lu * p + d] = ((ml_s * (centers_r[lu * p + d] * inv_x_scale) +
+                                    mr_s * (centers_r[ru * p + d] * inv_x_scale)) /
+                                   denom_s) *
+                                  x_scale;
           if (is_complex) {
-            centers_i[lu * p + d] =
-                (mass[lu] * centers_i[lu * p + d] + mass[ru] * centers_i[ru * p + d]) / denom;
+            centers_i[lu * p + d] = ((ml_s * (centers_i[lu * p + d] * inv_x_scale) +
+                                      mr_s * (centers_i[ru * p + d] * inv_x_scale)) /
+                                     denom_s) *
+                                    x_scale;
           }
         }
         mass[lu] = total;
@@ -460,8 +531,9 @@ int32_t agglomerative_one(std::size_t n, std::size_t p, bool is_complex, double 
               nn_idx[a] == static_cast<int32_t>(best_b)) {
             recompute_nn(a);
           } else {
-            const double d = sq_dist(static_cast<std::size_t>(active_orig[a]), lu);
-            if (d < nn_dist[a] || (d == nn_dist[a] && static_cast<int32_t>(best_a) < nn_idx[a])) {
+            const double d = sq_dist_scaled(static_cast<std::size_t>(active_orig[a]), lu);
+            if (nn_idx[a] < 0 || d < nn_dist[a] ||
+                (d == nn_dist[a] && static_cast<int32_t>(best_a) < nn_idx[a])) {
               nn_dist[a] = d;
               nn_idx[a] = static_cast<int32_t>(best_a);
             }
@@ -476,19 +548,24 @@ int32_t agglomerative_one(std::size_t n, std::size_t p, bool is_complex, double 
       }
     } else {
       // O(m^2) NN-chain algorithm for reducible linkages:
-      // WARD, AVERAGE, COMPLETE, SINGLE.
-      std::vector<double> dist_mat(m * m, 0.0);
+      // WARD (squared Ward cost), AVERAGE / COMPLETE / SINGLE (unsquared Euclidean).
+      std::size_t mm = 0;
+      if (!checked_mul_size(m, m, mm)) return PHX_COMPUTE_INDEX_RANGE_ERROR;
+      std::vector<double> dist_mat(mm, 0.0);
       std::vector<double> c_mass(m, 0.0);
       for (std::size_t i = 0; i < m; ++i) {
-        c_mass[i] = w[active_orig[i]];
+        c_mass[i] = w[active_orig[i]] * inv_w_scale;
       }
       for (std::size_t i = 0; i < m; ++i) {
         const std::size_t oi = static_cast<std::size_t>(active_orig[i]);
         for (std::size_t j = i + 1; j < m; ++j) {
           const std::size_t oj = static_cast<std::size_t>(active_orig[j]);
-          double d = sq_dist(oi, oj);
+          double d = 0.0;
           if (linkage == PHX_ML_LINKAGE_WARD) {
-            d = d * (c_mass[i] * c_mass[j]) / std::max(c_mass[i] + c_mass[j], tiny);
+            d = sq_dist_scaled(oi, oj) * (c_mass[i] * c_mass[j]) /
+                std::max(c_mass[i] + c_mass[j], scaled_tiny);
+          } else {
+            d = euclid_dist_scaled(oi, oj);
           }
           dist_mat[i * m + j] = d;
           dist_mat[j * m + i] = d;
@@ -496,6 +573,7 @@ int32_t agglomerative_one(std::size_t n, std::size_t p, bool is_complex, double 
       }
 
       std::vector<uint8_t> alive(m, 1);
+      std::vector<double> height(m, 0.0);
       std::vector<int32_t> chain;
       chain.reserve(m);
       std::vector<MergeEdge> merges;
@@ -514,14 +592,18 @@ int32_t agglomerative_one(std::size_t n, std::size_t p, bool is_complex, double 
         const int32_t prev = (chain.size() >= 2) ? chain[chain.size() - 2] : -1;
         double best_d = std::numeric_limits<double>::infinity();
         int32_t best_nb = -1;
-        // Prefer smallest cluster index on exact distance ties.
+        // Prefer smallest cluster index on exact distance ties; guarantee a valid distinct alive
+        // nb.
         for (std::size_t j = 0; j < m; ++j) {
           if (!alive[j] || static_cast<int32_t>(j) == cur) continue;
           const double d = dist_mat[static_cast<std::size_t>(cur) * m + j];
-          if (d < best_d) {
+          if (best_nb < 0 || d < best_d) {
             best_d = d;
             best_nb = static_cast<int32_t>(j);
           }
+        }
+        if (best_nb < 0) {
+          return PHX_COMPUTE_INTERNAL_ERROR;
         }
         // Check if prev is tied at best_d (reciprocal nearest neighbor).
         if (prev >= 0 &&
@@ -529,14 +611,17 @@ int32_t agglomerative_one(std::size_t n, std::size_t p, bool is_complex, double 
                 best_d) {
           best_nb = prev;
         }
-        if (best_nb == prev) {
+        if (prev >= 0 && best_nb == prev) {
           chain.pop_back();
           chain.pop_back();
           const int32_t a = std::min(cur, prev);
           const int32_t b = std::max(cur, prev);
           const std::size_t au = static_cast<std::size_t>(a);
           const std::size_t bu = static_cast<std::size_t>(b);
-          merges.push_back({best_d, a, b});
+          // Mullner monotonicity clamping prevents 1-ULP rounding from inverting dendrogram order.
+          const double merge_dist = std::max(best_d, std::max(height[au], height[bu]));
+          merges.push_back({merge_dist, a, b});
+          height[au] = merge_dist;
           const double ma = c_mass[au];
           const double mb = c_mass[bu];
           const double mab = ma + mb;
@@ -550,10 +635,14 @@ int32_t agglomerative_one(std::size_t n, std::size_t p, bool is_complex, double 
             double nd = 0.0;
             if (linkage == PHX_ML_LINKAGE_WARD) {
               const double mk = c_mass[k];
-              nd = ((ma + mk) * dak + (mb + mk) * dbk - mk * dab) / std::max(mab + mk, tiny);
-              if (nd < 0.0) nd = 0.0;
+              nd = ((ma + mk) * dak + (mb + mk) * dbk - mk * dab) / std::max(mab + mk, scaled_tiny);
+              if (!std::isfinite(nd)) {
+                nd = std::numeric_limits<double>::infinity();
+              } else if (nd < 0.0) {
+                nd = 0.0;
+              }
             } else if (linkage == PHX_ML_LINKAGE_AVERAGE) {
-              nd = (ma * dak + mb * dbk) / std::max(mab, tiny);
+              nd = (ma * dak + mb * dbk) / std::max(mab, scaled_tiny);
             } else if (linkage == PHX_ML_LINKAGE_COMPLETE) {
               nd = std::max(dak, dbk);
             } else {
@@ -567,7 +656,7 @@ int32_t agglomerative_one(std::size_t n, std::size_t p, bool is_complex, double 
         }
       }
 
-      // Sort dendrogram edges stably by merge height (reducible => monotone).
+      // Sort dendrogram edges stably by merge height (reducible + Mullner clamped => monotone).
       std::stable_sort(merges.begin(), merges.end(),
                        [](const MergeEdge& x, const MergeEdge& y) { return x.dist < y.dist; });
 
@@ -600,26 +689,29 @@ int32_t agglomerative_one(std::size_t n, std::size_t p, bool is_complex, double 
         roots[static_cast<std::size_t>(i_orig)] = r_orig;
         is_active[static_cast<std::size_t>(r_orig)] = 1;
       }
-      // Accumulate weighted sums into active root slots.
-      std::vector<double> sum_r(n * p, 0.0);
+      // Accumulate weighted sums into active root slots (scaled to avoid overflow).
+      std::vector<double> sum_r(np, 0.0);
       std::vector<double> sum_i;
-      if (is_complex) sum_i.assign(n * p, 0.0);
+      if (is_complex) sum_i.assign(np, 0.0);
+      std::vector<double> mass_scaled(n, 0.0);
       for (std::size_t i = 0; i < m; ++i) {
         const std::size_t i_orig = static_cast<std::size_t>(active_orig[i]);
         const std::size_t r_orig = static_cast<std::size_t>(roots[i_orig]);
         const double wi = w[i_orig];
+        const double wi_s = wi * inv_w_scale;
         mass[r_orig] += wi;
+        mass_scaled[r_orig] += wi_s;
         for (std::size_t d = 0; d < p; ++d) {
-          sum_r[r_orig * p + d] += wi * x_r[i_orig * p + d];
-          if (is_complex) sum_i[r_orig * p + d] += wi * x_i[i_orig * p + d];
+          sum_r[r_orig * p + d] += wi_s * (x_r[i_orig * p + d] * inv_x_scale);
+          if (is_complex) sum_i[r_orig * p + d] += wi_s * (x_i[i_orig * p + d] * inv_x_scale);
         }
       }
       for (std::size_t i = 0; i < n; ++i) {
         if (is_active[i]) {
-          const double denom = std::max(mass[i], tiny);
+          const double denom_s = std::max(mass_scaled[i], scaled_tiny);
           for (std::size_t d = 0; d < p; ++d) {
-            centers_r[i * p + d] = sum_r[i * p + d] / denom;
-            if (is_complex) centers_i[i * p + d] = sum_i[i * p + d] / denom;
+            centers_r[i * p + d] = (sum_r[i * p + d] / denom_s) * x_scale;
+            if (is_complex) centers_i[i * p + d] = (sum_i[i * p + d] / denom_s) * x_scale;
           }
         }
       }
@@ -733,11 +825,31 @@ void dbscan_one(std::size_t n, std::size_t p, bool is_complex, double tiny, doub
     return std::sqrt(std::max(d2, 0.0));
   };
 
+  auto is_point_finite = [&](std::size_t i) noexcept {
+    const double* ar = x_r + i * p;
+    for (std::size_t d = 0; d < p; ++d) {
+      if (!std::isfinite(ar[d])) return false;
+    }
+    if (is_complex) {
+      const double* ai = x_i + i * p;
+      for (std::size_t d = 0; d < p; ++d) {
+        if (!std::isfinite(ai[d])) return false;
+      }
+    }
+    return true;
+  };
+
   if (use_kdtree) {
+    std::vector<int32_t> hits;
     for (int32_t i : active_indices) {
-      double mass_sum = 0.0;
+      hits.clear();
       tree.radius_query_euclidean(x_r + static_cast<std::size_t>(i) * p, radius,
-                                  [&](int32_t j, double) { mass_sum += w[j]; });
+                                  [&](int32_t j, double) { hits.push_back(j); });
+      std::sort(hits.begin(), hits.end());
+      double mass_sum = 0.0;
+      for (int32_t j : hits) {
+        mass_sum += w[j];
+      }
       nb_mass[static_cast<std::size_t>(i)] = mass_sum;
       if (mass_sum >= minimum_mass) {
         core[static_cast<std::size_t>(i)] = 1;
@@ -747,7 +859,9 @@ void dbscan_one(std::size_t n, std::size_t p, bool is_complex, double tiny, doub
   } else {
     for (std::size_t ai = 0; ai < active_indices.size(); ++ai) {
       const std::size_t i = static_cast<std::size_t>(active_indices[ai]);
-      nb_mass[i] += w[i];
+      if (is_point_finite(i)) {
+        nb_mass[i] += w[i];
+      }
       for (std::size_t aj = ai + 1; aj < active_indices.size(); ++aj) {
         const std::size_t j = static_cast<std::size_t>(active_indices[aj]);
         if (euclid_dist(i, j) <= radius) {
@@ -934,8 +1048,9 @@ PHX_COMPUTE_API int32_t phx_compute_ml_agglomerative(
     if (cplx && (x_imag == nullptr || out_centers_imag == nullptr)) {
       return PHX_COMPUTE_INVALID_ARGUMENT;
     }
-    if (!addressable(case_count * n_samples, n_features, sizeof(double)) ||
-        !addressable(case_count * cluster_count, n_features, sizeof(double))) {
+    if (n_samples > std::numeric_limits<int32_t>::max() ||
+        !addressable3(case_count, n_samples, n_features, sizeof(double)) ||
+        !addressable3(case_count, cluster_count, n_features, sizeof(double))) {
       return PHX_COMPUTE_INDEX_RANGE_ERROR;
     }
     const double tiny = weight_is_f32 ? static_cast<double>(std::numeric_limits<float>::min())
@@ -983,9 +1098,10 @@ PHX_COMPUTE_API int32_t phx_compute_ml_dbscan(
         (x_imag == nullptr || out_centers_imag == nullptr || out_core_points_imag == nullptr)) {
       return PHX_COMPUTE_INVALID_ARGUMENT;
     }
-    if (!addressable(case_count * n_samples, n_features, sizeof(double)) ||
-        !addressable(case_count * cluster_capacity, n_features, sizeof(double)) ||
-        !addressable(case_count * core_capacity, n_features, sizeof(double))) {
+    if (n_samples > std::numeric_limits<int32_t>::max() ||
+        !addressable3(case_count, n_samples, n_features, sizeof(double)) ||
+        !addressable3(case_count, cluster_capacity, n_features, sizeof(double)) ||
+        !addressable3(case_count, core_capacity, n_features, sizeof(double))) {
       return PHX_COMPUTE_INDEX_RANGE_ERROR;
     }
     const double tiny = weight_is_f32 ? static_cast<double>(std::numeric_limits<float>::min())
@@ -1027,21 +1143,16 @@ PHX_COMPUTE_API int32_t phx_compute_ml_knn_top_k(
     if (cplx && (query_imag == nullptr || support_imag == nullptr)) {
       return PHX_COMPUTE_INVALID_ARGUMENT;
     }
-    if (!addressable(case_count * n_queries, n_features, sizeof(double)) ||
-        !addressable(case_count * n_support, n_features, sizeof(double)) ||
-        !addressable(case_count * n_queries, k, sizeof(double))) {
+    if (n_support > std::numeric_limits<int32_t>::max() ||
+        !addressable3(case_count, n_queries, n_features, sizeof(double)) ||
+        !addressable3(case_count, n_support, n_features, sizeof(double)) ||
+        !addressable3(case_count, n_queries, k, sizeof(double))) {
       return PHX_COMPUTE_INDEX_RANGE_ERROR;
     }
     const std::size_t qn = static_cast<std::size_t>(n_queries);
     const std::size_t sn = static_cast<std::size_t>(n_support);
     const std::size_t p = static_cast<std::size_t>(n_features);
     const std::size_t ku = static_cast<std::size_t>(k);
-
-    const auto worse = [](const std::pair<double, int32_t>& a,
-                          const std::pair<double, int32_t>& b) {
-      if (a.first != b.first) return a.first < b.first;
-      return a.second < b.second;
-    };
 
     std::vector<std::pair<double, int32_t>> heap;
     heap.reserve(ku + 1);
@@ -1116,17 +1227,17 @@ PHX_COMPUTE_API int32_t phx_compute_ml_knn_top_k(
               const std::size_t ju = static_cast<std::size_t>(j);
               const double d =
                   pair_distance(a_r, a_i, sr + ju * p, nullptr, p, false, metric, 0.0, 0.0);
+              const std::pair<double, int32_t> cand{d, j};
               if (heap.size() < ku) {
-                heap.emplace_back(d, j);
-                std::push_heap(heap.begin(), heap.end(), worse);
-              } else if (d < heap.front().first ||
-                         (d == heap.front().first && j < heap.front().second)) {
-                std::pop_heap(heap.begin(), heap.end(), worse);
-                heap.back() = {d, j};
-                std::push_heap(heap.begin(), heap.end(), worse);
+                heap.push_back(cand);
+                std::push_heap(heap.begin(), heap.end(), dist_index_less);
+              } else if (dist_index_less(cand, heap.front())) {
+                std::pop_heap(heap.begin(), heap.end(), dist_index_less);
+                heap.back() = cand;
+                std::push_heap(heap.begin(), heap.end(), dist_index_less);
               }
             }
-            std::sort(heap.begin(), heap.end(), worse);
+            std::sort(heap.begin(), heap.end(), dist_index_less);
           }
         } else {
           heap.clear();
@@ -1137,17 +1248,17 @@ PHX_COMPUTE_API int32_t phx_compute_ml_knn_top_k(
             const double d =
                 pair_distance(a_r, a_i, sr + ju * p, cplx ? (si + ju * p) : nullptr, p, cplx,
                               metric, q_norm, metric == PHX_ML_METRIC_COSINE ? sup_norms[ju] : 0.0);
+            const std::pair<double, int32_t> cand{d, j};
             if (heap.size() < ku) {
-              heap.emplace_back(d, j);
-              std::push_heap(heap.begin(), heap.end(), worse);
-            } else if (d < heap.front().first ||
-                       (d == heap.front().first && j < heap.front().second)) {
-              std::pop_heap(heap.begin(), heap.end(), worse);
-              heap.back() = {d, j};
-              std::push_heap(heap.begin(), heap.end(), worse);
+              heap.push_back(cand);
+              std::push_heap(heap.begin(), heap.end(), dist_index_less);
+            } else if (dist_index_less(cand, heap.front())) {
+              std::pop_heap(heap.begin(), heap.end(), dist_index_less);
+              heap.back() = cand;
+              std::push_heap(heap.begin(), heap.end(), dist_index_less);
             }
           }
-          std::sort(heap.begin(), heap.end(), worse);
+          std::sort(heap.begin(), heap.end(), dist_index_less);
         }
 
         // Pad with inactive indices (+inf) in ascending order if fewer than k active.
@@ -1199,10 +1310,11 @@ PHX_COMPUTE_API int32_t phx_compute_ml_radius_sum(
     if (v_cplx && ((n_support > 0 && values_imag == nullptr) || out_num_imag == nullptr)) {
       return PHX_COMPUTE_INVALID_ARGUMENT;
     }
-    if (!addressable(case_count * n_queries, n_features, sizeof(double)) ||
-        !addressable(case_count * n_queries, n_channels, sizeof(double)) ||
-        !addressable(case_count * n_support, n_features, sizeof(double)) ||
-        !addressable(case_count * n_support, n_channels, sizeof(double))) {
+    if (n_support > std::numeric_limits<int32_t>::max() ||
+        !addressable3(case_count, n_queries, n_features, sizeof(double)) ||
+        !addressable3(case_count, n_queries, n_channels, sizeof(double)) ||
+        !addressable3(case_count, n_support, n_features, sizeof(double)) ||
+        !addressable3(case_count, n_support, n_channels, sizeof(double))) {
       return PHX_COMPUTE_INDEX_RANGE_ERROR;
     }
 
@@ -1268,6 +1380,7 @@ PHX_COMPUTE_API int32_t phx_compute_ml_radius_sum(
         }
       }
 
+      std::vector<int32_t> hits;
       for (std::size_t i = 0; i < qn; ++i) {
         const double* a_r = qr + i * p;
         const double* a_i = q_cplx ? (qi + i * p) : nullptr;
@@ -1294,7 +1407,13 @@ PHX_COMPUTE_API int32_t phx_compute_ml_radius_sum(
             }
           }
           if (finite_q) {
-            tree.radius_query_metric(a_r, rad, metric, [&](int32_t j, double) { accumulate(j); });
+            hits.clear();
+            tree.radius_query_metric(a_r, rad, metric,
+                                     [&](int32_t j, double) { hits.push_back(j); });
+            std::sort(hits.begin(), hits.end());
+            for (int32_t j : hits) {
+              accumulate(j);
+            }
           }
         } else {
           const double q_norm =

@@ -250,6 +250,7 @@ _BSPLINE_REAL_START: dict[int, int] = {126: 6, 128: 9}
 
 def _decode(data: bytes | bytearray | memoryview) -> _File:
     from .._meshcore import NativeIgesDocument
+    from .._meshcore._cad_brep import NativeEntityInputError
 
     bulk_reals: dict[int, np.ndarray] = {}
     with NativeIgesDocument(memoryview(data), validate_graph=False) as doc:
@@ -276,7 +277,7 @@ def _decode(data: bytes | bytearray | memoryview) -> _File:
                     start_param=start_param,
                     param_count=0,
                 )
-            except ValueError:
+            except NativeEntityInputError:
                 continue
             des = extracted.de_pointers.tolist()
             offs = extracted.offsets.tolist()

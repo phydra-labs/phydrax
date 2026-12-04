@@ -7,8 +7,6 @@
 from __future__ import annotations
 
 import ctypes
-import sys
-import threading
 from collections.abc import Sequence
 from dataclasses import dataclass
 from fractions import Fraction
@@ -24,6 +22,7 @@ from ._runtime import (
     _I64,
     _load_library,
     _P,
+    _raise_for_call,
     meshcore_available,
     MeshcoreStatus,
     MeshcoreUnavailableError,
@@ -530,43 +529,28 @@ _SIGNATURES_MAP: dict[str, tuple[Any, tuple[Any, ...]]] = {
 
 register_signatures(_SIGNATURES_MAP)
 
-_SYMBOL_CACHE_LOCK = threading.Lock()
-_SYMBOL_CACHE: dict[tuple[str, str, str], Any] = {}
-
-
-def _is_available() -> bool:
-    package = sys.modules.get("phydrax._meshcore")
-    if package is not None:
-        override = getattr(package, "meshcore_available", None)
-        if callable(override) and override is not meshcore_available:
-            return bool(override())
-    return meshcore_available()
-
 
 def _resolve_symbol(name: str, /) -> Any:
-    if not _is_available():
+    if not meshcore_available():
         return None
     try:
         library = _load_library()
     except MeshcoreUnavailableError:
         return None
-    existing = library._functions.get(name)
-    if existing is not None:
-        return existing
-    cache_key = (str(library.path), library.build_hash, name)
-    with _SYMBOL_CACHE_LOCK:
-        if cache_key in _SYMBOL_CACHE:
-            return _SYMBOL_CACHE[cache_key]
-        restype, argtypes = _SIGNATURES_MAP[name]
-        try:
-            function = library._library[name]
-        except AttributeError:
-            function = None
-        if function is not None:
-            function.restype = restype
-            function.argtypes = argtypes
-        _SYMBOL_CACHE[cache_key] = function
-        return function
+    try:
+        return library[name]
+    except KeyError:
+        return None
+
+
+def _check_status_or_escalate(status: int, operation: str, /) -> bool:
+    """Return True on OK, False on documented domain escalation, else raise."""
+    if status == MeshcoreStatus.OK:
+        return True
+    if status in (MeshcoreStatus.RANGE_ERROR, MeshcoreStatus.UNRESOLVED):
+        return False
+    _raise_for_call(status, operation)
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -599,7 +583,7 @@ def metric2d_edge_lengths(
             _data_pointer(out),
         )
     )
-    if status != int(MeshcoreStatus.OK):
+    if not _check_status_or_escalate(status, "metric2d_edge_lengths"):
         return None
     return out
 
@@ -634,7 +618,7 @@ def metric2d_log_euclidean_mean(
             _data_pointer(out),
         )
     )
-    if status != int(MeshcoreStatus.OK):
+    if not _check_status_or_escalate(status, "metric2d_log_euclidean_mean"):
         return None
     return out[0] if squeeze else out
 
@@ -663,7 +647,7 @@ def metric2d_pullback(
             _data_pointer(spd),
         )
     )
-    if status != int(MeshcoreStatus.OK):
+    if not _check_status_or_escalate(status, "metric2d_pullback"):
         return None
     return out, spd.astype(np.bool_)
 
@@ -679,7 +663,7 @@ def metric2d_triangle_quality(
     if lens.shape[0] == 0:
         return out
     status = int(fn(lens.shape[0], _data_pointer(lens), _data_pointer(out)))
-    if status != int(MeshcoreStatus.OK):
+    if not _check_status_or_escalate(status, "metric2d_triangle_quality"):
         return None
     return out
 
@@ -720,7 +704,7 @@ def metric2d_locate(
             _data_pointer(out_loc),
         )
     )
-    if status != int(MeshcoreStatus.OK):
+    if not _check_status_or_escalate(status, "metric2d_locate"):
         return None
     return out_cells, out_weights, out_loc.astype(np.bool_)
 
@@ -774,7 +758,7 @@ def surface_physical_angle_flips(
             ctypes.addressof(out_flips),
         )
     )
-    if status != int(MeshcoreStatus.OK):
+    if not _check_status_or_escalate(status, "surface_physical_angle_flips"):
         return None
     return tris, int(out_flips.value)
 
@@ -861,7 +845,7 @@ def metric2d_adapt(
     )
     res = _MetricAdapt2DResult()
     status = int(fn(ctypes.addressof(req), ctypes.addressof(res)))
-    if status != int(MeshcoreStatus.OK):
+    if not _check_status_or_escalate(status, "metric2d_adapt"):
         return None
     vc = int(res.vertex_count)
     cc = int(res.cell_count)
@@ -896,7 +880,7 @@ def metric2d_adapt(
     res.ancestry_offsets = _data_pointer(aoff)
     res.ancestry_source_ids = _data_pointer(asrc)
     status2 = int(fn(ctypes.addressof(req), ctypes.addressof(res)))
-    if status2 != int(MeshcoreStatus.OK):
+    if not _check_status_or_escalate(status2, "metric2d_adapt"):
         return None
     return NativeMetricAdapt2DOutput(
         out_pts,
@@ -959,10 +943,13 @@ def mixed_close_templates(
             ctypes.addressof(steps),
         )
     )
-    if status == int(MeshcoreStatus.OK):
+    if status == MeshcoreStatus.OK:
         return True, chosen, int(steps.value)
-    if status == int(MeshcoreStatus.UNRESOLVED):
+    if status == MeshcoreStatus.UNRESOLVED:
         return False, chosen, int(steps.value)
+    if status == MeshcoreStatus.RANGE_ERROR:
+        return None
+    _raise_for_call(status, "mixed_close_templates")
     return None
 
 
@@ -1069,8 +1056,10 @@ def prism_layers_extended(
     )
     res = _PrismLayersExtResult()
     status = int(fn(ctypes.addressof(req), ctypes.addressof(res)))
-    if status not in (int(MeshcoreStatus.OK), int(MeshcoreStatus.UNRESOLVED)):
+    if status == MeshcoreStatus.RANGE_ERROR:
         return None
+    if status not in (MeshcoreStatus.OK, MeshcoreStatus.UNRESOLVED):
+        _raise_for_call(status, "prism_layers_extended")
     cols = int(res.column_count)
     out_pts = np.empty((h.shape[0] + 1, cols, 3), dtype=np.float64)
     cvert = np.empty((cols,), dtype=np.int32)
@@ -1088,8 +1077,10 @@ def prism_layers_extended(
     res.vertex_kind = _data_pointer(vkind)
     res.stats = _data_pointer(stats)
     status2 = int(fn(ctypes.addressof(req), ctypes.addressof(res)))
-    if status2 not in (int(MeshcoreStatus.OK), int(MeshcoreStatus.UNRESOLVED)):
+    if status2 == MeshcoreStatus.RANGE_ERROR:
         return None
+    if status2 not in (MeshcoreStatus.OK, MeshcoreStatus.UNRESOLVED):
+        _raise_for_call(status2, "prism_layers_extended")
     return NativePrismLayersExtOutput(
         status2, out_pts, cvert, disp, scale, active, vkind, stats
     )
@@ -1129,7 +1120,7 @@ def prism_certify_tri_collisions(
             ctypes.addressof(out_hits),
         )
     )
-    if status != int(MeshcoreStatus.OK):
+    if not _check_status_or_escalate(status, "prism_certify_tri_collisions"):
         return None
     return out_bad.astype(np.bool_), int(out_hits.value)
 
@@ -1238,7 +1229,7 @@ def overset_assemble_2d(
         _data_pointer(stats),
     )
     status = int(fn(ctypes.addressof(parts_s), ctypes.addressof(res_s)))
-    if status != int(MeshcoreStatus.OK):
+    if not _check_status_or_escalate(status, "overset_assemble_2d"):
         return None
     return NativeOversetOutput(
         vstat,
@@ -1353,7 +1344,7 @@ def overset_assemble_polyhedral(
         _data_pointer(stats),
     )
     status = int(fn(ctypes.addressof(parts_s), ctypes.addressof(res_s)))
-    if status != int(MeshcoreStatus.OK):
+    if not _check_status_or_escalate(status, "overset_assemble_polyhedral"):
         return None
     return NativeOversetOutput(
         vstat,
@@ -1447,7 +1438,7 @@ def clip_simplices_batch(
             _data_pointer(istatus),
         )
     )
-    if status != int(MeshcoreStatus.OK):
+    if not _check_status_or_escalate(status, "clip_simplices_batch"):
         return None
     return NativeSimplexClipBatch(
         vol_counts,
@@ -1523,7 +1514,7 @@ def _amr_cut_cell_common(
             ctypes.addressof(out),
         )
     )
-    if status != int(MeshcoreStatus.OK):
+    if not _check_status_or_escalate(status, symbol):
         return None
     ccnt = int(out.component_count)
     vcnt = int(out.vertex_count)
@@ -1606,7 +1597,7 @@ def _amr_cut_cell_common(
             ctypes.addressof(out),
         )
     )
-    if status2 != int(MeshcoreStatus.OK):
+    if not _check_status_or_escalate(status2, symbol):
         return None
     return NativeAmrCutCellOutput(
         float(out.full_measure),
@@ -1709,7 +1700,7 @@ def iga_uv_classify_polygon(
             _data_pointer(labels),
         )
     )
-    if status != int(MeshcoreStatus.OK):
+    if not _check_status_or_escalate(status, "iga_uv_classify_polygon"):
         return None
     return labels
 
@@ -1740,7 +1731,7 @@ def iga_uv_loops_intersect(
             ctypes.addressof(out),
         )
     )
-    if status != int(MeshcoreStatus.OK):
+    if not _check_status_or_escalate(status, "iga_uv_loops_intersect"):
         return None
     return bool(out.value)
 
@@ -1774,7 +1765,7 @@ def iga_uv_clip_polygons_box(
             ctypes.addressof(total),
         )
     )
-    if status != int(MeshcoreStatus.OK):
+    if not _check_status_or_escalate(status, "iga_uv_clip_polygons_box"):
         return None
     tot = int(total.value)
     out_verts = np.empty((tot, 2), dtype=np.float64)
@@ -1793,7 +1784,7 @@ def iga_uv_clip_polygons_box(
             ctypes.addressof(total),
         )
     )
-    if status2 != int(MeshcoreStatus.OK):
+    if not _check_status_or_escalate(status2, "iga_uv_clip_polygons_box"):
         return None
     return out_off, out_verts
 
@@ -1855,8 +1846,14 @@ def clip_tet_halfspaces_exact(
     /,
 ) -> NativeExactPlaneClipOutput | None:
     fn = _resolve_symbol("phx_mc_clip_tet_halfspaces_exact")
-    if fn is None or len(tet_vertices) != 4 or len(plane_normals) != len(plane_rhs):
+    if fn is None:
         return None
+    if len(tet_vertices) != 4:
+        raise ValueError(
+            "clip_tet_halfspaces_exact requires exactly 4 tetrahedron vertices."
+        )
+    if len(plane_normals) != len(plane_rhs):
+        raise ValueError("plane_normals and plane_rhs must have matching lengths.")
     tet_nums: list[int] = []
     tet_dens: list[int] = []
     for pt in tet_vertices:
@@ -1897,7 +1894,7 @@ def clip_tet_halfspaces_exact(
             ctypes.addressof(out),
         )
     )
-    if status != int(MeshcoreStatus.OK):
+    if not _check_status_or_escalate(status, "clip_tet_halfspaces_exact"):
         return None
     vc = int(out.vertex_count)
     fc = int(out.face_count)
@@ -1942,7 +1939,7 @@ def clip_tet_halfspaces_exact(
             ctypes.addressof(out),
         )
     )
-    if status2 != int(MeshcoreStatus.OK):
+    if not _check_status_or_escalate(status2, "clip_tet_halfspaces_exact"):
         return None
     return NativeExactPlaneClipOutput(
         _unpack_fraction_coords(cn, cd, vc, out_limbs), cf, am, fpi, foff, fv
@@ -1996,7 +1993,7 @@ def fracture_clip_cell_plane(
             0,
         )
     )
-    if status != int(MeshcoreStatus.OK):
+    if not _check_status_or_escalate(status, "fracture_clip_cell_plane"):
         return None
     vc = int(ovc.value)
     fc = int(ofc.value)
@@ -2035,7 +2032,7 @@ def fracture_clip_cell_plane(
             _data_pointer(out_fn),
         )
     )
-    if status2 != int(MeshcoreStatus.OK):
+    if not _check_status_or_escalate(status2, "fracture_clip_cell_plane"):
         return None
     return out_v, out_foff, out_fv, out_fn
 
@@ -2084,7 +2081,7 @@ def fracture_clip_voronoi_cells(
             ctypes.addressof(out),
         )
     )
-    if status != int(MeshcoreStatus.OK):
+    if not _check_status_or_escalate(status, "fracture_clip_voronoi_cells"):
         return None
     cc = int(out.cell_count)
     vc = int(out.vertex_count)
@@ -2123,7 +2120,7 @@ def fracture_clip_voronoi_cells(
             ctypes.addressof(out),
         )
     )
-    if status2 != int(MeshcoreStatus.OK):
+    if not _check_status_or_escalate(status2, "fracture_clip_voronoi_cells"):
         return None
     return NativeFractureVoronoiOutput(cvo, cfo, vv, fvo, fv, fnorm)
 
@@ -2184,7 +2181,7 @@ def fracture_coplanar_interfaces(
             0,
         )
     )
-    if status != int(MeshcoreStatus.OK):
+    if not _check_status_or_escalate(status, "fracture_coplanar_interfaces"):
         return None
     bc = int(bond_count.value)
     left = np.empty((bc,), dtype=np.int32)
@@ -2216,7 +2213,7 @@ def fracture_coplanar_interfaces(
             _data_pointer(bcent),
         )
     )
-    if status2 != int(MeshcoreStatus.OK):
+    if not _check_status_or_escalate(status2, "fracture_coplanar_interfaces"):
         return None
     return left, right, areas, normals, bcent
 
@@ -2326,7 +2323,7 @@ def mapped_locate_polynomial(
     )
     out = _MappedLocateOutput()
     status = int(fn(ctypes.addressof(req), ctypes.addressof(out)))
-    if status != int(MeshcoreStatus.OK):
+    if not _check_status_or_escalate(status, "mapped_locate_polynomial"):
         return None
     pc = int(out.pair_count)
     p_pts = np.empty((pc,), dtype=np.int64)
@@ -2355,7 +2352,7 @@ def mapped_locate_polynomial(
     out.pair_steps = _data_pointer(p_steps)
     out.pair_selected_rows = _data_pointer(p_srows)
     status2 = int(fn(ctypes.addressof(req), ctypes.addressof(out)))
-    if status2 != int(MeshcoreStatus.OK):
+    if not _check_status_or_escalate(status2, "mapped_locate_polynomial"):
         return None
     return NativeMappedLocateOutput(
         p_pts, p_cells, p_stat, p_ref, p_elo, p_ehi, p_res, p_cond, p_steps, p_srows
@@ -2398,7 +2395,7 @@ def mapped_eval_jacobians(
             _data_pointer(out),
         )
     )
-    if status != int(MeshcoreStatus.OK):
+    if not _check_status_or_escalate(status, "mapped_eval_jacobians"):
         return None
     return out
 
@@ -2475,7 +2472,7 @@ def implicit_octree_subdivide(
     )
     out = _ImplicitOctreeOutput()
     status = int(fn(ctypes.addressof(req), ctypes.addressof(out)))
-    if status != int(MeshcoreStatus.OK):
+    if not _check_status_or_escalate(status, "implicit_octree_subdivide"):
         return None
     lc = int(out.leaf_count)
     sc = int(out.surface_count)
@@ -2498,7 +2495,7 @@ def implicit_octree_subdivide(
     out.leaf_grad_upper = _data_pointer(ghi)
     out.surface_rows = _data_pointer(srows)
     status2 = int(fn(ctypes.addressof(req), ctypes.addressof(out)))
-    if status2 != int(MeshcoreStatus.OK):
+    if not _check_status_or_escalate(status2, "implicit_octree_subdivide"):
         return None
     return NativeImplicitOctreeOutput(
         levels,
@@ -2587,7 +2584,7 @@ def implicit_bisect_edges(
             _data_pointer(out_sgn),
         )
     )
-    if status != int(MeshcoreStatus.OK):
+    if not _check_status_or_escalate(status, "implicit_bisect_edges"):
         return None
     return out_pts, out_errs, out_iss, out_brk, out_sgn
 
@@ -2622,7 +2619,7 @@ def implicit_exact_ear_clip(
             ctypes.addressof(total),
         )
     )
-    if status != int(MeshcoreStatus.OK):
+    if not _check_status_or_escalate(status, "implicit_exact_ear_clip"):
         return None
     tot = int(total.value)
     tris = np.empty((tot, 3), dtype=np.int64)
@@ -2642,7 +2639,7 @@ def implicit_exact_ear_clip(
             ctypes.addressof(total),
         )
     )
-    if status2 != int(MeshcoreStatus.OK):
+    if not _check_status_or_escalate(status2, "implicit_exact_ear_clip"):
         return None
     return toff, tris, valid.astype(np.bool_)
 
@@ -2688,7 +2685,7 @@ def implicit_certify_triangles(
             _data_pointer(out_widest),
         )
     )
-    if status != int(MeshcoreStatus.OK):
+    if not _check_status_or_escalate(status, "implicit_certify_triangles"):
         return None
     return (
         None if out_cert is None else out_cert.astype(np.bool_),
@@ -2750,7 +2747,7 @@ def implicit_contour_cells(
             _data_pointer(out_iss),
         )
     )
-    if status != int(MeshcoreStatus.OK):
+    if not _check_status_or_escalate(status, "implicit_contour_cells"):
         return None
     return out_cnt, out_tris, out_iss
 

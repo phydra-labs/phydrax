@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <vector>
 
 #include "capi_guard.hpp"
 #include "floating_point_mode.hpp"
@@ -216,38 +217,68 @@ int32_t phx_mc_overset_assemble_polyhedral(const phx_mc_overset_poly_parts* part
       if (!std::isfinite(parts->vertices[k])) return PHX_MC_NONFINITE_INPUT;
       if (!phx::mc::coordinate_in_domain(parts->vertices[k])) return PHX_MC_RANGE_ERROR;
     }
+    std::vector<int32_t> face_min_v;
+    std::vector<int32_t> face_max_v;
     if (parts->total_face_count > 0) {
       if (parts->face_vertex_offsets[0] != 0) return PHX_MC_INVALID_ARGUMENT;
+      face_min_v.resize(static_cast<std::size_t>(parts->total_face_count));
+      face_max_v.resize(static_cast<std::size_t>(parts->total_face_count));
       for (int64_t f = 0; f < parts->total_face_count; ++f) {
-        if (parts->face_vertex_offsets[f + 1] - parts->face_vertex_offsets[f] < 3) {
+        const int64_t f0 = parts->face_vertex_offsets[f];
+        const int64_t f1 = parts->face_vertex_offsets[f + 1];
+        if (f1 < f0 || f1 - f0 < 3) {
           return PHX_MC_INVALID_INPUT;
         }
-      }
-      const int64_t fv_total = parts->face_vertex_offsets[parts->total_face_count];
-      for (int64_t k = 0; k < fv_total; ++k) {
-        if (parts->face_vertices[k] < 0 || parts->face_vertices[k] >= vertices) {
-          return PHX_MC_INVALID_INPUT;
+        int32_t vmin = std::numeric_limits<int32_t>::max();
+        int32_t vmax = std::numeric_limits<int32_t>::min();
+        for (int64_t k = f0; k < f1; ++k) {
+          const int32_t v = parts->face_vertices[k];
+          if (v < 0 || v >= vertices) {
+            return PHX_MC_INVALID_INPUT;
+          }
+          if (v < vmin) vmin = v;
+          if (v > vmax) vmax = v;
         }
+        face_min_v[static_cast<std::size_t>(f)] = vmin;
+        face_max_v[static_cast<std::size_t>(f)] = vmax;
       }
     }
     if (cells > 0) {
       if (parts->cell_face_offsets[0] != 0) return PHX_MC_INVALID_ARGUMENT;
-      for (int64_t c = 0; c < cells; ++c) {
-        if (parts->cell_face_offsets[c + 1] < parts->cell_face_offsets[c]) {
-          return PHX_MC_INVALID_ARGUMENT;
-        }
-      }
-      const int64_t cf_total = parts->cell_face_offsets[cells];
-      for (int64_t k = 0; k < cf_total; ++k) {
-        if (parts->cell_faces[k] < 0 || parts->cell_faces[k] >= parts->total_face_count) {
-          return PHX_MC_INVALID_INPUT;
+      for (int32_t p = 0; p < parts->part_count; ++p) {
+        const int64_t v_lo = parts->vertex_offsets[p];
+        const int64_t v_hi = parts->vertex_offsets[p + 1];
+        for (int64_t c = parts->cell_offsets[p]; c < parts->cell_offsets[p + 1]; ++c) {
+          const int64_t cf0 = parts->cell_face_offsets[c];
+          const int64_t cf1 = parts->cell_face_offsets[c + 1];
+          if (cf1 < cf0) {
+            return PHX_MC_INVALID_ARGUMENT;
+          }
+          for (int64_t k = cf0; k < cf1; ++k) {
+            const int32_t f = parts->cell_faces[k];
+            if (f < 0 || f >= parts->total_face_count) {
+              return PHX_MC_INVALID_INPUT;
+            }
+            const auto fu = static_cast<std::size_t>(f);
+            if (face_min_v[fu] < v_lo || face_max_v[fu] >= v_hi) {
+              return PHX_MC_INVALID_INPUT;
+            }
+          }
         }
       }
     }
-    for (int64_t e = 0; e < ext_faces; ++e) {
-      if (parts->ext_face_indices[e] < 0 || parts->ext_face_indices[e] >= parts->total_face_count ||
-          parts->ext_face_roles[e] > 2) {
-        return PHX_MC_INVALID_INPUT;
+    for (int32_t p = 0; p < parts->part_count; ++p) {
+      const int64_t v_lo = parts->vertex_offsets[p];
+      const int64_t v_hi = parts->vertex_offsets[p + 1];
+      for (int64_t e = parts->ext_face_offsets[p]; e < parts->ext_face_offsets[p + 1]; ++e) {
+        const int32_t f = parts->ext_face_indices[e];
+        if (f < 0 || f >= parts->total_face_count || parts->ext_face_roles[e] > 2) {
+          return PHX_MC_INVALID_INPUT;
+        }
+        const auto fu = static_cast<std::size_t>(f);
+        if (face_min_v[fu] < v_lo || face_max_v[fu] >= v_hi) {
+          return PHX_MC_INVALID_INPUT;
+        }
       }
     }
     phx::mc::overset::assemble_polyhedral(*parts, *result);

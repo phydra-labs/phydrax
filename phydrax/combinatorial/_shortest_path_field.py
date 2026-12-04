@@ -101,9 +101,10 @@ def _host_dijkstra(
     edge_ids = np.flatnonzero(valid)
     weight = costs[valid]
     base = np.min(offsets)
+    shifted_offsets = offsets - base
     rows = np.concatenate((source, np.full(sources.size, vertices, np.int32)))
     cols = np.concatenate((target, sources))
-    values = np.concatenate((weight, offsets - base))
+    values = np.concatenate((weight, shifted_offsets))
     # CSR construction sums duplicates; shortest paths require their minimum.
     keys, inverse = np.unique(
         rows.astype(np.int64) * (vertices + 1) + cols, return_inverse=True
@@ -114,16 +115,24 @@ def _host_dijkstra(
         (minimum, (keys // (vertices + 1), keys % (vertices + 1))),
         shape=(vertices + 1, vertices + 1),
     )
-    distance = (
-        np.asarray(dijkstra(graph, indices=vertices), dtype=np.float64)[:vertices] + base
+    shifted_distance = np.asarray(dijkstra(graph, indices=vertices), dtype=np.float64)[
+        :vertices
+    ]
+    distance = np.where(np.isfinite(shifted_distance), shifted_distance + base, np.inf)
+    eps = np.finfo(np.float64).eps
+    edge_finite = np.isfinite(shifted_distance[source]) & np.isfinite(
+        shifted_distance[target]
     )
-    tolerance = 64 * np.finfo(np.float64).eps * np.maximum(1.0, np.abs(distance[target]))
-    tight = np.isfinite(distance[source]) & (
-        np.abs(distance[source] + weight - distance[target]) <= tolerance
+    src_dist = np.where(edge_finite, shifted_distance[source], 0.0)
+    tgt_dist = np.where(edge_finite, shifted_distance[target], 0.0)
+    edge_scale = np.maximum(np.maximum(1.0, src_dist), np.maximum(weight, tgt_dist))
+    tight = edge_finite & (
+        np.abs(src_dist + weight - tgt_dist) <= 64.0 * eps * edge_scale
     )
-    roots = np.abs(offsets - distance[sources]) <= 64 * np.finfo(
-        np.float64
-    ).eps * np.maximum(1.0, np.abs(offsets))
+    root_finite = np.isfinite(shifted_distance[sources])
+    root_dist = np.where(root_finite, shifted_distance[sources], 0.0)
+    root_scale = np.maximum(1.0, np.maximum(shifted_offsets, root_dist))
+    roots = root_finite & (np.abs(shifted_offsets - root_dist) <= 64.0 * eps * root_scale)
     tight_rows = np.concatenate(
         (source[tight], np.full(np.count_nonzero(roots), vertices, np.int32))
     )

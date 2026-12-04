@@ -19,8 +19,8 @@ from ._runtime import (
     _P,
     _raise_for_call,
     compute_available,
-    ComputeLibrary,
     ComputeStatus,
+    ComputeUnavailableError,
     register_signatures,
 )
 
@@ -97,28 +97,14 @@ _COLORING_SIGNATURES: dict[str, tuple[Any, tuple[Any, ...]]] = {
 register_signatures(_COLORING_SIGNATURES)
 
 
-def _fn(library: ComputeLibrary, name: str, /) -> Any:
-    """Resolve a coloring C ABI symbol, lazily binding if loaded before import."""
-    functions: Any = library._functions
-    existing = functions.get(name)
-    if existing is not None:
-        return existing
-    restype, argtypes = _COLORING_SIGNATURES[name]
-    function: Any = library._library[name]
-    function.restype = restype
-    function.argtypes = argtypes
-    functions[name] = function
-    return function
-
-
 def coloring_compute_available() -> bool:
     """Whether the native compute library is loaded and exports the coloring ABI."""
     if not compute_available():
         return False
     library = _load_library()
     try:
-        _fn(library, "phx_compute_color_distance2_bipartite")
-    except AttributeError:
+        _ = library["phx_compute_color_distance2_bipartite"]
+    except ComputeUnavailableError:
         return False
     return True
 
@@ -140,7 +126,7 @@ def color_distance2_bipartite(
     out_colors = np.empty((num_vertices,), dtype=np.int32)
     out_num_colors = _I32(0)
     status = ComputeStatus(
-        _fn(library, "phx_compute_color_distance2_bipartite")(
+        library["phx_compute_color_distance2_bipartite"](
             num_vertices,
             num_groups,
             groups_c.size,
@@ -170,7 +156,7 @@ def validate_ordinary_coloring(
     colors_c = np.ascontiguousarray(colors, dtype=np.int32)
     out_valid = _I32(0)
     status = ComputeStatus(
-        _fn(library, "phx_compute_validate_ordinary_coloring")(
+        library["phx_compute_validate_ordinary_coloring"](
             num_vertices,
             num_groups,
             groups_c.size,
@@ -210,7 +196,7 @@ def validate_symmetric_coloring(
     gelems_c = np.ascontiguousarray(gather_elements, dtype=np.int32)
     out_error = _I32(0)
     status = ComputeStatus(
-        _fn(library, "phx_compute_validate_symmetric_coloring")(
+        library["phx_compute_validate_symmetric_coloring"](
             num_vertices,
             rows_c.size,
             _ptr(rows_c),
@@ -248,7 +234,7 @@ def color_symmetric_star(
     out_gather_elements = np.empty((nnz,), dtype=np.int32)
     out_num_colors = _I32(0)
     status = ComputeStatus(
-        _fn(library, "phx_compute_color_symmetric_star")(
+        library["phx_compute_color_symmetric_star"](
             num_vertices,
             nnz,
             _ptr(rows_c),
@@ -284,7 +270,7 @@ def color_hypergraph_natural(
     out_colors = np.empty((num_items,), dtype=np.int32)
     out_num_colors = _I32(0)
     status = ComputeStatus(
-        _fn(library, "phx_compute_color_hypergraph_natural")(
+        library["phx_compute_color_hypergraph_natural"](
             num_items,
             num_resources,
             _ptr(offsets_c),
@@ -308,7 +294,7 @@ def hex_checkerboard_parity(
     hex_count = hex_c.shape[0]
     out_u8 = np.empty((hex_count,), dtype=np.uint8)
     status = ComputeStatus(
-        _fn(library, "phx_compute_hex_checkerboard_parity")(
+        library["phx_compute_hex_checkerboard_parity"](
             hex_count,
             _ptr(hex_c),
             _ptr(out_u8),
@@ -339,7 +325,7 @@ def color_hypergraph_degree(
     out_offsets = np.empty((num_items + 1,), dtype=np.int64)
     out_num_colors = _I32(0)
     status = ComputeStatus(
-        _fn(library, "phx_compute_color_hypergraph_degree")(
+        library["phx_compute_color_hypergraph_degree"](
             num_items,
             num_resources,
             _ptr(offsets_c),
@@ -382,7 +368,7 @@ def color_incremental_markers(
     out_colors = np.empty((ids_c.size,), dtype=np.int32)
     out_feasible = _I32(0)
     status = ComputeStatus(
-        _fn(library, "phx_compute_color_incremental_markers")(
+        library["phx_compute_color_incremental_markers"](
             ids_c.size,
             _ptr(ids_c),
             _ptr(colors_c),
@@ -422,7 +408,7 @@ def color_periodic_seams(
     base_c = np.ascontiguousarray(base_colors, dtype=np.int32)
     out_colors = np.empty(grid_shape, dtype=np.int32)
     status = ComputeStatus(
-        _fn(library, "phx_compute_color_periodic_seams")(
+        library["phx_compute_color_periodic_seams"](
             len(grid_shape),
             _ptr(shape_c),
             _ptr(periodic_c),
@@ -453,7 +439,7 @@ def color_directed_pairs(
     out_num_phases = _I64(0)
     out_unique_count = _I64(0)
     status = ComputeStatus(
-        _fn(library, "phx_compute_color_directed_pairs")(
+        library["phx_compute_color_directed_pairs"](
             n,
             _ptr(src_c),
             _ptr(dst_c),

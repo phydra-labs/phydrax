@@ -252,6 +252,14 @@ void test_exact_tet_halfspaces() {
     }
   }
   PHX_CHECK(std::fabs(vol6 / 6.0 - 5.0 / 48.0) < 1e-12);
+
+  // C3 regression: zero denominator in exact tet/halfspace input must be refused cleanly.
+  std::vector<uint8_t> bad_tet_d = tet_d;
+  pack_i64_le(0, bad_tet_d.data(), limbs);
+  phx_mc_exact_plane_clip_output bad_out{};
+  PHX_CHECK(phx_mc_clip_tet_halfspaces_exact(tet_n.data(), bad_tet_d.data(), limbs, 6, pnn.data(),
+                                             pnd.data(), prn.data(), prd.data(),
+                                             &bad_out) == PHX_MC_INVALID_INPUT);
 }
 
 void test_fracture_voronoi_and_interfaces() {
@@ -307,6 +315,31 @@ void test_fracture_voronoi_and_interfaces() {
   PHX_CHECK(std::fabs(norm_b[0] - 1.0) < 1e-12);
   PHX_CHECK(std::fabs(cent_b[0] - 0.5) < 1e-12 && std::fabs(cent_b[1] - 0.5) < 1e-12 &&
             std::fabs(cent_b[2] - 0.5) < 1e-12);
+
+  // C3 regression guards: null fill pointers, non-monotonic offsets, zero normal, OOB
+  // face_vertices.
+  PHX_CHECK(phx_mc_fracture_coplanar_interfaces(2, cvo.data(), vv.data(), cfo.data(), fvo.data(),
+                                                fv.data(), fn.data(), centroids, 1e-6, 1e-6, 1e-12,
+                                                1, &bond_count, &left_b, nullptr, &area_b, norm_b,
+                                                cent_b) == PHX_MC_INVALID_ARGUMENT);
+  std::vector<int64_t> bad_cvo = cvo;
+  bad_cvo[2] = 0;
+  PHX_CHECK(phx_mc_fracture_coplanar_interfaces(2, bad_cvo.data(), vv.data(), cfo.data(),
+                                                fvo.data(), fv.data(), fn.data(), centroids, 1e-6,
+                                                1e-6, 1e-12, 0, &bond_count, nullptr, nullptr,
+                                                nullptr, nullptr, nullptr) == PHX_MC_INVALID_INPUT);
+  std::vector<double> bad_fn = fn;
+  bad_fn[0] = bad_fn[1] = bad_fn[2] = 0.0;
+  PHX_CHECK(phx_mc_fracture_coplanar_interfaces(2, cvo.data(), vv.data(), cfo.data(), fvo.data(),
+                                                fv.data(), bad_fn.data(), centroids, 1e-6, 1e-6,
+                                                1e-12, 0, &bond_count, nullptr, nullptr, nullptr,
+                                                nullptr, nullptr) == PHX_MC_INVALID_INPUT);
+  std::vector<int32_t> bad_fv = fv;
+  bad_fv[0] = 9999;
+  PHX_CHECK(phx_mc_fracture_coplanar_interfaces(2, cvo.data(), vv.data(), cfo.data(), fvo.data(),
+                                                bad_fv.data(), fn.data(), centroids, 1e-6, 1e-6,
+                                                1e-12, 0, &bond_count, nullptr, nullptr, nullptr,
+                                                nullptr, nullptr) == PHX_MC_INVALID_INPUT);
 }
 
 }  // namespace

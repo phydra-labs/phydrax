@@ -7,6 +7,7 @@
 // checked affine group closure / Wyckoff stabilizer & cosets.
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 #include "check.hpp"
@@ -148,6 +149,118 @@ void test_affine_closure_and_wyckoff() {
   PHX_CHECK(coset_cnt == 2);
 }
 
+void test_audit_regressions_crystal() {
+  // H6: SI-unit lattice (3e-10 m) must pass scale-invariant is_pd_3x3 in Niggli reduction.
+  {
+    const double si_cell[9] = {3.0e-10, 0.0, 0.0, 3.0e-10, 3.0e-10, 0.0, 0.0, 0.0, 3.0e-10};
+    int64_t tr[9] = {}, det = 0;
+    double vec[9] = {}, met[9] = {}, eps = 0.0;
+    int32_t iters = 0;
+    uint8_t cond = 0, red = 0;
+    PHX_CHECK(phx_compute_crystal_niggli_reduce(si_cell, 1e-5, 1000, tr, vec, met, &iters, &eps,
+                                                &det, &cond, &red) == PHX_COMPUTE_OK);
+    PHX_CHECK(red == 1 && cond == 1 && (det == 1 || det == -1));
+    PHX_CHECK_NEAR(met[0], 9.0e-20, 1e-30);
+  }
+
+  // H7: Negative / NaN threshold refused; skewed 60-degree cell finds exact shortest periodic
+  // image.
+  {
+    const double s3 = std::sqrt(3.0) * 0.5;
+    const double hex60[9] = {1.0, 0.0, 0.0, 0.5, s3, 0.0, 0.0, 0.0, 1.0};
+    const double left[3] = {0.0, 0.0, 0.0};
+    const double right[3] = {0.45, 0.45, 0.0};
+    const int64_t sp[1] = {6};
+    const double shift[3] = {0.0, 0.0, 0.0};
+    uint8_t feasible = 0, unique = 0;
+    int64_t mapping[1] = {};
+    double disp[3] = {};
+
+    // Negative and NaN thresholds refused.
+    PHX_CHECK(phx_compute_crystal_match_threshold(1, hex60, left, sp, right, sp, shift, -0.5,
+                                                  &feasible, &unique, mapping,
+                                                  disp) == PHX_COMPUTE_INVALID_ARGUMENT);
+    PHX_CHECK(phx_compute_crystal_match_threshold(
+                  1, hex60, left, sp, right, sp, shift, std::numeric_limits<double>::quiet_NaN(),
+                  &feasible, &unique, mapping, disp) == PHX_COMPUTE_INVALID_ARGUMENT);
+
+    // True shortest image for d_frac=(0.45, 0.45, 0) in 60-deg cell is (-0.55, 0.45, 0):
+    // cart = (-0.55 + 0.225, 0.45*s3, 0) = (-0.325, 0.3897114, 0), norm = sqrt(0.2575) ~= 0.5074.
+    // Naive [-0.5, 0.5] gives norm = sqrt(0.6075) ~= 0.7794 > 0.6!
+    PHX_CHECK(phx_compute_crystal_match_threshold(1, hex60, left, sp, right, sp, shift, 0.6,
+                                                  &feasible, &unique, mapping,
+                                                  disp) == PHX_COMPUTE_OK);
+    PHX_CHECK(feasible == 1 && unique == 1 && mapping[0] == 0);
+    const double dist = std::sqrt(disp[0] * disp[0] + disp[1] * disp[1] + disp[2] * disp[2]);
+    PHX_CHECK_NEAR(dist, std::sqrt(0.2575), 1e-12);
+  }
+
+  // M: enumerate_bases refuses zero-length / non-finite right_vectors.
+  {
+    const double cubic[9] = {2.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 2.0};
+    const double zero_r[9] = {2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0};
+    const double nan_r[9] = {std::numeric_limits<double>::quiet_NaN(), 0, 0, 0, 2, 0, 0, 0, 2};
+    int64_t mats[9] = {}, found = 0, lv = 0, chk = 0;
+    double res[1] = {};
+    uint32_t mask = 0;
+    PHX_CHECK(phx_compute_crystal_enumerate_bases(cubic, zero_r, 1e-3, 100, 100, 1, mats, res,
+                                                  &found, &lv, &chk,
+                                                  &mask) == PHX_COMPUTE_DEGENERATE_INPUT);
+    PHX_CHECK(phx_compute_crystal_enumerate_bases(cubic, nan_r, 1e-3, 100, 100, 1, mats, res,
+                                                  &found, &lv, &chk,
+                                                  &mask) == PHX_COMPUTE_NONFINITE_INPUT);
+  }
+
+  // C8: Symmetric target stereocenter refusal + OOB / null checks in correspond, kekule, ring.
+  {
+    // 5-node star graph: center 0 bonded to leaves 1,2,3,4.
+    const int64_t labels[5] = {6, 1, 2, 3, 4};
+    const int32_t off[6] = {0, 4, 5, 6, 7, 8};
+    const int32_t nb[8] = {1, 2, 3, 4, 0, 0, 0, 0};
+    const int32_t el[8] = {1, 1, 1, 1, 1, 1, 1, 1};
+    const int32_t tet_c[1] = {0};
+    const int32_t tet_s[1] = {1};
+
+    phx_crystal_graph_view src{};
+    src.n_nodes = 5;
+    src.label_width = 1;
+    src.node_labels = labels;
+    src.adj_offsets = off;
+    src.adj_neighbors = nb;
+    src.adj_edge_labels = el;
+
+    phx_crystal_graph_view tgt = src;
+    tgt.n_tetrahedral = 1;
+    tgt.tet_centers = tet_c;
+    tgt.tet_signs = tet_s;
+
+    int32_t maps[5] = {}, nmaps = 0, st = -1;
+    int64_t vis = 0;
+    PHX_CHECK(phx_compute_crystal_correspond(&src, &tgt, -1, -1, 0, 1, 100, maps, &nmaps, &st,
+                                             &vis) == PHX_COMPUTE_OK);
+    PHX_CHECK(st == 1 && nmaps == 0);  // target has a stereocenter source lacks -> incompatible!
+
+    // Null adj_offsets in graph view rejected.
+    phx_crystal_graph_view bad = src;
+    bad.adj_offsets = nullptr;
+    PHX_CHECK(phx_compute_crystal_correspond(&bad, &src, -1, -1, 0, 1, 100, maps, &nmaps, &st,
+                                             &vis) == PHX_COMPUTE_INVALID_ARGUMENT);
+
+    // OOB atom in kekule_match and ring_through rejected.
+    const int32_t bu[1] = {0}, bv[1] = {9}, bo[1] = {4}, req[1] = {0};
+    const uint8_t flex[2] = {1, 1};
+    uint8_t doubled[1] = {};
+    int32_t kst = 0;
+    PHX_CHECK(phx_compute_crystal_kekule_match(2, 1, bu, bv, bo, 1, req, flex, 10, doubled, &kst) ==
+              PHX_COMPUTE_INDEX_RANGE_ERROR);
+
+    const int32_t bad_path[2] = {0, 99};
+    int32_t rsize = 0;
+    PHX_CHECK(phx_compute_crystal_ring_through(5, off, nb, 2, bad_path, 5, &rsize) ==
+              PHX_COMPUTE_INDEX_RANGE_ERROR);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -155,5 +268,6 @@ int main() {
   test_bases_and_match_threshold();
   test_wl_vf2_kekule_ring();
   test_affine_closure_and_wyckoff();
+  test_audit_regressions_crystal();
   return phx::compute::test::finish("test_domain_crystal");
 }

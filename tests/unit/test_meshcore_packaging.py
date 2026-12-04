@@ -78,10 +78,23 @@ def test_meshcore_sdist_contains_standalone_build_inputs_and_licenses(
         for name in (
             "pyproject.toml",
             "CMakeLists.txt",
+            "cmake/phx_mc_wave2_geom.cmake",
+            "cmake/phx_mc_wave2_io.cmake",
+            "cmake/phx_mc_wave2_mesh.cmake",
             "include/phydrax_meshcore.h",
+            "include/phx_algebraic_cert.h",
+            "include/phx_tspline.h",
+            "include/phx_mesh_wave2.h",
+            "include/phx_mesh_io.h",
             "src/predicates.cpp",
+            "src/algebraic_cert.cpp",
+            "src/exact_integer_snf.cpp",
+            "src/tspline_core.cpp",
+            "src/cut_clip.cpp",
+            "src/mesh_io_gmsh.cpp",
             "tests/test_predicates.cpp",
             "python/phydrax_meshcore/__init__.py",
+            "python/phydrax_meshcore/py.typed",
         ):
             assert archive.getmember(prefix + name).isfile()
 
@@ -120,6 +133,8 @@ def test_meshcore_wheel_from_extracted_sdist(
             and name.endswith((".so", ".dylib", ".dll"))
             for name in members
         )
+        assert "phydrax_meshcore/__init__.py" in members
+        assert "phydrax_meshcore/py.typed" in members
         [metadata] = [name for name in members if name.endswith(".dist-info/METADATA")]
         prefix = metadata.removesuffix("METADATA")
         assert_license_metadata(archive.read(metadata))
@@ -129,6 +144,7 @@ def test_meshcore_wheel_from_extracted_sdist(
                 archive.read(prefix + "RECORD").decode().splitlines()
             )
         )
+        assert "phydrax_meshcore/py.typed" in record
         for name in LICENSE_FILES:
             member = prefix + "licenses/" + name
             data = archive.read(member)

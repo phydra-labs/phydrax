@@ -100,6 +100,35 @@ void test_snf_basic_and_replay() {
   PHX_CHECK(diag2 == diag && left2 == left && right2 == right);
   PHX_CHECK(left_inv2 == left_inv && right_inv2 == right_inv);
 
+  // Replay recorded trace with record_trace=1 must charge retain_trace only once.
+  {
+    int64_t tcount_replay = 0;
+    std::vector<int32_t> tmeta_replay(64 * 3, 0);
+    std::vector<uint8_t> tfac_replay(64 * wb, 0);
+    phx_mc_snf_work_stats stats_rec{};
+    const int32_t st_rec = phx_mc_exact_integer_snf(
+        rows, cols, 4, a_bytes.data(), 1, 1, 1, trace_count, trace_meta.data(),
+        trace_factors.data(), &limits, diag2.data(), left2.data(), right2.data(), left_inv2.data(),
+        right_inv2.data(), &rank2, 64, &tcount_replay, tmeta_replay.data(), tfac_replay.data(),
+        &stats_rec);
+    PHX_CHECK(st_rec == PHX_MC_OK);
+    PHX_CHECK(tcount_replay == trace_count);
+    PHX_CHECK(stats_rec.trace_entries == 4 * trace_count);
+    PHX_CHECK(stats_rec.trace_entries == stats2.trace_entries);
+  }
+
+  // Negative work_limits must be rejected with PHX_MC_INVALID_ARGUMENT.
+  {
+    phx_mc_snf_work_limits bad_limits{-1, 1000, 16, 0, 0, 0, 0};
+    PHX_CHECK(phx_mc_exact_integer_snf(rows, cols, 4, a_bytes.data(), 0, 0, 0, -1, nullptr, nullptr,
+                                       &bad_limits, diag2.data(), left2.data(), right2.data(),
+                                       nullptr, nullptr, &rank2, 0, nullptr, nullptr, nullptr,
+                                       nullptr) == PHX_MC_INVALID_ARGUMENT);
+    PHX_CHECK(phx_mc_exact_integer_matmul(rows, rows, cols, 4, left.data(), a_bytes.data(),
+                                          &bad_limits, ua.data(),
+                                          nullptr) == PHX_MC_INVALID_ARGUMENT);
+  }
+
   // Empty replay on non-Smith input must fail with PHX_MC_INVALID_INPUT.
   const int32_t st_bad = phx_mc_exact_integer_snf(
       rows, cols, 4, a_bytes.data(), 0, 0, 0, 0, nullptr, nullptr, nullptr, diag2.data(),

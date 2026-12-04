@@ -293,14 +293,15 @@ def prepare_finite_group_irrep(
                     )
                 target = matrix_table[target_index]
                 phase = np.trace(product @ target.conj().T) / irrep_plan.irrep_dimension
-                if abs(phase) <= irrep_plan.tolerance:
+                phase_abs = float(abs(phase))
+                if not (phase_abs > irrep_plan.tolerance):
                     raise ValueError(
                         "Projective product has an indeterminate cocycle phase."
                     )
-                phase /= abs(phase)
+                maximum_modulus_error = max(maximum_modulus_error, abs(phase_abs - 1.0))
+                phase /= phase_abs
                 residual = float(np.linalg.norm(product - phase * target))
                 maximum_residual = max(maximum_residual, residual)
-                maximum_modulus_error = max(maximum_modulus_error, abs(abs(phase) - 1.0))
                 cocycle[left, right] = phase
                 if not irrep_plan.projective and (
                     residual > irrep_plan.tolerance

@@ -134,12 +134,19 @@ int32_t vtk_parse_ascii_array(const char* data, int64_t length, int64_t start_of
         return parse_unsigned_int(b, e, static_cast<uint64_t*>(out_buffer)[parsed]);
       case PHX_MC_IO_DTYPE_FLOAT32: {
         double v = 0.0;
-        if (!parse_ascii_real_token(b, e, v)) return false;
-        static_cast<float*>(out_buffer)[parsed] = static_cast<float>(v);
+        if (!parse_ascii_real_token(b, e, v) || !std::isfinite(v)) return false;
+        if (std::fabs(v) > static_cast<double>(std::numeric_limits<float>::max())) return false;
+        const float vf = static_cast<float>(v);
+        if (!std::isfinite(vf)) return false;
+        static_cast<float*>(out_buffer)[parsed] = vf;
         return true;
       }
-      case PHX_MC_IO_DTYPE_FLOAT64:
-        return parse_ascii_real_token(b, e, static_cast<double*>(out_buffer)[parsed]);
+      case PHX_MC_IO_DTYPE_FLOAT64: {
+        double v = 0.0;
+        if (!parse_ascii_real_token(b, e, v) || !std::isfinite(v)) return false;
+        static_cast<double*>(out_buffer)[parsed] = v;
+        return true;
+      }
       default:
         return false;
     }
@@ -182,6 +189,8 @@ int32_t vtk_parse_ascii_array(const char* data, int64_t length, int64_t start_of
 int32_t vtk_format_ascii_array(int64_t count, int32_t dtype_code, const void* in_buffer,
                                std::string& out) {
   if (count < 0 || (count > 0 && in_buffer == nullptr)) return PHX_MC_INVALID_ARGUMENT;
+  const GradualNearestScope fp_mode;
+  if (!fp_mode.established()) return PHX_MC_INTERNAL_ERROR;
   out.clear();
   out.reserve(static_cast<std::size_t>(count) * 12U + 2U);
   for (int64_t i = 0; i < count; ++i) {
@@ -237,8 +246,13 @@ bool vtk_decode_polyhedron_streams(int64_t cell_count, const int64_t* stream_off
   if (stream_offsets[0] != 0) {
     return set_vtk_err(out, "Polyhedron stream offsets must start at zero.");
   }
+  for (int64_t c = 0; c < cell_count; ++c) {
+    if (stream_offsets[c + 1] < stream_offsets[c]) {
+      return set_vtk_err(out, "Polyhedron stream offsets must be nondecreasing.");
+    }
+  }
   const int64_t total_stream = stream_offsets[cell_count];
-  if (total_stream < 0 || (total_stream > 0 && stream_data == nullptr)) {
+  if (total_stream > 0 && stream_data == nullptr) {
     return set_vtk_err(out, "Invalid polyhedron stream length.");
   }
 
@@ -319,22 +333,29 @@ int32_t vtk_encode_polyhedron_streams(int64_t cell_count, const int64_t* cell_fa
     return PHX_MC_INVALID_ARGUMENT;
   }
   if (cell_face_offsets[0] != 0 || face_vertex_offsets[0] != 0) return PHX_MC_INVALID_INPUT;
+  for (int64_t c = 0; c < cell_count; ++c) {
+    if (cell_face_offsets[c + 1] < cell_face_offsets[c]) return PHX_MC_INVALID_INPUT;
+  }
   const int64_t total_faces = cell_face_offsets[cell_count];
-  if (total_faces < 0) return PHX_MC_INVALID_INPUT;
+  for (int64_t f = 0; f < total_faces; ++f) {
+    if (face_vertex_offsets[f + 1] < face_vertex_offsets[f]) return PHX_MC_INVALID_INPUT;
+  }
   const int64_t total_fv = face_vertex_offsets[total_faces];
-  if (total_fv < 0 || (total_fv > 0 && face_vertices == nullptr)) return PHX_MC_INVALID_ARGUMENT;
+  if (total_fv > 0 && face_vertices == nullptr) return PHX_MC_INVALID_ARGUMENT;
 
   int64_t needed = 0;
   for (int64_t c = 0; c < cell_count; ++c) {
     const int64_t fb = cell_face_offsets[c];
     const int64_t fe = cell_face_offsets[c + 1];
-    if (fe < fb) return PHX_MC_INVALID_INPUT;
     int64_t cell_len = 1;  // n_faces
     for (int64_t f = fb; f < fe; ++f) {
       const int64_t vb = face_vertex_offsets[f];
       const int64_t ve = face_vertex_offsets[f + 1];
-      if (ve < vb) return PHX_MC_INVALID_INPUT;
-      cell_len += 1 + (ve - vb);
+      int64_t face_len = 0;
+      if (!checked_add_i64(1, ve - vb, face_len) ||
+          !checked_add_i64(cell_len, face_len, cell_len)) {
+        return PHX_MC_INDEX_RANGE_ERROR;
+      }
     }
     if (!checked_add_i64(needed, cell_len, needed)) return PHX_MC_INDEX_RANGE_ERROR;
   }

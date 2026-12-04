@@ -539,18 +539,37 @@ phx::cuda::Registry<PrecondEntry>& registry() {
 struct PhaseLease {
   std::shared_ptr<PrecondEntry> entry;
   std::unique_lock<std::mutex> lock;
+  uint32_t fp[2] = {0, 0};
+  int64_t token_count = 1;
   int32_t id = 0;
   int device = -1;
+  bool in_registry = false;
 };
 
-ffi::Error write_scalar(cudaStream_t stream, ffi::ResultBuffer<ffi::S32>& output, int32_t value) {
-  if (output->element_count() != 1) {
-    return ffi::Error::InvalidArgument("cuSPARSE precond scalar result must have one element");
+struct ScalarWrite {
+  ffi::ResultBuffer<ffi::S32>* output;
+  int32_t value;
+};
+
+template <size_t N>
+ffi::Error write_scalars(cudaStream_t stream, std::array<ScalarWrite, N> writes) {
+  for (const auto& w : writes) {
+    if ((*w.output)->element_count() != 1) {
+      return ffi::Error::InvalidArgument("cuSPARSE precond scalar result must have one element");
+    }
   }
-  PHX_CUDA_CHECK(
-      cudaMemcpyAsync(output->typed_data(), &value, sizeof(value), cudaMemcpyHostToDevice, stream));
+  std::array<int32_t, N> host_values{};
+  for (size_t i = 0; i < N; ++i) {
+    host_values[i] = writes[i].value;
+    PHX_CUDA_CHECK(cudaMemcpyAsync((*writes[i].output)->typed_data(), &host_values[i],
+                                   sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+  }
   PHX_CUDA_CHECK(cudaStreamSynchronize(stream));
   return ffi::Error::Success();
+}
+
+ffi::Error write_scalar(cudaStream_t stream, ffi::ResultBuffer<ffi::S32>& output, int32_t value) {
+  return write_scalars(stream, std::array<ScalarWrite, 1>{{{&output, value}}});
 }
 
 void drain_on_failure(PrecondEntry* e, cudaStream_t stream) noexcept {
@@ -645,13 +664,17 @@ ffi::Error ensure_spsv_plan(PrecondEntry* e, cudaStream_t stream, int sweep_idx,
 }
 
 template <ffi::DataType T>
-ffi::Error begin_phase(cudaStream_t stream, ffi::Buffer<ffi::S32>& token, const Options& options,
+ffi::Error begin_phase(cudaStream_t stream, ffi::Buffer<ffi::S32>& token,
+                       ffi::Buffer<ffi::U32>& fingerprint, const Options& options,
                        PhaseLease* lease) {
   if (auto err = options.validate(); err.failure()) return err;
   PHX_CUDA_CHECK(cudaGetDevice(&lease->device));
   const int64_t count = static_cast<int64_t>(token.element_count());
   if (count < 1) {
     return ffi::Error::InvalidArgument("cuSPARSE precond token must not be empty");
+  }
+  if (fingerprint.element_count() != 2) {
+    return ffi::Error::InvalidArgument("cuSPARSE precond CSR structure size mismatch");
   }
   size_t token_bytes = 0;
   if (!checked_mul_bytes(count, sizeof(int32_t), &token_bytes)) {
@@ -662,6 +685,8 @@ ffi::Error begin_phase(cudaStream_t stream, ffi::Buffer<ffi::S32>& token, const 
   int32_t* ids = count == 1 ? &single_id : batch_ids.data();
   PHX_CUDA_CHECK(
       cudaMemcpyAsync(ids, token.typed_data(), token_bytes, cudaMemcpyDeviceToHost, stream));
+  PHX_CUDA_CHECK(cudaMemcpyAsync(lease->fp, fingerprint.typed_data(), sizeof(lease->fp),
+                                 cudaMemcpyDeviceToHost, stream));
   PHX_CUDA_CHECK(cudaStreamSynchronize(stream));
   for (int64_t i = 1; i < count; ++i) {
     if (ids[i] != ids[0]) {
@@ -669,7 +694,9 @@ ffi::Error begin_phase(cudaStream_t stream, ffi::Buffer<ffi::S32>& token, const 
           "cuSPARSE precond batched token ids differ; analyze one block-diagonal batch instead");
     }
   }
+  lease->token_count = count;
   lease->id = ids[0];
+  lease->in_registry = false;
   auto& r = registry();
   const int owner_device = r.find_device(options.partition, lease->id);
   if (owner_device >= 0 && owner_device != lease->device) {
@@ -701,12 +728,13 @@ ffi::Error begin_phase(cudaStream_t stream, ffi::Buffer<ffi::S32>& token, const 
     PHX_CUSPARSE_CHECK(cusparseSetStream(e->handle, stream));
     lease->entry = std::move(e);
     lease->lock = std::move(lock);
+    lease->in_registry = true;
     return ffi::Error::Success();
   }
 }
 
 template <ffi::DataType T>
-ffi::Error validate_structure(const PrecondEntry* e, cudaStream_t stream,
+ffi::Error validate_structure(const PrecondEntry* e, const uint32_t fp[2],
                               ffi::Buffer<ffi::S32>& offsets, ffi::Buffer<ffi::S32>& columns,
                               ffi::Buffer<ffi::U32>& fingerprint, ffi::Buffer<T>& values) {
   if (static_cast<int64_t>(offsets.element_count()) != e->n + 1 ||
@@ -714,10 +742,6 @@ ffi::Error validate_structure(const PrecondEntry* e, cudaStream_t stream,
       static_cast<int64_t>(values.element_count()) != e->nnz || fingerprint.element_count() != 2) {
     return ffi::Error::InvalidArgument("cuSPARSE precond CSR structure size mismatch");
   }
-  uint32_t fp[2] = {0, 0};
-  PHX_CUDA_CHECK(
-      cudaMemcpyAsync(fp, fingerprint.typed_data(), sizeof(fp), cudaMemcpyDeviceToHost, stream));
-  PHX_CUDA_CHECK(cudaStreamSynchronize(stream));
   if (fp[0] != e->fp[0] || fp[1] != e->fp[1]) {
     return ffi::Error::InvalidArgument(
         "cuSPARSE precond CSR structure fingerprint mismatch; analyze the new pattern");
@@ -729,7 +753,8 @@ template <ffi::DataType T>
 ffi::Error create_entry(cudaStream_t stream, ffi::Buffer<T>& values, ffi::Buffer<ffi::S32>& offsets,
                         ffi::Buffer<ffi::S32>& columns, ffi::Buffer<ffi::U32>& fingerprint,
                         int64_t batch, int device, const Options& options,
-                        std::shared_ptr<PrecondEntry>* output) {
+                        std::shared_ptr<PrecondEntry>* output,
+                        const uint32_t* prefetched_fp = nullptr) {
   if (auto err = options.validate(); err.failure()) return err;
   const int64_t offset_count = static_cast<int64_t>(offsets.element_count());
   const int64_t nnz = static_cast<int64_t>(columns.element_count());
@@ -767,9 +792,14 @@ ffi::Error create_entry(cudaStream_t stream, ffi::Buffer<T>& values, ffi::Buffer
   PHX_CUDA_CHECK(cudaEventCreateWithFlags(&e->done, cudaEventDisableTiming));
   PHX_CUDA_CHECK(cudaEventRecord(e->done, stream));
   StreamFailureGuard failure_guard{e.get(), stream, true};
-  PHX_CUDA_CHECK(cudaMemcpyAsync(e->fp, fingerprint.typed_data(), sizeof(e->fp),
-                                 cudaMemcpyDeviceToHost, stream));
-  PHX_CUDA_CHECK(cudaStreamSynchronize(stream));
+  if (prefetched_fp != nullptr) {
+    e->fp[0] = prefetched_fp[0];
+    e->fp[1] = prefetched_fp[1];
+  } else {
+    PHX_CUDA_CHECK(cudaMemcpyAsync(e->fp, fingerprint.typed_data(), sizeof(e->fp),
+                                   cudaMemcpyDeviceToHost, stream));
+    PHX_CUDA_CHECK(cudaStreamSynchronize(stream));
+  }
 
   PHX_CUSPARSE_CHECK(cusparseCreate(&e->handle));
   PHX_CUSPARSE_CHECK(cusparseSetPointerMode(e->handle, CUSPARSE_POINTER_MODE_HOST));
@@ -841,7 +871,6 @@ ffi::Error create_entry(cudaStream_t stream, ffi::Buffer<T>& values, ffi::Buffer
           e->handle, m, nnz_i32, e->legacy_descr, e->d_factor_values, e->d_offsets, e->d_columns,
           e->ilu_info, CUSPARSE_SOLVE_POLICY_USE_LEVEL, e->factor_buffer);
       if (analysis_status != CUSPARSE_STATUS_SUCCESS) {
-        drain_on_failure(e.get(), stream);
         return phx::cuda::ffi_error(std::string("cuSPARSE csrilu02 analysis failed: ") +
                                     cusparseGetErrorString(analysis_status));
       }
@@ -852,7 +881,6 @@ ffi::Error create_entry(cudaStream_t stream, ffi::Buffer<T>& values, ffi::Buffer
         e->structural_zero_pivot = true;
         e->factor_status = kFactorStatusZeroPivot;
       } else if (zp_status != CUSPARSE_STATUS_SUCCESS) {
-        drain_on_failure(e.get(), stream);
         return phx::cuda::ffi_error(std::string("cuSPARSE csrilu02 zeroPivot failed: ") +
                                     cusparseGetErrorString(zp_status));
       }
@@ -870,7 +898,6 @@ ffi::Error create_entry(cudaStream_t stream, ffi::Buffer<T>& values, ffi::Buffer
           e->handle, m, nnz_i32, e->legacy_descr, e->d_factor_values, e->d_offsets, e->d_columns,
           e->ic_info, CUSPARSE_SOLVE_POLICY_USE_LEVEL, e->factor_buffer);
       if (analysis_status != CUSPARSE_STATUS_SUCCESS) {
-        drain_on_failure(e.get(), stream);
         return phx::cuda::ffi_error(std::string("cuSPARSE csric02 analysis failed: ") +
                                     cusparseGetErrorString(analysis_status));
       }
@@ -881,54 +908,13 @@ ffi::Error create_entry(cudaStream_t stream, ffi::Buffer<T>& values, ffi::Buffer
         e->structural_zero_pivot = true;
         e->factor_status = kFactorStatusNonpositivePivot;
       } else if (zp_status != CUSPARSE_STATUS_SUCCESS) {
-        drain_on_failure(e.get(), stream);
         return phx::cuda::ffi_error(std::string("cuSPARSE csric02 zeroPivot failed: ") +
                                     cusparseGetErrorString(zp_status));
       }
     }
   }
 
-  // Eagerly analyze the forward SpSV plan(s) when structurally nonsingular.
-  if (!e->structural_zero_pivot) {
-    if (options.mode == kModeIlu0) {
-      if (auto err = ensure_spsv_plan<T>(e.get(), stream, 0, 0, CUSPARSE_FILL_MODE_LOWER,
-                                         CUSPARSE_DIAG_TYPE_UNIT, CUSPARSE_OPERATION_NON_TRANSPOSE);
-          err.failure()) {
-        return err;
-      }
-      if (auto err =
-              ensure_spsv_plan<T>(e.get(), stream, 1, 0, CUSPARSE_FILL_MODE_UPPER,
-                                  CUSPARSE_DIAG_TYPE_NON_UNIT, CUSPARSE_OPERATION_NON_TRANSPOSE);
-          err.failure()) {
-        return err;
-      }
-    } else if (options.mode == kModeIc0) {
-      if (auto err =
-              ensure_spsv_plan<T>(e.get(), stream, 0, 0, CUSPARSE_FILL_MODE_LOWER,
-                                  CUSPARSE_DIAG_TYPE_NON_UNIT, CUSPARSE_OPERATION_NON_TRANSPOSE);
-          err.failure()) {
-        return err;
-      }
-      const int adj_slot = resolve_op_slot<T>(kOpConjTranspose);
-      const cusparseOperation_t adj_op = resolve_cusparse_op<T>(kOpConjTranspose);
-      if (auto err = ensure_spsv_plan<T>(e.get(), stream, 0, adj_slot, CUSPARSE_FILL_MODE_LOWER,
-                                         CUSPARSE_DIAG_TYPE_NON_UNIT, adj_op);
-          err.failure()) {
-        return err;
-      }
-    } else {
-      const cusparseFillMode_t fill =
-          options.triangle == kTriangleLower ? CUSPARSE_FILL_MODE_LOWER : CUSPARSE_FILL_MODE_UPPER;
-      const cusparseDiagType_t diag =
-          options.unit_diagonal == 1 ? CUSPARSE_DIAG_TYPE_UNIT : CUSPARSE_DIAG_TYPE_NON_UNIT;
-      if (auto err = ensure_spsv_plan<T>(e.get(), stream, 0, 0, fill, diag,
-                                         CUSPARSE_OPERATION_NON_TRANSPOSE);
-          err.failure()) {
-        return err;
-      }
-    }
-  }
-
+  // SpSV plans are analyzed lazily on first solve() for the requested op mode.
   PHX_CUDA_CHECK(cudaEventRecord(e->done, stream));
   failure_guard.armed = false;
   *output = std::move(e);
@@ -936,8 +922,10 @@ ffi::Error create_entry(cudaStream_t stream, ffi::Buffer<T>& values, ffi::Buffer
 }
 
 template <ffi::DataType T>
-ffi::Error factor_entry(PrecondEntry* e, cudaStream_t stream, ffi::Buffer<T>& values) {
-  if (e->nnz > 0) {
+ffi::Error factor_entry(PrecondEntry* e, cudaStream_t stream, ffi::Buffer<T>& values,
+                        bool copy_values = true) {
+  StreamFailureGuard failure_guard{e, stream, true};
+  if (copy_values && e->nnz > 0) {
     size_t val_copy_bytes = 0;
     if (!checked_mul_bytes(e->nnz, e->scalar_bytes, &val_copy_bytes)) {
       return ffi::Error::InvalidArgument("cuSPARSE precond value copy size overflow");
@@ -951,6 +939,7 @@ ffi::Error factor_entry(PrecondEntry* e, cudaStream_t stream, ffi::Buffer<T>& va
     ++e->values_generation;
     e->factorized = true;
     PHX_CUDA_CHECK(cudaEventRecord(e->done, stream));
+    failure_guard.armed = false;
     return ffi::Error::Success();
   }
 
@@ -962,7 +951,6 @@ ffi::Error factor_entry(PrecondEntry* e, cudaStream_t stream, ffi::Buffer<T>& va
         e->handle, m, nnz_i32, e->legacy_descr, e->d_factor_values, e->d_offsets, e->d_columns,
         e->ilu_info, CUSPARSE_SOLVE_POLICY_USE_LEVEL, e->factor_buffer);
     if (factor_status != CUSPARSE_STATUS_SUCCESS) {
-      drain_on_failure(e, stream);
       return phx::cuda::ffi_error(std::string("cuSPARSE csrilu02 failed: ") +
                                   cusparseGetErrorString(factor_status));
     }
@@ -972,7 +960,6 @@ ffi::Error factor_entry(PrecondEntry* e, cudaStream_t stream, ffi::Buffer<T>& va
     if (zp_status == CUSPARSE_STATUS_ZERO_PIVOT || numerical_zero >= 0) {
       e->factor_status = kFactorStatusZeroPivot;
     } else if (zp_status != CUSPARSE_STATUS_SUCCESS) {
-      drain_on_failure(e, stream);
       return phx::cuda::ffi_error(std::string("cuSPARSE csrilu02 zeroPivot failed: ") +
                                   cusparseGetErrorString(zp_status));
     } else {
@@ -983,7 +970,6 @@ ffi::Error factor_entry(PrecondEntry* e, cudaStream_t stream, ffi::Buffer<T>& va
         e->handle, m, nnz_i32, e->legacy_descr, e->d_factor_values, e->d_offsets, e->d_columns,
         e->ic_info, CUSPARSE_SOLVE_POLICY_USE_LEVEL, e->factor_buffer);
     if (factor_status != CUSPARSE_STATUS_SUCCESS) {
-      drain_on_failure(e, stream);
       return phx::cuda::ffi_error(std::string("cuSPARSE csric02 failed: ") +
                                   cusparseGetErrorString(factor_status));
     }
@@ -993,7 +979,6 @@ ffi::Error factor_entry(PrecondEntry* e, cudaStream_t stream, ffi::Buffer<T>& va
     if (zp_status == CUSPARSE_STATUS_ZERO_PIVOT || numerical_zero >= 0) {
       e->factor_status = kFactorStatusNonpositivePivot;
     } else if (zp_status != CUSPARSE_STATUS_SUCCESS) {
-      drain_on_failure(e, stream);
       return phx::cuda::ffi_error(std::string("cuSPARSE csric02 zeroPivot failed: ") +
                                   cusparseGetErrorString(zp_status));
     } else {
@@ -1006,6 +991,7 @@ ffi::Error factor_entry(PrecondEntry* e, cudaStream_t stream, ffi::Buffer<T>& va
   ++e->values_generation;
   e->factorized = true;
   PHX_CUDA_CHECK(cudaEventRecord(e->done, stream));
+  failure_guard.armed = false;
   return ffi::Error::Success();
 }
 
@@ -1013,6 +999,7 @@ template <ffi::DataType T>
 ffi::Error run_spsv_sweep(PrecondEntry* e, cudaStream_t stream, int sweep_idx, int op_slot,
                           cusparseOperation_t op, void* rhs_ptr, void* out_ptr,
                           bool* zero_pivot_out) {
+  (void)stream;
   auto& plan = e->spsv_plans[static_cast<size_t>(sweep_idx)][static_cast<size_t>(op_slot)];
   PHX_CUSPARSE_CHECK(cusparseDnVecSetValues(e->vec_x, rhs_ptr));
   PHX_CUSPARSE_CHECK(cusparseDnVecSetValues(e->vec_y, out_ptr));
@@ -1025,7 +1012,6 @@ ffi::Error run_spsv_sweep(PrecondEntry* e, cudaStream_t stream, int sweep_idx, i
     return ffi::Error::Success();
   }
   if (status != CUSPARSE_STATUS_SUCCESS) {
-    drain_on_failure(e, stream);
     return phx::cuda::ffi_error(std::string("cuSPARSE precond SpSV solve failed: ") +
                                 cusparseGetErrorString(status));
   }
@@ -1037,26 +1023,37 @@ ffi::Error factor_for_read(cudaStream_t stream, ffi::Buffer<ffi::S32>& token,
                            ffi::Buffer<ffi::S32>& offsets, ffi::Buffer<ffi::S32>& columns,
                            ffi::Buffer<ffi::U32>& fingerprint, ffi::Buffer<T>& values,
                            const Options& options, PhaseLease* lease, bool* rebuilt) {
-  if (auto err = begin_phase<T>(stream, token, options, lease); err.failure()) return err;
+  if (auto err = begin_phase<T>(stream, token, fingerprint, options, lease); err.failure()) {
+    return err;
+  }
   auto& e = lease->entry;
   if (e) {
-    if (auto err = validate_structure(e.get(), stream, offsets, columns, fingerprint, values);
+    if (auto err = validate_structure(e.get(), lease->fp, offsets, columns, fingerprint, values);
         err.failure()) {
-      registry().erase(lease->device, options.partition, lease->id);
       return err;
     }
   }
   *rebuilt = !e || !e->factorized;
   if (*rebuilt) {
+    const int64_t rebuild_batch = e ? e->batch : lease->token_count;
     if (lease->lock.owns_lock()) lease->lock.unlock();
-    if (auto err = create_entry<T>(stream, values, offsets, columns, fingerprint, 1, lease->device,
-                                   options, &e);
+    if (lease->in_registry) {
+      registry().erase(lease->device, options.partition, lease->id);
+      lease->in_registry = false;
+    }
+    e.reset();
+    if (auto err = create_entry<T>(stream, values, offsets, columns, fingerprint, rebuild_batch,
+                                   lease->device, options, &e, lease->fp);
         err.failure()) {
       return err;
     }
-    if (auto err = factor_entry<T>(e.get(), stream, values); err.failure()) return err;
+    if (auto err = factor_entry<T>(e.get(), stream, values, /*copy_values=*/false); err.failure()) {
+      return err;
+    }
+    // Keep rebuilt read entry transient on lease->entry so solve() never inserts
+    // unreachable orphan IDs into the LRU registry.
     lease->lock = std::unique_lock<std::mutex>(e->operation_mu);
-    lease->id = registry().insert(lease->device, options.partition, options.capacity, e);
+    lease->in_registry = false;
     registry().count_rebuild(lease->device, options.partition);
   }
   return ffi::Error::Success();
@@ -1083,8 +1080,8 @@ ffi::Error analyze(cudaStream_t stream, ffi::Buffer<T> values, ffi::Buffer<ffi::
   }
   const int32_t status_code = e->factor_status;
   const int32_t id = registry().insert(device, partition, capacity, std::move(e));
-  if (auto err = write_scalar(stream, token, id); err.failure()) return err;
-  return write_scalar(stream, status_output, status_code);
+  return write_scalars(stream,
+                       std::array<ScalarWrite, 2>{{{&token, id}, {&status_output, status_code}}});
 }
 
 template <ffi::DataType T>
@@ -1095,28 +1092,32 @@ ffi::Error factor(cudaStream_t stream, ffi::Buffer<ffi::S32> token, ffi::Buffer<
                   ffi::ResultBuffer<ffi::S32> rebuilt_output, PHX_PRECOND_OPTIONS_ARGS) {
   const auto options = PHX_PRECOND_OPTIONS_VALUE;
   PhaseLease lease;
-  if (auto err = begin_phase<T>(stream, token, options, &lease); err.failure()) return err;
+  if (auto err = begin_phase<T>(stream, token, fingerprint, options, &lease); err.failure()) {
+    return err;
+  }
   auto& e = lease.entry;
   const bool rebuilt = !e;
   auto& r = registry();
   if (rebuilt) {
-    if (auto err = create_entry<T>(stream, values, offsets, columns, fingerprint, 1, lease.device,
-                                   options, &e);
+    if (auto err = create_entry<T>(stream, values, offsets, columns, fingerprint, lease.token_count,
+                                   lease.device, options, &e, lease.fp);
         err.failure()) {
       return err;
     }
-  } else if (auto err = validate_structure(e.get(), stream, offsets, columns, fingerprint, values);
+  } else if (auto err =
+                 validate_structure(e.get(), lease.fp, offsets, columns, fingerprint, values);
              err.failure()) {
-    e->factorized = false;
-    r.erase(lease.device, partition, lease.id);
     return err;
   }
+  // Declared after `lease` so failure draining completes before `lease` drops
+  // `shared_ptr<PrecondEntry>` or releases `operation_mu`.
+  StreamFailureGuard failure_guard{e.get(), stream, true};
   if (static_cast<int64_t>(factor_values->element_count()) != e->nnz) {
-    if (!rebuilt) r.erase(lease.device, partition, lease.id);
     return ffi::Error::InvalidArgument("cuSPARSE precond factor_values output size mismatch");
   }
   e->factorized = false;
-  if (auto err = factor_entry<T>(e.get(), stream, values); err.failure()) {
+  if (auto err = factor_entry<T>(e.get(), stream, values, /*copy_values=*/!rebuilt);
+      err.failure()) {
     if (!rebuilt) r.erase(lease.device, partition, lease.id);
     return err;
   }
@@ -1127,25 +1128,30 @@ ffi::Error factor(cudaStream_t stream, ffi::Buffer<ffi::S32> token, ffi::Buffer<
       return ffi::Error::InvalidArgument("cuSPARSE precond factor output size overflow");
     }
     const cudaError_t copy_status =
-        cudaMemcpyAsync(factor_values->untyped_data(), e->d_factor_values, val_copy_bytes,
-                        cudaMemcpyDeviceToDevice, stream);
-    const cudaError_t event_status = cudaEventRecord(e->done, stream);
-    if (copy_status != cudaSuccess || event_status != cudaSuccess) {
-      drain_on_failure(e.get(), stream);
+        e->factor_status != 0
+            ? cudaMemsetAsync(factor_values->untyped_data(), 0, val_copy_bytes, stream)
+            : cudaMemcpyAsync(factor_values->untyped_data(), e->d_factor_values, val_copy_bytes,
+                              cudaMemcpyDeviceToDevice, stream);
+    if (copy_status != cudaSuccess) {
       if (!rebuilt) r.erase(lease.device, partition, lease.id);
-      if (copy_status != cudaSuccess) {
-        return phx::cuda::cuda_error(copy_status, "cuSPARSE precond copy factor values");
-      }
-      return phx::cuda::cuda_error(event_status, "cuSPARSE precond record factor event");
+      return phx::cuda::cuda_error(copy_status, e->factor_status != 0
+                                                    ? "cuSPARSE precond zero failed factor values"
+                                                    : "cuSPARSE precond copy factor values");
     }
   }
+  const cudaError_t event_status = cudaEventRecord(e->done, stream);
+  if (event_status != cudaSuccess) {
+    if (!rebuilt) r.erase(lease.device, partition, lease.id);
+    return phx::cuda::cuda_error(event_status, "cuSPARSE precond record factor event");
+  }
+  failure_guard.armed = false;
   const int32_t status_code = e->factor_status;
   const int32_t id = rebuilt ? r.insert(lease.device, partition, capacity, e)
                              : r.rekey(lease.device, partition, capacity, lease.id, e);
   if (rebuilt) r.count_rebuild(lease.device, partition);
-  if (auto err = write_scalar(stream, out_token, id); err.failure()) return err;
-  if (auto err = write_scalar(stream, status_output, status_code); err.failure()) return err;
-  return write_scalar(stream, rebuilt_output, rebuilt ? 1 : 0);
+  return write_scalars(stream, std::array<ScalarWrite, 3>{{{&out_token, id},
+                                                           {&status_output, status_code},
+                                                           {&rebuilt_output, rebuilt ? 1 : 0}}});
 }
 
 template <ffi::DataType T>
@@ -1172,6 +1178,9 @@ ffi::Error solve(cudaStream_t stream, ffi::Buffer<ffi::S32> token, ffi::Buffer<f
     return err;
   }
   auto& e = lease.entry;
+  // Declared after `lease` so failure draining completes before `lease` drops
+  // `shared_ptr<PrecondEntry>` or releases `operation_mu`.
+  StreamFailureGuard failure_guard{e.get(), stream, true};
   const int64_t rhs_count = static_cast<int64_t>(rhs.element_count());
   if (rhs_count == 0 || rhs_count % e->n != 0 || rhs.dimensions().size() == 0 ||
       rhs.dimensions().back() != e->n ||
@@ -1189,16 +1198,23 @@ ffi::Error solve(cudaStream_t stream, ffi::Buffer<ffi::S32> token, ffi::Buffer<f
   if (e->factor_status != 0) {
     PHX_CUDA_CHECK(cudaMemsetAsync(output->untyped_data(), 0, out_bytes, stream));
     PHX_CUDA_CHECK(cudaEventRecord(e->done, stream));
-    if (auto err = write_scalar(stream, status_output, e->factor_status); err.failure()) {
-      return err;
-    }
-    return write_scalar(stream, rebuilt_output, rebuilt ? 1 : 0);
+    failure_guard.armed = false;
+    return write_scalars(stream, std::array<ScalarWrite, 2>{{{&status_output, e->factor_status},
+                                                             {&rebuilt_output, rebuilt ? 1 : 0}}});
   }
 
   const int64_t nrhs = rhs_count / e->n;
   auto* rhs_base = static_cast<char*>(rhs.untyped_data());
   auto* out_base = static_cast<char*>(output->untyped_data());
   bool zero_pivot = false;
+
+  auto retire_on_error = [&]() noexcept {
+    e->factorized = false;
+    if (lease.in_registry) {
+      registry().erase(lease.device, partition, lease.id);
+      lease.in_registry = false;
+    }
+  };
 
   if (e->options.mode == kModeTriangular) {
     if (e->nnz == 0 && e->options.unit_diagonal == 1) {
@@ -1214,8 +1230,7 @@ ffi::Error solve(cudaStream_t stream, ffi::Buffer<ffi::S32> token, ffi::Buffer<f
       const cusparseOperation_t cu_op = resolve_cusparse_op<T>(op_code);
       if (auto err = ensure_spsv_plan<T>(e.get(), stream, 0, op_slot, fill, diag, cu_op);
           err.failure()) {
-        e->factorized = false;
-        registry().erase(lease.device, partition, lease.id);
+        retire_on_error();
         return err;
       }
       for (int64_t k = 0; k < nrhs && !zero_pivot; ++k) {
@@ -1223,8 +1238,7 @@ ffi::Error solve(cudaStream_t stream, ffi::Buffer<ffi::S32> token, ffi::Buffer<f
         if (auto err = run_spsv_sweep<T>(e.get(), stream, 0, op_slot, cu_op, rhs_base + offset,
                                          out_base + offset, &zero_pivot);
             err.failure()) {
-          e->factorized = false;
-          registry().erase(lease.device, partition, lease.id);
+          retire_on_error();
           return err;
         }
       }
@@ -1235,15 +1249,13 @@ ffi::Error solve(cudaStream_t stream, ffi::Buffer<ffi::S32> token, ffi::Buffer<f
     if (auto err = ensure_spsv_plan<T>(e.get(), stream, 0, op_slot, CUSPARSE_FILL_MODE_LOWER,
                                        CUSPARSE_DIAG_TYPE_UNIT, cu_op);
         err.failure()) {
-      e->factorized = false;
-      registry().erase(lease.device, partition, lease.id);
+      retire_on_error();
       return err;
     }
     if (auto err = ensure_spsv_plan<T>(e.get(), stream, 1, op_slot, CUSPARSE_FILL_MODE_UPPER,
                                        CUSPARSE_DIAG_TYPE_NON_UNIT, cu_op);
         err.failure()) {
-      e->factorized = false;
-      registry().erase(lease.device, partition, lease.id);
+      retire_on_error();
       return err;
     }
     const bool forward = op_code == kOpNonTranspose;
@@ -1254,16 +1266,14 @@ ffi::Error solve(cudaStream_t stream, ffi::Buffer<ffi::S32> token, ffi::Buffer<f
       if (auto err = run_spsv_sweep<T>(e.get(), stream, first_sweep, op_slot, cu_op,
                                        rhs_base + offset, e->d_vec_buf, &zero_pivot);
           err.failure()) {
-        e->factorized = false;
-        registry().erase(lease.device, partition, lease.id);
+        retire_on_error();
         return err;
       }
       if (!zero_pivot) {
         if (auto err = run_spsv_sweep<T>(e.get(), stream, second_sweep, op_slot, cu_op,
                                          e->d_vec_buf, out_base + offset, &zero_pivot);
             err.failure()) {
-          e->factorized = false;
-          registry().erase(lease.device, partition, lease.id);
+          retire_on_error();
           return err;
         }
       }
@@ -1274,8 +1284,7 @@ ffi::Error solve(cudaStream_t stream, ffi::Buffer<ffi::S32> token, ffi::Buffer<f
             ensure_spsv_plan<T>(e.get(), stream, 0, 0, CUSPARSE_FILL_MODE_LOWER,
                                 CUSPARSE_DIAG_TYPE_NON_UNIT, CUSPARSE_OPERATION_NON_TRANSPOSE);
         err.failure()) {
-      e->factorized = false;
-      registry().erase(lease.device, partition, lease.id);
+      retire_on_error();
       return err;
     }
     const int adj_slot = resolve_op_slot<T>(kOpConjTranspose);
@@ -1283,8 +1292,7 @@ ffi::Error solve(cudaStream_t stream, ffi::Buffer<ffi::S32> token, ffi::Buffer<f
     if (auto err = ensure_spsv_plan<T>(e.get(), stream, 0, adj_slot, CUSPARSE_FILL_MODE_LOWER,
                                        CUSPARSE_DIAG_TYPE_NON_UNIT, adj_op);
         err.failure()) {
-      e->factorized = false;
-      registry().erase(lease.device, partition, lease.id);
+      retire_on_error();
       return err;
     }
     for (int64_t k = 0; k < nrhs && !zero_pivot; ++k) {
@@ -1292,16 +1300,14 @@ ffi::Error solve(cudaStream_t stream, ffi::Buffer<ffi::S32> token, ffi::Buffer<f
       if (auto err = run_spsv_sweep<T>(e.get(), stream, 0, 0, CUSPARSE_OPERATION_NON_TRANSPOSE,
                                        rhs_base + offset, e->d_vec_buf, &zero_pivot);
           err.failure()) {
-        e->factorized = false;
-        registry().erase(lease.device, partition, lease.id);
+        retire_on_error();
         return err;
       }
       if (!zero_pivot) {
         if (auto err = run_spsv_sweep<T>(e.get(), stream, 0, adj_slot, adj_op, e->d_vec_buf,
                                          out_base + offset, &zero_pivot);
             err.failure()) {
-          e->factorized = false;
-          registry().erase(lease.device, partition, lease.id);
+          retire_on_error();
           return err;
         }
       }
@@ -1315,8 +1321,9 @@ ffi::Error solve(cudaStream_t stream, ffi::Buffer<ffi::S32> token, ffi::Buffer<f
     status_code = structural_zero_status(e->options.mode);
   }
   PHX_CUDA_CHECK(cudaEventRecord(e->done, stream));
-  if (auto err = write_scalar(stream, status_output, status_code); err.failure()) return err;
-  return write_scalar(stream, rebuilt_output, rebuilt ? 1 : 0);
+  failure_guard.armed = false;
+  return write_scalars(stream, std::array<ScalarWrite, 2>{{{&status_output, status_code},
+                                                           {&rebuilt_output, rebuilt ? 1 : 0}}});
 }
 
 ffi::Error release(cudaStream_t stream, ffi::Buffer<ffi::S32> tokens,

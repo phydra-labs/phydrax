@@ -235,7 +235,11 @@ def _singular_pair_value(
     order: int,
 ) -> float:
     test_reference, trial_reference, weights = _duffy_rule(order, adjacency)
-    if adjacency == "shared-edge":
+    trial_triangle = triangles[source]
+    if adjacency == "coincident" and target != source:
+        perm = [int(np.flatnonzero(faces[source] == value)[0]) for value in faces[target]]
+        trial_triangle = trial_triangle[perm]
+    elif adjacency == "shared-edge":
         shared = sorted(set(map(int, faces[target])) & set(map(int, faces[source])))
         test_local = tuple(
             int(np.flatnonzero(faces[target] == value)[0]) for value in shared
@@ -255,7 +259,7 @@ def _singular_pair_value(
         trial_reference = _remap_vertex(trial_reference, source_local)
     return _kernel_sum(
         triangles[target],
-        triangles[source],
+        trial_triangle,
         test_reference,
         trial_reference,
         weights,
@@ -367,6 +371,8 @@ def _surface_pair_class(
     if target == source:
         return 0
     shared_count = len(set(map(int, faces[target])) & set(map(int, faces[source])))
+    if shared_count == 3:
+        return 0
     if shared_count == 2:
         return 1
     if shared_count == 1:
@@ -545,6 +551,10 @@ def _prepare_surface_pairs_3d(
     max_preparation_workspace_bytes: int,
     max_resident_bytes: int,
 ) -> _SurfacePairData3D:
+    if isinstance(vertices, jax_core.Tracer) or isinstance(faces, jax_core.Tracer):
+        raise TypeError(
+            "3D Galerkin surface pair preparation requires concrete host vertices and faces."
+        )
     vertices_host = np.asarray(vertices, dtype=np.float64)
     faces_host = np.asarray(faces, dtype=np.int32)
     face_count = faces_host.shape[0]
@@ -567,11 +577,7 @@ def _prepare_surface_pairs_3d(
         max_resident_bytes,
     )
 
-    if (
-        not isinstance(vertices, jax_core.Tracer)
-        and not isinstance(faces, jax_core.Tracer)
-        and integral_compute_available()
-    ):
+    if integral_compute_available():
         native = bem_prepare_surface_pairs_3d(
             vertices_host,
             faces_host,

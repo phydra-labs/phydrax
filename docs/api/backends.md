@@ -706,6 +706,42 @@ remains canonical.
 
 ---
 
+::: phydrax.backends.flint_integer_rank
+
+---
+
+::: phydrax.backends.flint_integer_determinant
+
+---
+
+::: phydrax.backends.flint_smith_invariant_factors
+
+---
+
+::: phydrax.backends.flint_rational_solve
+
+---
+
+::: phydrax.backends.flint_univariate_gcd
+
+---
+
+::: phydrax.backends.flint_univariate_square_free
+
+---
+
+::: phydrax.backends.flint_univariate_resultant
+
+---
+
+::: phydrax.backends.flint_univariate_discriminant
+
+---
+
+::: phydrax.backends.flint_isolate_real_roots
+
+---
+
 ## CVXPY canonicalization interoperability
 
 CVXPY is an optional host modeling boundary, not a solver fallback.

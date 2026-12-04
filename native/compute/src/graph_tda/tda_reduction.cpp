@@ -448,7 +448,7 @@ int32_t reduce_f2_impl(int64_t num_rows, int64_t num_cols, const int64_t* col_of
     reduced[c] = col;
     running_reduced += static_cast<int64_t>(reduced[c].size());
     if (running_reduced > peak_entries) peak_entries = running_reduced;
-    if (running_reduced > max_reduction_entries) {
+    if (peak_entries > max_reduction_entries) {
       stats.operations = ops;
       stats.peak_entries = peak_entries;
       stats.representative_entries = rep_entries;
@@ -479,31 +479,33 @@ int32_t reduce_f2_impl(int64_t num_rows, int64_t num_cols, const int64_t* col_of
       }
     }
   } else {
-    int32_t min_deg = std::numeric_limits<int32_t>::max();
-    int32_t max_deg = std::numeric_limits<int32_t>::min();
-    for (int64_t c = 0; c < num_cols; ++c) {
-      min_deg = std::min(min_deg, col_degrees[c]);
-      max_deg = std::max(max_deg, col_degrees[c]);
+    std::vector<int32_t> order(ncols);
+    for (std::size_t c = 0; c < ncols; ++c) {
+      order[c] = static_cast<int32_t>(c);
     }
+    std::sort(order.begin(), order.end(), [&](int32_t a, int32_t b) {
+      const int32_t da = col_degrees[a];
+      const int32_t db = col_degrees[b];
+      if (da != db) return da > db;
+      return a < b;
+    });
     std::vector<uint8_t> cleared(ncols, 0);
-    for (int32_t deg = max_deg; deg >= min_deg; --deg) {
-      for (int64_t c = 0; c < num_cols; ++c) {
-        if (col_degrees[c] != deg) continue;
-        if (cleared[static_cast<std::size_t>(c)] != 0) {
-          zero_cols.push_back(static_cast<int32_t>(c));
-          continue;
-        }
-        const int32_t st = process_column(static_cast<int32_t>(c));
-        if (st != PHX_COMPUTE_OK) {
-          *out_stats = stats;
-          return st;
-        }
-        const auto& rc = reduced[static_cast<std::size_t>(c)];
-        if (!rc.empty()) {
-          const int32_t piv = rc.back();
-          if (piv >= 0 && static_cast<int64_t>(piv) < num_cols) {
-            cleared[static_cast<std::size_t>(piv)] = 1;
-          }
+    for (const int32_t c_idx : order) {
+      const auto c = static_cast<std::size_t>(c_idx);
+      if (cleared[c] != 0) {
+        zero_cols.push_back(c_idx);
+        continue;
+      }
+      const int32_t st = process_column(c_idx);
+      if (st != PHX_COMPUTE_OK) {
+        *out_stats = stats;
+        return st;
+      }
+      const auto& rc = reduced[c];
+      if (!rc.empty()) {
+        const int32_t piv = rc.back();
+        if (piv >= 0 && static_cast<int64_t>(piv) < num_cols) {
+          cleared[static_cast<std::size_t>(piv)] = 1;
         }
       }
     }
@@ -645,7 +647,7 @@ int32_t reduce_fp_impl(int64_t num_rows, int64_t num_cols, const int64_t* col_of
     reduced[c] = col;
     running_reduced += static_cast<int64_t>(reduced[c].size());
     if (running_reduced > peak_entries) peak_entries = running_reduced;
-    if (running_reduced > max_reduction_entries) {
+    if (peak_entries > max_reduction_entries) {
       stats.operations = ops;
       stats.peak_entries = peak_entries;
       stats.representative_entries = rep_entries;
@@ -676,31 +678,33 @@ int32_t reduce_fp_impl(int64_t num_rows, int64_t num_cols, const int64_t* col_of
       }
     }
   } else {
-    int32_t min_deg = std::numeric_limits<int32_t>::max();
-    int32_t max_deg = std::numeric_limits<int32_t>::min();
-    for (int64_t c = 0; c < num_cols; ++c) {
-      min_deg = std::min(min_deg, col_degrees[c]);
-      max_deg = std::max(max_deg, col_degrees[c]);
+    std::vector<int32_t> order(ncols);
+    for (std::size_t c = 0; c < ncols; ++c) {
+      order[c] = static_cast<int32_t>(c);
     }
+    std::sort(order.begin(), order.end(), [&](int32_t a, int32_t b) {
+      const int32_t da = col_degrees[a];
+      const int32_t db = col_degrees[b];
+      if (da != db) return da > db;
+      return a < b;
+    });
     std::vector<uint8_t> cleared(ncols, 0);
-    for (int32_t deg = max_deg; deg >= min_deg; --deg) {
-      for (int64_t c = 0; c < num_cols; ++c) {
-        if (col_degrees[c] != deg) continue;
-        if (cleared[static_cast<std::size_t>(c)] != 0) {
-          zero_cols.push_back(static_cast<int32_t>(c));
-          continue;
-        }
-        const int32_t st = process_column(static_cast<int32_t>(c));
-        if (st != PHX_COMPUTE_OK) {
-          *out_stats = stats;
-          return st;
-        }
-        const auto& rc = reduced[static_cast<std::size_t>(c)];
-        if (!rc.empty()) {
-          const int32_t piv = rc.back().row;
-          if (piv >= 0 && static_cast<int64_t>(piv) < num_cols) {
-            cleared[static_cast<std::size_t>(piv)] = 1;
-          }
+    for (const int32_t c_idx : order) {
+      const auto c = static_cast<std::size_t>(c_idx);
+      if (cleared[c] != 0) {
+        zero_cols.push_back(c_idx);
+        continue;
+      }
+      const int32_t st = process_column(c_idx);
+      if (st != PHX_COMPUTE_OK) {
+        *out_stats = stats;
+        return st;
+      }
+      const auto& rc = reduced[c];
+      if (!rc.empty()) {
+        const int32_t piv = rc.back().row;
+        if (piv >= 0 && static_cast<int64_t>(piv) < num_cols) {
+          cleared[static_cast<std::size_t>(piv)] = 1;
         }
       }
     }
@@ -766,8 +770,11 @@ void fp_matmul_core(int64_t m, int64_t k, int64_t n, const int64_t* a, const int
   const uint64_t up = static_cast<uint64_t>(p);
   const uint64_t max_term = (up - 1ULL) * (up - 1ULL);
   const std::size_t chunk =
-      max_term == 0ULL ? std::numeric_limits<std::size_t>::max()
-                       : static_cast<std::size_t>(std::numeric_limits<uint64_t>::max() / max_term);
+      max_term == 0ULL
+          ? std::numeric_limits<std::size_t>::max()
+          : std::max<std::size_t>(
+                1, static_cast<std::size_t>((std::numeric_limits<uint64_t>::max() - (up - 1ULL)) /
+                                            max_term));
 
   // Normalize A and transpose B into contiguous uint64 buffers for cache locality.
   std::vector<uint64_t> a_norm(um * uk);
@@ -889,6 +896,13 @@ PHX_COMPUTE_API int32_t phx_compute_tda_reduce_columns(
     if (use_clearing != 0 &&
         (track_transformations != 0 || (num_cols > 0 && col_degrees == nullptr))) {
       return PHX_COMPUTE_INVALID_ARGUMENT;
+    }
+    if (use_clearing != 0) {
+      for (int64_t c = 0; c < num_cols; ++c) {
+        if (col_degrees[c] < 0) {
+          return PHX_COMPUTE_RANGE_ERROR;
+        }
+      }
     }
     if (!addressable(num_cols + 1, 1, sizeof(int64_t))) {
       return PHX_COMPUTE_INDEX_RANGE_ERROR;

@@ -132,9 +132,16 @@ def _status_token(status: object, /) -> str:
     return str(status).split(".")[-1].strip().lower()
 
 
-def _configure_convex_highs(solver: Any, plan: HiGHSPlan, /) -> None:
+def _configure_convex_highs(
+    solver: Any,
+    plan: HiGHSPlan,
+    /,
+    *,
+    presolve_override: bool | None = None,
+) -> None:
+    presolve = plan.presolve if presolve_override is None else presolve_override
     solver.setOptionValue("output_flag", plan.verbose)
-    solver.setOptionValue("presolve", "on" if plan.presolve else "off")
+    solver.setOptionValue("presolve", "on" if presolve else "off")
     solver.setOptionValue("threads", plan.threads)
     solver.setOptionValue("random_seed", plan.random_seed)
     solver.setOptionValue(
@@ -144,8 +151,19 @@ def _configure_convex_highs(solver: Any, plan: HiGHSPlan, /) -> None:
     solver.setOptionValue("ipm_optimality_tolerance", plan.ipm_optimality_tolerance)
     solver.setOptionValue("simplex_iteration_limit", plan.max_iterations)
     solver.setOptionValue("ipm_iteration_limit", plan.max_iterations)
+    solver.setOptionValue("qp_iteration_limit", plan.max_iterations)
     if plan.time_limit is not None:
         solver.setOptionValue("time_limit", plan.time_limit)
+
+
+def _convex_iteration_count(info: Any, /) -> int:
+    simplex_iters = int(info.simplex_iteration_count)
+    ipm_iters = int(info.ipm_iteration_count)
+    try:
+        qp_iters = int(info.qp_iteration_count)
+    except AttributeError:
+        qp_iters = 0
+    return simplex_iters + ipm_iters + qp_iters
 
 
 def _unpack_ray(raw: object, /) -> tuple[bool, np.ndarray]:
@@ -290,10 +308,19 @@ def _solve_single_convex_case(
     solver.run()
     token = _status_token(solver.getModelStatus())
     info = solver.getInfo()
-    raw_iterations = int(info.simplex_iteration_count) + int(info.ipm_iteration_count)
+    raw_iterations = _convex_iteration_count(info)
+    if token == "kunboundedorinfeasible" and prepared.plan.presolve:
+        fallback_solver = module.Highs()
+        _configure_convex_highs(fallback_solver, prepared.plan, presolve_override=False)
+        fallback_solver.passModel(model)
+        fallback_solver.run()
+        solver = fallback_solver
+        token = _status_token(solver.getModelStatus())
+        info = solver.getInfo()
+        raw_iterations += _convex_iteration_count(info)
     iterations = min(max(raw_iterations, 0), max_iterations)
 
-    if token == "kinfeasible":
+    if token in ("kinfeasible", "kunboundedorinfeasible"):
         has_ray, raw_ray = _unpack_ray(solver.getDualRay())
         if has_ray and raw_ray.shape == (num_constraints,):
             dual, lower_dual, upper_dual = _select_dual_ray(
@@ -570,9 +597,16 @@ def prepare_highs_mixed_integer(
     )
 
 
-def _configure_mip_highs(solver: Any, plan: HiGHSPlan, /) -> None:
+def _configure_mip_highs(
+    solver: Any,
+    plan: HiGHSPlan,
+    /,
+    *,
+    presolve_override: bool | None = None,
+) -> None:
+    presolve = plan.presolve if presolve_override is None else presolve_override
     solver.setOptionValue("output_flag", plan.verbose)
-    solver.setOptionValue("presolve", "on" if plan.presolve else "off")
+    solver.setOptionValue("presolve", "on" if presolve else "off")
     solver.setOptionValue("threads", plan.threads)
     solver.setOptionValue("random_seed", plan.random_seed)
     solver.setOptionValue("mip_abs_gap", plan.mip_abs_gap)
@@ -588,8 +622,10 @@ def _mip_provider_status(status: object, /) -> MixedIntegerStatus:
         return MixedIntegerStatus.OPTIMAL
     if token == "kinfeasible":
         return MixedIntegerStatus.INFEASIBLE
-    if token in ("kunbounded", "kunboundedorinfeasible"):
+    if token == "kunbounded":
         return MixedIntegerStatus.UNBOUNDED
+    if token == "kunboundedorinfeasible":
+        return MixedIntegerStatus.BACKEND_FAILURE
     if token in ("kobjectivebound", "kobjectivetarget"):
         return MixedIntegerStatus.GAP_REACHED
     if token in (
@@ -684,6 +720,7 @@ def solve_highs_mixed_integer(
 
     audited_count = 0
     accepted_count = 0
+    best_start: tuple[float, np.ndarray] | None = None
     for candidate in candidates:
         candidate_audit = audit_mixed_integer_candidate(
             program,
@@ -694,13 +731,31 @@ def solve_highs_mixed_integer(
         if not bool(np.asarray(candidate_audit.valid)):
             continue
         accepted_count += 1
+        candidate_obj = float(np.asarray(candidate_audit.objective))
+        candidate_primal = np.asarray(candidate_audit.primal, dtype=np.float64)
+        if best_start is None or candidate_obj < best_start[0]:
+            best_start = (candidate_obj, candidate_primal)
+    if best_start is not None:
         start = module.HighsSolution()
-        start.col_value = np.asarray(candidate_audit.primal, dtype=np.float64).tolist()
+        start.col_value = best_start[1].tolist()
         start.value_valid = True
         solver.setSolution(start)
 
     solver.run()
-    status = _mip_provider_status(solver.getModelStatus())
+    raw_status = solver.getModelStatus()
+    if _status_token(raw_status) == "kunboundedorinfeasible" and method.plan.presolve:
+        fallback_solver = module.Highs()
+        _configure_mip_highs(fallback_solver, method.plan, presolve_override=False)
+        fallback_solver.passModel(lp)
+        if best_start is not None:
+            fallback_start = module.HighsSolution()
+            fallback_start.col_value = best_start[1].tolist()
+            fallback_start.value_valid = True
+            fallback_solver.setSolution(fallback_start)
+        fallback_solver.run()
+        solver = fallback_solver
+        raw_status = solver.getModelStatus()
+    status = _mip_provider_status(raw_status)
     solution = solver.getSolution()
     info = solver.getInfo()
     col_value = np.asarray(solution.col_value, dtype=np.float64)
@@ -732,7 +787,7 @@ def solve_highs_mixed_integer(
                 status = MixedIntegerStatus.CERTIFICATION_FAILURE
 
     lower_bound = float(info.mip_dual_bound)
-    explored_nodes = int(info.mip_node_count)
+    explored_nodes = max(int(info.mip_node_count), 0)
     objective = float("inf") if audit is None else float(np.asarray(audit.objective))
     if np.isfinite(objective) and np.isfinite(lower_bound):
         lower_bound = min(lower_bound, objective)
@@ -748,18 +803,20 @@ def solve_highs_mixed_integer(
     )
     certificate = MixedIntegerCertificate(
         candidate_audit=audit,
-        infeasibility_certified=jnp.asarray(False),
-        global_bound_certified=jnp.asarray(False),
-        search_complete=jnp.asarray(provider_complete),
-        optimality_certified=jnp.asarray(False),
-        provider_solved=jnp.asarray(status == MixedIntegerStatus.OPTIMAL),
+        infeasibility_certified=jnp.asarray(False, dtype=jnp.bool_),
+        global_bound_certified=jnp.asarray(False, dtype=jnp.bool_),
+        search_complete=jnp.asarray(provider_complete, dtype=jnp.bool_),
+        optimality_certified=jnp.asarray(False, dtype=jnp.bool_),
+        provider_solved=jnp.asarray(
+            status == MixedIntegerStatus.OPTIMAL, dtype=jnp.bool_
+        ),
         proof_kind="provider-reported",
     )
     work = MixedIntegerWork(
         jnp.asarray(explored_nodes, dtype=jnp.int32),
         jnp.asarray(0, dtype=jnp.int32),
         jnp.asarray(0, dtype=jnp.int32),
-        jnp.asarray(False),
+        jnp.asarray(False, dtype=jnp.bool_),
         jnp.asarray(0, dtype=jnp.int32),
         jnp.asarray(1, dtype=jnp.int32),
         jnp.asarray(0, dtype=jnp.int32),
@@ -777,21 +834,22 @@ def solve_highs_mixed_integer(
         prepared.binding_id,
         prepared.numeric_version,
     )
+    scalar_dtype = relaxation.linear.dtype
     primal_out = (
         jnp.full(
             (relaxation.num_variables,),
             jnp.nan,
-            dtype=relaxation.linear.dtype,
+            dtype=scalar_dtype,
         )
         if audit is None
         else audit.primal
     )
     return MixedIntegerResult(
         primal_out,
-        jnp.asarray(objective),
-        jnp.asarray(lower_bound),
-        jnp.asarray(absolute_gap),
-        jnp.asarray(relative_gap),
+        jnp.asarray(objective, dtype=scalar_dtype),
+        jnp.asarray(lower_bound, dtype=scalar_dtype),
+        jnp.asarray(absolute_gap, dtype=scalar_dtype),
+        jnp.asarray(relative_gap, dtype=scalar_dtype),
         jnp.asarray(int(status), dtype=jnp.int32),
         certificate,
         work,

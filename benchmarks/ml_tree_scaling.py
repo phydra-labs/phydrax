@@ -12,6 +12,11 @@ fallbacks across configurable sample counts ``N`` for:
 3. Ward agglomerative clustering (``AgglomerativeClustering``);
 4. Density-based clustering (``DBSCAN``).
 
+For the pure-JAX fallback paths of ``AgglomerativeClustering`` and ``DBSCAN``,
+JIT lowering, XLA compilation, compiler memory/cost analysis, and warmed
+compiled execution are measured separately so compiled JAX performance is
+compared cleanly against native C++ kernels without per-call tracing overhead.
+
 Run ``--sizes 48 96 --repeats 2`` for a fast smoke check.
 """
 
@@ -22,12 +27,13 @@ import json
 import math
 import os
 import sys
-import time
-from collections.abc import Generator
+from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
+import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -41,13 +47,20 @@ import phydrax.ml as ml
 import phydrax.ml.clustering as ml_clustering
 import phydrax.ml.tree as ml_tree
 from benchmarks._io import write_json_atomic
+from benchmarks._memory import host_allocation_peak
 from benchmarks._runtime import (
     capture_benchmark_identity,
     capture_environment,
+    compiler_evidence,
+    DurationDistribution,
+    logical_array_bytes,
+    measure_lower_and_compile,
+    measure_paired_alternating,
     measure_repeated,
+    measure_synchronized,
 )
-from phydrax import config as pxconfig
-from phydrax._compute import _runtime as compute_runtime
+from phydrax import _config_state as config_state, config as pxconfig
+from phydrax._compute import _runtime as compute_runtime, compute_identity, load_compute
 from phydrax._compute._ml import ml_compute_available
 
 
@@ -59,6 +72,7 @@ EVIDENCE_FIELDS: tuple[str, ...] = (
     "native_compute",
     "records",
 )
+_DISABLED_COMPUTE_SENTINEL = "/__phydrax_benchmark_disabled__/libphydrax_compute.so"
 
 
 def _finite(value: float, /) -> float | None:
@@ -77,8 +91,24 @@ def _speedup(fallback_ms: float | None, native_ms: float | None, /) -> float | N
     return fallback_ms / native_ms
 
 
-def _no_sync(_value: object, /) -> None:
+def _normalize_cost_analysis(raw: object, /) -> Mapping[str, float] | None:
+    if isinstance(raw, Mapping):
+        return raw
+    if isinstance(raw, list) and raw and isinstance(raw[0], Mapping):
+        return raw[0]
     return None
+
+
+def _compiler_payload(compiled: Any, /, *, source: str) -> dict[str, Any]:
+    evidence = compiler_evidence(
+        _normalize_cost_analysis(compiled.cost_analysis()),
+        compiled.memory_analysis(),
+        source=source,
+        unavailable_reason="XLA cost or memory analysis unavailable for compiled executable.",
+    )
+    payload = asdict(evidence)
+    payload["estimated_device_memory_bytes"] = evidence.estimated_device_memory_bytes
+    return payload
 
 
 @contextmanager
@@ -87,19 +117,32 @@ def _compute_execution_mode(use_native: bool, /) -> Generator[None, None, None]:
     if use_native:
         yield
         return
-    previous = os.environ.get("PHYDRAX_COMPUTE_LIBRARY")
-    os.environ["PHYDRAX_COMPUTE_LIBRARY"] = (
-        "/__phydrax_benchmark_disabled__/libphydrax_compute.so"
+    previous_env = os.environ.get("PHYDRAX_COMPUTE_LIBRARY")
+    with config_state._LOCK:
+        had_config = "compute" in config_state._STATE.libraries
+        previous_config = config_state._STATE.libraries.get("compute")
+    pxconfig.configure(
+        pxconfig.ProviderConfig(library_paths={"compute": _DISABLED_COMPUTE_SENTINEL})
     )
-    compute_runtime._resolve.cache_clear()
+    os.environ["PHYDRAX_COMPUTE_LIBRARY"] = _DISABLED_COMPUTE_SENTINEL
+    if compute_runtime.compute_available():
+        raise RuntimeError(
+            "Failed to disable native phydrax-compute library for fallback benchmark."
+        )
     try:
         yield
     finally:
-        if previous is None:
+        if previous_env is None:
             os.environ.pop("PHYDRAX_COMPUTE_LIBRARY", None)
         else:
-            os.environ["PHYDRAX_COMPUTE_LIBRARY"] = previous
-        compute_runtime._resolve.cache_clear()
+            os.environ["PHYDRAX_COMPUTE_LIBRARY"] = previous_env
+        if had_config:
+            pxconfig.configure(
+                pxconfig.ProviderConfig(library_paths={"compute": previous_config})
+            )
+        else:
+            with config_state._LOCK:
+                config_state._STATE.libraries.pop("compute", None)
 
 
 def _generate_dataset(
@@ -130,7 +173,7 @@ def _generate_dataset(
     return features, targets, cluster_features
 
 
-def _benchmark_mode(
+def _prepare_mode(
     features: jax.Array,
     targets: jax.Array,
     cluster_features: jax.Array,
@@ -140,9 +183,7 @@ def _benchmark_mode(
     num_clusters: int,
     dbscan_radius: float,
     use_native: bool,
-    warmup: int,
-    repeats: int,
-) -> tuple[dict[str, Any], dict[str, Any]]:
+) -> dict[str, Any]:
     num_samples = features.shape[0]
     dbscan_workspace = max(4 * 1024 * 1024, num_samples * num_samples * 16 + 1024 * 1024)
 
@@ -160,98 +201,204 @@ def _benchmark_mode(
         workspace_bytes=dbscan_workspace,
     )
 
+    def _run_cart() -> Any:
+        with _compute_execution_mode(use_native):
+            return ml.fit(cart_recipe, features, targets)
+
+    def _run_gbdt() -> Any:
+        with _compute_execution_mode(use_native):
+            return ml.fit(gbdt_recipe, features, targets)
+
     with _compute_execution_mode(use_native):
-        # 1. Hard CART
-        t0 = time.perf_counter()
-        cart_cold = ml.fit(cart_recipe, features, targets)
-        cart_cold_s = time.perf_counter() - t0
-        _, cart_warm = measure_repeated(
-            lambda: ml.fit(cart_recipe, features, targets),
-            warmup=warmup,
-            repeats=repeats,
-            synchronizer=_no_sync,
-        )
+        # 1. Hard CART (host-looped JAX fallback or native C ABI)
+        cart_cold, cart_cold_s = measure_synchronized(_run_cart)
+        _, cart_host_peak = host_allocation_peak(_run_cart)
         cart_pred = np.asarray(cart_cold.model(features), dtype=np.float64)
         cart_mse = float(
             np.mean((cart_pred - np.asarray(targets, dtype=np.float64)) ** 2)
         )
 
-        # 2. GBDT
-        t0 = time.perf_counter()
-        gbdt_cold = ml.fit(gbdt_recipe, features, targets)
-        gbdt_cold_s = time.perf_counter() - t0
-        _, gbdt_warm = measure_repeated(
-            lambda: ml.fit(gbdt_recipe, features, targets),
-            warmup=warmup,
-            repeats=repeats,
-            synchronizer=_no_sync,
-        )
+        # 2. GBDT (host-looped JAX fallback or native C ABI)
+        gbdt_cold, gbdt_cold_s = measure_synchronized(_run_gbdt)
+        _, gbdt_host_peak = host_allocation_peak(_run_gbdt)
         gbdt_pred = np.asarray(gbdt_cold.model(features), dtype=np.float64)
         gbdt_mse = float(
             np.mean((gbdt_pred - np.asarray(targets, dtype=np.float64)) ** 2)
         )
 
-        # 3. Agglomerative clustering
-        t0 = time.perf_counter()
-        agg_cold = ml.fit(agg_recipe, cluster_features)
-        agg_cold_s = time.perf_counter() - t0
-        _, agg_warm = measure_repeated(
-            lambda: ml.fit(agg_recipe, cluster_features),
-            warmup=warmup,
-            repeats=repeats,
-            synchronizer=_no_sync,
-        )
+        # 3. Agglomerative clustering (separate JIT lower/compile on JAX fallback)
+        agg_runner: Callable[[], Any]
+        if use_native:
+
+            def _run_agg_native() -> Any:
+                with _compute_execution_mode(True):
+                    return ml.fit(agg_recipe, cluster_features)
+
+            agg_runner = _run_agg_native
+            agg_cold, agg_cold_s = measure_synchronized(agg_runner)
+            _, agg_host_peak = host_allocation_peak(agg_runner)
+            agg_lowering_ms: float | None = None
+            agg_compile_ms: float | None = None
+            agg_compiler: dict[str, Any] | None = None
+            agg_exec_model = "native_compute_c_abi"
+        else:
+            agg_jit = jax.jit(lambda x: eqx.filter(ml.fit(agg_recipe, x), eqx.is_array))
+            agg_compiled, agg_comp = measure_lower_and_compile(
+                lambda: agg_jit.lower(cluster_features),
+                lambda lowered: lowered.compile(),
+            )
+            agg_compiler = _compiler_payload(
+                agg_compiled, source="xla-ml-agglomerative-fallback"
+            )
+
+            def _run_agg_fallback() -> Any:
+                return agg_compiled(cluster_features)
+
+            agg_runner = _run_agg_fallback
+            agg_cold, agg_cold_s = measure_synchronized(agg_runner)
+            _, agg_host_peak = host_allocation_peak(agg_runner)
+            agg_lowering_ms = 1_000.0 * agg_comp.lowering_seconds
+            agg_compile_ms = 1_000.0 * agg_comp.compilation_seconds
+            agg_exec_model = "compiled_jax"
+
         agg_objective = float(np.asarray(agg_cold.diagnostics.objective))
 
-        # 4. DBSCAN
-        t0 = time.perf_counter()
-        db_cold = ml.fit(dbscan_recipe, cluster_features)
-        db_cold_s = time.perf_counter() - t0
-        _, db_warm = measure_repeated(
-            lambda: ml.fit(dbscan_recipe, cluster_features),
-            warmup=warmup,
-            repeats=repeats,
-            synchronizer=_no_sync,
-        )
+        # 4. DBSCAN (separate JIT lower/compile on JAX fallback)
+        db_runner: Callable[[], Any]
+        if use_native:
+
+            def _run_dbscan_native() -> Any:
+                with _compute_execution_mode(True):
+                    return ml.fit(dbscan_recipe, cluster_features)
+
+            db_runner = _run_dbscan_native
+            db_cold, db_cold_s = measure_synchronized(db_runner)
+            _, db_host_peak = host_allocation_peak(db_runner)
+            db_lowering_ms: float | None = None
+            db_compile_ms: float | None = None
+            db_compiler: dict[str, Any] | None = None
+            db_exec_model = "native_compute_c_abi"
+        else:
+            db_jit = jax.jit(lambda x: eqx.filter(ml.fit(dbscan_recipe, x), eqx.is_array))
+            db_compiled, db_comp = measure_lower_and_compile(
+                lambda: db_jit.lower(cluster_features),
+                lambda lowered: lowered.compile(),
+            )
+            db_compiler = _compiler_payload(db_compiled, source="xla-ml-dbscan-fallback")
+
+            def _run_dbscan_fallback() -> Any:
+                return db_compiled(cluster_features)
+
+            db_runner = _run_dbscan_fallback
+            db_cold, db_cold_s = measure_synchronized(db_runner)
+            _, db_host_peak = host_allocation_peak(db_runner)
+            db_lowering_ms = 1_000.0 * db_comp.lowering_seconds
+            db_compile_ms = 1_000.0 * db_comp.compilation_seconds
+            db_exec_model = "compiled_jax"
+
         db_active_clusters = int(
             np.count_nonzero(np.asarray(db_cold.diagnostics.active_clusters))
         )
         db_objective = float(np.asarray(db_cold.diagnostics.objective))
 
-    record: dict[str, Any] = {
+    tree_exec_model = "native_compute_c_abi" if use_native else "host_looped_jax"
+    return {
+        "runners": {
+            "cart": _run_cart,
+            "gbdt": _run_gbdt,
+            "agglomerative": agg_runner,
+            "dbscan": db_runner,
+        },
+        "meta": {
+            "cart_exec_model": tree_exec_model,
+            "cart_cold_s": cart_cold_s,
+            "cart_mse": cart_mse,
+            "cart_logical_bytes": logical_array_bytes(cart_cold),
+            "cart_host_peak": cart_host_peak,
+            "gbdt_exec_model": tree_exec_model,
+            "gbdt_cold_s": gbdt_cold_s,
+            "gbdt_mse": gbdt_mse,
+            "gbdt_logical_bytes": logical_array_bytes(gbdt_cold),
+            "gbdt_host_peak": gbdt_host_peak,
+            "agg_exec_model": agg_exec_model,
+            "agg_lowering_ms": agg_lowering_ms,
+            "agg_compile_ms": agg_compile_ms,
+            "agg_compiler": agg_compiler,
+            "agg_cold_s": agg_cold_s,
+            "agg_valid": bool(np.asarray(agg_cold.diagnostics.valid)),
+            "agg_objective": agg_objective,
+            "agg_logical_bytes": logical_array_bytes(agg_cold),
+            "agg_host_peak": agg_host_peak,
+            "db_exec_model": db_exec_model,
+            "db_lowering_ms": db_lowering_ms,
+            "db_compile_ms": db_compile_ms,
+            "db_compiler": db_compiler,
+            "db_cold_s": db_cold_s,
+            "db_valid": bool(np.asarray(db_cold.diagnostics.valid)),
+            "db_active_clusters": db_active_clusters,
+            "db_objective": db_objective,
+            "db_logical_bytes": logical_array_bytes(db_cold),
+            "db_host_peak": db_host_peak,
+        },
+        "artifacts": {
+            "cart_pred": cart_pred,
+            "gbdt_pred": gbdt_pred,
+            "agg_objective": agg_objective,
+            "db_active_clusters": db_active_clusters,
+            "db_objective": db_objective,
+        },
+    }
+
+
+def _build_mode_record(
+    meta: Mapping[str, Any],
+    warm: Mapping[str, DurationDistribution],
+    /,
+) -> dict[str, Any]:
+    return {
         "status": "ok",
         "cart": {
-            "cold_ms": 1_000.0 * cart_cold_s,
-            "warm": cart_warm.to_milliseconds_dict(),
-            "train_mse": _finite(cart_mse),
+            "execution_model": meta["cart_exec_model"],
+            "cold_ms": 1_000.0 * meta["cart_cold_s"],
+            "warm": warm["cart"].to_milliseconds_dict(),
+            "train_mse": _finite(meta["cart_mse"]),
+            "logical_output_bytes": meta["cart_logical_bytes"],
+            "host_allocation_peak_bytes": meta["cart_host_peak"],
         },
         "gbdt": {
-            "cold_ms": 1_000.0 * gbdt_cold_s,
-            "warm": gbdt_warm.to_milliseconds_dict(),
-            "train_mse": _finite(gbdt_mse),
+            "execution_model": meta["gbdt_exec_model"],
+            "cold_ms": 1_000.0 * meta["gbdt_cold_s"],
+            "warm": warm["gbdt"].to_milliseconds_dict(),
+            "train_mse": _finite(meta["gbdt_mse"]),
+            "logical_output_bytes": meta["gbdt_logical_bytes"],
+            "host_allocation_peak_bytes": meta["gbdt_host_peak"],
         },
         "agglomerative": {
-            "cold_ms": 1_000.0 * agg_cold_s,
-            "warm": agg_warm.to_milliseconds_dict(),
-            "valid": bool(np.asarray(agg_cold.diagnostics.valid)),
-            "objective": _finite(agg_objective),
+            "execution_model": meta["agg_exec_model"],
+            "lowering_ms": meta["agg_lowering_ms"],
+            "compile_ms": meta["agg_compile_ms"],
+            "compiler": meta["agg_compiler"],
+            "cold_ms": 1_000.0 * meta["agg_cold_s"],
+            "warm": warm["agglomerative"].to_milliseconds_dict(),
+            "valid": meta["agg_valid"],
+            "objective": _finite(meta["agg_objective"]),
+            "logical_output_bytes": meta["agg_logical_bytes"],
+            "host_allocation_peak_bytes": meta["agg_host_peak"],
         },
         "dbscan": {
-            "cold_ms": 1_000.0 * db_cold_s,
-            "warm": db_warm.to_milliseconds_dict(),
-            "valid": bool(np.asarray(db_cold.diagnostics.valid)),
-            "active_clusters": db_active_clusters,
-            "objective": _finite(db_objective),
+            "execution_model": meta["db_exec_model"],
+            "lowering_ms": meta["db_lowering_ms"],
+            "compile_ms": meta["db_compile_ms"],
+            "compiler": meta["db_compiler"],
+            "cold_ms": 1_000.0 * meta["db_cold_s"],
+            "warm": warm["dbscan"].to_milliseconds_dict(),
+            "valid": meta["db_valid"],
+            "active_clusters": meta["db_active_clusters"],
+            "objective": _finite(meta["db_objective"]),
+            "logical_output_bytes": meta["db_logical_bytes"],
+            "host_allocation_peak_bytes": meta["db_host_peak"],
         },
     }
-    artifacts: dict[str, Any] = {
-        "cart_pred": cart_pred,
-        "gbdt_pred": gbdt_pred,
-        "agg_objective": agg_objective,
-        "db_active_clusters": db_active_clusters,
-        "db_objective": db_objective,
-    }
-    return record, artifacts
 
 
 def _measure_size(
@@ -267,13 +414,11 @@ def _measure_size(
     seed: int,
     has_native: bool,
 ) -> dict[str, Any]:
-    t_prep = time.perf_counter()
-    features, targets, cluster_features = _generate_dataset(
-        num_samples, num_features, num_clusters, seed
+    (features, targets, cluster_features), prep_seconds = measure_synchronized(
+        lambda: _generate_dataset(num_samples, num_features, num_clusters, seed)
     )
-    prep_seconds = time.perf_counter() - t_prep
 
-    fallback_rec, fallback_art = _benchmark_mode(
+    fallback_prep = _prepare_mode(
         features,
         targets,
         cluster_features,
@@ -282,11 +427,11 @@ def _measure_size(
         num_clusters=num_clusters,
         dbscan_radius=dbscan_radius,
         use_native=False,
-        warmup=warmup,
-        repeats=repeats,
     )
+    phase_names = ("cart", "gbdt", "agglomerative", "dbscan")
+
     if has_native:
-        native_rec, native_art = _benchmark_mode(
+        native_prep = _prepare_mode(
             features,
             targets,
             cluster_features,
@@ -295,10 +440,31 @@ def _measure_size(
             num_clusters=num_clusters,
             dbscan_radius=dbscan_radius,
             use_native=True,
-            warmup=warmup,
-            repeats=repeats,
         )
+        fallback_warm: dict[str, DurationDistribution] = {}
+        native_warm: dict[str, DurationDistribution] = {}
+        paired_schedules: dict[str, list[list[str]]] = {}
+        for phase in phase_names:
+            _, paired = measure_paired_alternating(
+                [
+                    ("fallback", fallback_prep["runners"][phase]),
+                    ("native", native_prep["runners"][phase]),
+                ],
+                warmup=warmup,
+                repeats=repeats,
+            )
+            fallback_warm[phase] = paired.distributions["fallback"]
+            native_warm[phase] = paired.distributions["native"]
+            paired_schedules[phase] = [list(order) for order in paired.order_schedule]
+
+        fallback_rec = _build_mode_record(fallback_prep["meta"], fallback_warm)
+        native_rec = _build_mode_record(native_prep["meta"], native_warm)
+        fallback_art = fallback_prep["artifacts"]
+        native_art = native_prep["artifacts"]
+
         comparison: dict[str, Any] = {
+            "pairing": "alternating",
+            "paired_order_schedules": paired_schedules,
             "cart_pred_max_abs_diff": _finite(
                 float(np.max(np.abs(native_art["cart_pred"] - fallback_art["cart_pred"])))
             ),
@@ -334,6 +500,15 @@ def _measure_size(
             },
         }
     else:
+        fallback_warm = {}
+        for phase in phase_names:
+            _, dist = measure_repeated(
+                fallback_prep["runners"][phase],
+                warmup=warmup,
+                repeats=repeats,
+            )
+            fallback_warm[phase] = dist
+        fallback_rec = _build_mode_record(fallback_prep["meta"], fallback_warm)
         native_rec = {
             "status": "unavailable",
             "reason": "Install phydrax[compute] or set PHYDRAX_COMPUTE_LIBRARY.",
@@ -345,6 +520,11 @@ def _measure_size(
         "num_features": num_features,
         "cluster_features": cluster_features.shape[1],
         "preparation_ms": 1_000.0 * prep_seconds,
+        "logical_input_bytes": {
+            "features": logical_array_bytes(features),
+            "targets": logical_array_bytes(targets),
+            "cluster_features": logical_array_bytes(cluster_features),
+        },
         "native": native_rec,
         "fallback": fallback_rec,
         "comparison": comparison,
@@ -387,6 +567,7 @@ def main() -> None:
     driver = Path(__file__).resolve()
     identity = capture_benchmark_identity(driver.parents[1], driver, EVIDENCE_FIELDS)
     has_native = ml_compute_available()
+    compute_lib = load_compute() if has_native else None
 
     sizes = sorted(set(args.sizes))
     records = [
@@ -424,6 +605,13 @@ def main() -> None:
         },
         "native_compute": {
             "ml_compute_available": has_native,
+            "identity": compute_identity() if has_native else None,
+            "version": None if compute_lib is None else compute_lib.version,
+            "build_hash": None if compute_lib is None else compute_lib.build_hash,
+            "blas_registered": (
+                None if compute_lib is None else compute_lib.blas_registered
+            ),
+            "has_xla_ffi": None if compute_lib is None else compute_lib.has_xla_ffi,
         },
         "records": records,
     }

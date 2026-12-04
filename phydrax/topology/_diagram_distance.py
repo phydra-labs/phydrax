@@ -82,9 +82,11 @@ def _point_cost(
 
 def _diagonal_cost(birth: float, death: float, order: float) -> float:
     persistence = abs(death - birth)
-    return float(
-        persistence / 2.0 if np.isinf(order) else persistence / (2.0 ** (1.0 / order))
-    )
+    if np.isinf(order):
+        return float(0.5 * persistence)
+    if order <= 1.0:
+        return float(persistence)
+    return float(persistence * (2.0 ** (1.0 / order - 1.0)))
 
 
 def _augmented_cost(
@@ -193,7 +195,7 @@ def diagram_wasserstein_distance(
             ground_order=ground_,
         )
         return DiagramDistanceResult(
-            jnp.asarray(distance_value),
+            jnp.asarray(distance_value, dtype=jnp.float64),
             jnp.asarray(assignment, dtype=jnp.int32),
             jnp.asarray(is_valid, dtype=jnp.bool_),
             method=f"diagram-wasserstein-{order_}",
@@ -275,7 +277,7 @@ def diagram_bottleneck_distance(
             np.asarray(target.has_finite_death, dtype=np.bool_),
         )
         return DiagramDistanceResult(
-            jnp.asarray(distance_value),
+            jnp.asarray(distance_value, dtype=jnp.float64),
             jnp.asarray(assignment, dtype=jnp.int32),
             jnp.asarray(is_valid, dtype=jnp.bool_),
             method="diagram-bottleneck",

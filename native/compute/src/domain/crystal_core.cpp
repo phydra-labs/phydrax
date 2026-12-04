@@ -53,14 +53,18 @@ inline double det3_f64(const double m[9]) noexcept {
 }
 
 inline bool is_pd_3x3(const double g[9]) noexcept {
-  // Symmetric 3x3 Cholesky criterion matching positive-definite verification.
+  // Scale-invariant symmetric 3x3 Cholesky criterion matching positive-definite verification.
+  for (int i = 0; i < 9; ++i) {
+    if (!std::isfinite(g[i])) return false;
+  }
   const double g00 = g[0];
   const double g10 = 0.5 * (g[3] + g[1]);
   const double g11 = g[4];
   const double g20 = 0.5 * (g[6] + g[2]);
   const double g21 = 0.5 * (g[7] + g[5]);
   const double g22 = g[8];
-  const double scale = std::max({std::abs(g00), std::abs(g11), std::abs(g22), 1.0});
+  const double scale = std::max({std::abs(g00), std::abs(g11), std::abs(g22)});
+  if (!(scale > 0.0) || !std::isfinite(scale)) return false;
   const double tol = 1.0e-14 * scale;
   if (!(g00 > tol)) return false;
   const double l00 = std::sqrt(g00);
@@ -408,6 +412,58 @@ struct AdjGraph {
   }
 };
 
+int32_t validate_graph_view(const phx_crystal_graph_view* view) noexcept {
+  if (view == nullptr || view->n_nodes < 0 || view->label_width <= 0 || view->n_tetrahedral < 0 ||
+      view->n_double_bonds < 0) {
+    return PHX_COMPUTE_INVALID_ARGUMENT;
+  }
+  const int32_t n = view->n_nodes;
+  if (n > 0) {
+    if (view->node_labels == nullptr || view->adj_offsets == nullptr) {
+      return PHX_COMPUTE_INVALID_ARGUMENT;
+    }
+    if (view->adj_offsets[0] < 0) return PHX_COMPUTE_INVALID_ARGUMENT;
+    for (int32_t u = 0; u < n; ++u) {
+      if (view->adj_offsets[u + 1] < view->adj_offsets[u]) {
+        return PHX_COMPUTE_INVALID_ARGUMENT;
+      }
+    }
+    const int32_t total_e = view->adj_offsets[n];
+    if (total_e > view->adj_offsets[0] &&
+        (view->adj_neighbors == nullptr || view->adj_edge_labels == nullptr)) {
+      return PHX_COMPUTE_INVALID_ARGUMENT;
+    }
+    for (int32_t k = view->adj_offsets[0]; k < total_e; ++k) {
+      if (view->adj_neighbors[k] < 0 || view->adj_neighbors[k] >= n) {
+        return PHX_COMPUTE_INDEX_RANGE_ERROR;
+      }
+    }
+  }
+  if (view->n_tetrahedral > 0) {
+    if (view->tet_centers == nullptr || view->tet_signs == nullptr) {
+      return PHX_COMPUTE_INVALID_ARGUMENT;
+    }
+    for (int32_t k = 0; k < view->n_tetrahedral; ++k) {
+      if (view->tet_centers[k] < 0 || view->tet_centers[k] >= n) {
+        return PHX_COMPUTE_INDEX_RANGE_ERROR;
+      }
+    }
+  }
+  if (view->n_double_bonds > 0) {
+    if (view->db_a == nullptr || view->db_b == nullptr || view->db_c == nullptr ||
+        view->db_d == nullptr || view->db_signs == nullptr) {
+      return PHX_COMPUTE_INVALID_ARGUMENT;
+    }
+    for (int32_t k = 0; k < view->n_double_bonds; ++k) {
+      if (view->db_a[k] < 0 || view->db_a[k] >= n || view->db_b[k] < 0 || view->db_b[k] >= n ||
+          view->db_c[k] < 0 || view->db_c[k] >= n || view->db_d[k] < 0 || view->db_d[k] >= n) {
+        return PHX_COMPUTE_INDEX_RANGE_ERROR;
+      }
+    }
+  }
+  return PHX_COMPUTE_OK;
+}
+
 AdjGraph build_adj_graph(const phx_crystal_graph_view* view) {
   AdjGraph g;
   g.n = view->n_nodes;
@@ -429,15 +485,23 @@ AdjGraph build_adj_graph(const phx_crystal_graph_view* view) {
     const int32_t center = view->tet_centers[k];
     g.tet_sign[static_cast<std::size_t>(center)] = view->tet_signs[k];
     auto& nbs = g.tet_neighbors[static_cast<std::size_t>(center)];
+    nbs.clear();
     for (const auto& [nb, _] : g.adj[static_cast<std::size_t>(center)]) {
       nbs.push_back(nb);
     }
   }
   for (int32_t k = 0; k < view->n_double_bonds; ++k) {
-    const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(view->db_b[k])) << 32u) |
-                         static_cast<uint64_t>(static_cast<uint32_t>(view->db_c[k]));
-    g.double_bonds.emplace(key,
-                           std::array<int32_t, 3>{view->db_a[k], view->db_d[k], view->db_signs[k]});
+    int32_t a = view->db_a[k];
+    int32_t b = view->db_b[k];
+    int32_t c = view->db_c[k];
+    int32_t d = view->db_d[k];
+    if (b > c) {
+      std::swap(b, c);
+      std::swap(a, d);
+    }
+    const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(b)) << 32u) |
+                         static_cast<uint64_t>(static_cast<uint32_t>(c));
+    g.double_bonds.emplace(key, std::array<int32_t, 3>{a, d, view->db_signs[k]});
   }
   return g;
 }
@@ -641,6 +705,14 @@ PHX_COMPUTE_API int32_t phx_compute_crystal_enumerate_bases(
         max_basis_checks < 1 || max_bases < 1) {
       return PHX_COMPUTE_INVALID_ARGUMENT;
     }
+    if (!addressable(max_bases, 9, sizeof(int64_t))) {
+      return PHX_COMPUTE_INDEX_RANGE_ERROR;
+    }
+    for (int i = 0; i < 9; ++i) {
+      if (!std::isfinite(left_vectors[i]) || !std::isfinite(right_vectors[i])) {
+        return PHX_COMPUTE_NONFINITE_INPUT;
+      }
+    }
     *out_found_count = 0;
     *out_lattice_vectors = 0;
     *out_basis_checks = 0;
@@ -655,7 +727,14 @@ PHX_COMPUTE_API int32_t phx_compute_crystal_enumerate_bases(
                             right_vectors[r * 3 + 2] * right_vectors[c * 3 + 2];
       }
     }
+    if (!is_pd_3x3(target)) {
+      return PHX_COMPUTE_DEGENERATE_INPUT;
+    }
     const double lengths[3] = {std::sqrt(target[0]), std::sqrt(target[4]), std::sqrt(target[8])};
+    if (!(lengths[0] > 0.0) || !(lengths[1] > 0.0) || !(lengths[2] > 0.0) ||
+        !std::isfinite(lengths[0]) || !std::isfinite(lengths[1]) || !std::isfinite(lengths[2])) {
+      return PHX_COMPUTE_DEGENERATE_INPUT;
+    }
     const double max_len = std::max({lengths[0], lengths[1], lengths[2]});
 
     // Interplanar spacings of left_vectors.
@@ -806,13 +885,25 @@ PHX_COMPUTE_API int32_t phx_compute_crystal_match_threshold(
     if (n_atoms <= 0 || vectors == nullptr || left_frac == nullptr || left_species == nullptr ||
         right_frac == nullptr || right_species == nullptr || shift == nullptr ||
         out_feasible == nullptr || out_unique == nullptr || out_mapping == nullptr ||
-        out_displacement == nullptr) {
+        out_displacement == nullptr || !std::isfinite(threshold) || threshold < 0.0) {
       return PHX_COMPUTE_INVALID_ARGUMENT;
     }
-    if (!addressable(n_atoms, n_atoms, sizeof(double))) {
+    if (!addressable(n_atoms, n_atoms, sizeof(double)) ||
+        !addressable(n_atoms, 3, sizeof(double))) {
       return PHX_COMPUTE_INDEX_RANGE_ERROR;
     }
+    for (int i = 0; i < 9; ++i) {
+      if (!std::isfinite(vectors[i])) return PHX_COMPUTE_NONFINITE_INPUT;
+    }
+    for (int i = 0; i < 3; ++i) {
+      if (!std::isfinite(shift[i])) return PHX_COMPUTE_NONFINITE_INPUT;
+    }
     const std::size_t n = static_cast<std::size_t>(n_atoms);
+    for (std::size_t i = 0; i < n * 3; ++i) {
+      if (!std::isfinite(left_frac[i]) || !std::isfinite(right_frac[i])) {
+        return PHX_COMPUTE_NONFINITE_INPUT;
+      }
+    }
     *out_feasible = 0;
     *out_unique = 0;
     const double thresh_sq = threshold * threshold;
@@ -870,15 +961,37 @@ PHX_COMPUTE_API int32_t phx_compute_crystal_match_threshold(
           d0 -= std::nearbyint(d0);
           d1 -= std::nearbyint(d1);
           d2 -= std::nearbyint(d2);
-          const double cx = d0 * vectors[0] + d1 * vectors[3] + d2 * vectors[6];
-          const double cy = d0 * vectors[1] + d1 * vectors[4] + d2 * vectors[7];
-          const double cz = d0 * vectors[2] + d1 * vectors[5] + d2 * vectors[8];
-          const double sq = cx * cx + cy * cy + cz * cz;
-          sq_mat[a * m + b] = sq;
-          disp_mat[(a * m + b) * 3 + 0] = cx;
-          disp_mat[(a * m + b) * 3 + 1] = cy;
-          disp_mat[(a * m + b) * 3 + 2] = cz;
-          if (sq <= thresh_sq) {
+          // Search {-1, 0, 1}^3 lattice shifts after rounding so skewed/hexagonal/triclinic
+          // cells always find the exact shortest periodic image.
+          double best_sq = std::numeric_limits<double>::infinity();
+          double best_cx = 0.0;
+          double best_cy = 0.0;
+          double best_cz = 0.0;
+          constexpr int kShifts[3] = {0, -1, 1};
+          for (int s0 : kShifts) {
+            const double f0 = d0 + static_cast<double>(s0);
+            for (int s1 : kShifts) {
+              const double f1 = d1 + static_cast<double>(s1);
+              for (int s2 : kShifts) {
+                const double f2 = d2 + static_cast<double>(s2);
+                const double cx = f0 * vectors[0] + f1 * vectors[3] + f2 * vectors[6];
+                const double cy = f0 * vectors[1] + f1 * vectors[4] + f2 * vectors[7];
+                const double cz = f0 * vectors[2] + f1 * vectors[5] + f2 * vectors[8];
+                const double sq = cx * cx + cy * cy + cz * cz;
+                if (sq < best_sq) {
+                  best_sq = sq;
+                  best_cx = cx;
+                  best_cy = cy;
+                  best_cz = cz;
+                }
+              }
+            }
+          }
+          sq_mat[a * m + b] = best_sq;
+          disp_mat[(a * m + b) * 3 + 0] = best_cx;
+          disp_mat[(a * m + b) * 3 + 1] = best_cy;
+          disp_mat[(a * m + b) * 3 + 2] = best_cz;
+          if (best_sq <= thresh_sq) {
             val_mat[a * m + b] = 1;
             row_cnt[a] += 1;
             col_cnt[b] += 1;
@@ -945,9 +1058,18 @@ PHX_COMPUTE_API int32_t phx_compute_crystal_refine_colors(
         out_colors == nullptr) {
       return PHX_COMPUTE_INVALID_ARGUMENT;
     }
+    if (adj_offsets[0] < 0) return PHX_COMPUTE_INVALID_ARGUMENT;
+    for (int64_t u = 0; u < total_nodes; ++u) {
+      if (adj_offsets[u + 1] < adj_offsets[u]) return PHX_COMPUTE_INVALID_ARGUMENT;
+    }
     const int64_t total_edges = adj_offsets[total_nodes];
-    if (total_edges > 0 && (adj_neighbors == nullptr || adj_edge_labels == nullptr)) {
+    if (total_edges > adj_offsets[0] && (adj_neighbors == nullptr || adj_edge_labels == nullptr)) {
       return PHX_COMPUTE_INVALID_ARGUMENT;
+    }
+    for (int64_t e = adj_offsets[0]; e < total_edges; ++e) {
+      if (adj_neighbors[e] < 0 || static_cast<int64_t>(adj_neighbors[e]) >= total_nodes) {
+        return PHX_COMPUTE_INDEX_RANGE_ERROR;
+      }
     }
     if (!addressable(total_nodes, label_width, sizeof(int64_t))) {
       return PHX_COMPUTE_INDEX_RANGE_ERROR;
@@ -970,8 +1092,11 @@ PHX_COMPUTE_API int32_t phx_compute_crystal_correspond(
         out_status == nullptr || out_nodes_visited == nullptr) {
       return PHX_COMPUTE_INVALID_ARGUMENT;
     }
-    if (max_mappings < 1 || max_nodes < 1 || source->n_nodes < 0 || target->n_nodes < 0 ||
-        source->label_width <= 0 || source->label_width != target->label_width) {
+    const int32_t src_v = validate_graph_view(source);
+    if (src_v != PHX_COMPUTE_OK) return src_v;
+    const int32_t tgt_v = validate_graph_view(target);
+    if (tgt_v != PHX_COMPUTE_OK) return tgt_v;
+    if (max_mappings < 1 || max_nodes < 1 || source->label_width != target->label_width) {
       return PHX_COMPUTE_INVALID_ARGUMENT;
     }
     *out_num_mappings = 0;
@@ -987,8 +1112,10 @@ PHX_COMPUTE_API int32_t phx_compute_crystal_correspond(
       *out_status = 0;  // complete
       return PHX_COMPUTE_OK;
     }
-    if (out_mappings == nullptr || !addressable(max_mappings, n, sizeof(int32_t))) {
-      return PHX_COMPUTE_INVALID_ARGUMENT;
+    if (out_mappings == nullptr) return PHX_COMPUTE_INVALID_ARGUMENT;
+    if (!addressable(max_mappings, n, sizeof(int32_t)) ||
+        !addressable(static_cast<int64_t>(2) * n, source->label_width, sizeof(int64_t))) {
+      return PHX_COMPUTE_INDEX_RANGE_ERROR;
     }
 
     // Joint 1-WL color refinement on (source, target).
@@ -999,24 +1126,27 @@ PHX_COMPUTE_API int32_t phx_compute_crystal_correspond(
     std::copy(target->node_labels, target->node_labels + nu * lw,
               joint_labels.begin() + static_cast<std::ptrdiff_t>(nu * lw));
 
-    const int32_t src_e = source->adj_offsets[n];
-    const int32_t tgt_e = target->adj_offsets[n];
+    const int32_t src_e0 = source->adj_offsets[0];
+    const int32_t tgt_e0 = target->adj_offsets[0];
+    const std::size_t src_e = static_cast<std::size_t>(source->adj_offsets[n] - src_e0);
+    const std::size_t tgt_e = static_cast<std::size_t>(target->adj_offsets[n] - tgt_e0);
     std::vector<int64_t> joint_off(2 * nu + 1, 0);
-    std::vector<int32_t> joint_nb(static_cast<std::size_t>(src_e + tgt_e));
-    std::vector<int32_t> joint_el(static_cast<std::size_t>(src_e + tgt_e));
+    std::vector<int32_t> joint_nb(src_e + tgt_e);
+    std::vector<int32_t> joint_el(src_e + tgt_e);
     for (int32_t u = 0; u <= n; ++u)
-      joint_off[static_cast<std::size_t>(u)] = source->adj_offsets[u];
+      joint_off[static_cast<std::size_t>(u)] =
+          static_cast<int64_t>(source->adj_offsets[u] - src_e0);
     for (int32_t u = 1; u <= n; ++u) {
       joint_off[nu + static_cast<std::size_t>(u)] =
-          static_cast<int64_t>(src_e) + target->adj_offsets[u];
+          static_cast<int64_t>(src_e) + static_cast<int64_t>(target->adj_offsets[u] - tgt_e0);
     }
-    for (int32_t k = 0; k < src_e; ++k) {
-      joint_nb[static_cast<std::size_t>(k)] = source->adj_neighbors[k];
-      joint_el[static_cast<std::size_t>(k)] = source->adj_edge_labels[k];
+    for (std::size_t k = 0; k < src_e; ++k) {
+      joint_nb[k] = source->adj_neighbors[static_cast<std::size_t>(src_e0) + k];
+      joint_el[k] = source->adj_edge_labels[static_cast<std::size_t>(src_e0) + k];
     }
-    for (int32_t k = 0; k < tgt_e; ++k) {
-      joint_nb[static_cast<std::size_t>(src_e + k)] = target->adj_neighbors[k] + n;
-      joint_el[static_cast<std::size_t>(src_e + k)] = target->adj_edge_labels[k];
+    for (std::size_t k = 0; k < tgt_e; ++k) {
+      joint_nb[src_e + k] = target->adj_neighbors[static_cast<std::size_t>(tgt_e0) + k] + n;
+      joint_el[src_e + k] = target->adj_edge_labels[static_cast<std::size_t>(tgt_e0) + k];
     }
 
     std::vector<int32_t> joint_colors;
@@ -1048,6 +1178,19 @@ PHX_COMPUTE_API int32_t phx_compute_crystal_correspond(
 
     const AdjGraph sg = build_adj_graph(source);
     const AdjGraph tg = build_adj_graph(target);
+
+    // Symmetric stereo count check: bijective stereo preservation requires equal counts of
+    // tetrahedral centers and double-bond stereocenters in source and target.
+    std::size_t src_tet_cnt = 0;
+    std::size_t tgt_tet_cnt = 0;
+    for (std::size_t u = 0; u < nu; ++u) {
+      if (sg.tet_sign[u] != 0) ++src_tet_cnt;
+      if (tg.tet_sign[u] != 0) ++tgt_tet_cnt;
+    }
+    if (src_tet_cnt != tgt_tet_cnt || sg.double_bonds.size() != tg.double_bonds.size()) {
+      *out_status = 1;
+      return PHX_COMPUTE_OK;
+    }
 
     // Search order matching _search_order(source, src_colors, fixed_src).
     int32_t max_color = 0;
@@ -1161,6 +1304,10 @@ PHX_COMPUTE_API int32_t phx_compute_crystal_correspond(
           tgt_colors[static_cast<std::size_t>(image)]) {
         return false;
       }
+      if ((sg.tet_sign[static_cast<std::size_t>(atom)] != 0) !=
+          (tg.tet_sign[static_cast<std::size_t>(image)] != 0)) {
+        return false;
+      }
       int32_t mapped_src = 0;
       for (const auto& [nb, el] : sg.adj[static_cast<std::size_t>(atom)]) {
         const int32_t m_nb = mapping[static_cast<std::size_t>(nb)];
@@ -1266,7 +1413,8 @@ PHX_COMPUTE_API int32_t phx_compute_crystal_correspond(
       *out_num_mappings = emit;
       for (int32_t k = 0; k < emit; ++k) {
         std::copy(found[static_cast<std::size_t>(k)].begin(),
-                  found[static_cast<std::size_t>(k)].end(), out_mappings + k * n);
+                  found[static_cast<std::size_t>(k)].end(),
+                  out_mappings + static_cast<std::size_t>(k) * nu);
       }
       return PHX_COMPUTE_OK;
     }
@@ -1275,7 +1423,8 @@ PHX_COMPUTE_API int32_t phx_compute_crystal_correspond(
       *out_num_mappings = max_mappings;
       for (int32_t k = 0; k < max_mappings; ++k) {
         std::copy(found[static_cast<std::size_t>(k)].begin(),
-                  found[static_cast<std::size_t>(k)].end(), out_mappings + k * n);
+                  found[static_cast<std::size_t>(k)].end(),
+                  out_mappings + static_cast<std::size_t>(k) * nu);
       }
       return PHX_COMPUTE_OK;
     }
@@ -1318,6 +1467,9 @@ PHX_COMPUTE_API int32_t phx_compute_crystal_kekule_match(
 
     std::vector<std::vector<int32_t>> arom_bonds(na);
     for (int32_t i = 0; i < n_bonds; ++i) {
+      if (bond_u[i] < 0 || bond_u[i] >= n_atoms || bond_v[i] < 0 || bond_v[i] >= n_atoms) {
+        return PHX_COMPUTE_INDEX_RANGE_ERROR;
+      }
       if (bond_orders[i] == 4) {
         arom_bonds[static_cast<std::size_t>(bond_u[i])].push_back(i);
         arom_bonds[static_cast<std::size_t>(bond_v[i])].push_back(i);
@@ -1328,6 +1480,9 @@ PHX_COMPUTE_API int32_t phx_compute_crystal_kekule_match(
       if (flexible_mask[a] != 0) eligible[a] = 1;
     }
     for (int32_t k = 0; k < n_required; ++k) {
+      if (required_atoms[k] < 0 || required_atoms[k] >= n_atoms) {
+        return PHX_COMPUTE_INDEX_RANGE_ERROR;
+      }
       eligible[static_cast<std::size_t>(required_atoms[k])] = 1;
     }
 
@@ -1383,8 +1538,22 @@ PHX_COMPUTE_API int32_t phx_compute_crystal_ring_through(int32_t n_atoms,
         out_ring_size == nullptr) {
       return PHX_COMPUTE_INVALID_ARGUMENT;
     }
-    if (adj_offsets[n_atoms] > 0 && adj_neighbors == nullptr) {
+    if (adj_offsets[0] < 0) return PHX_COMPUTE_INVALID_ARGUMENT;
+    for (int32_t u = 0; u < n_atoms; ++u) {
+      if (adj_offsets[u + 1] < adj_offsets[u]) return PHX_COMPUTE_INVALID_ARGUMENT;
+    }
+    if (adj_offsets[n_atoms] > adj_offsets[0] && adj_neighbors == nullptr) {
       return PHX_COMPUTE_INVALID_ARGUMENT;
+    }
+    for (int32_t e = adj_offsets[0]; e < adj_offsets[n_atoms]; ++e) {
+      if (adj_neighbors[e] < 0 || adj_neighbors[e] >= n_atoms) {
+        return PHX_COMPUTE_INDEX_RANGE_ERROR;
+      }
+    }
+    for (int32_t k = 0; k < path_len; ++k) {
+      if (path[k] < 0 || path[k] >= n_atoms) {
+        return PHX_COMPUTE_INDEX_RANGE_ERROR;
+      }
     }
     *out_ring_size = -1;
     const int32_t start = path[path_len - 1];

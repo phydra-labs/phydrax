@@ -7,8 +7,7 @@
 from __future__ import annotations
 
 import ctypes
-import sys
-import threading
+import math
 from collections.abc import Sequence
 from fractions import Fraction
 from typing import Any
@@ -19,15 +18,22 @@ from ._runtime import (
     _data_pointer,
     _I32,
     _I64,
+    _int32_argument,
     _load_library,
+    _native_integer_array,
+    _nonnegative_capacity,
     _P,
+    _raise_for_call,
+    _validate_csr_offsets,
     meshcore_available,
     MeshcoreStatus,
     MeshcoreUnavailableError,
+    register_signatures,
 )
 
 
 _WORD_LIMBS_SEQUENCE = (4, 8, 16)
+_I64_MAX = int(np.iinfo(np.int64).max)
 
 
 class _TSplineExtension(ctypes.Structure):
@@ -84,45 +90,44 @@ _SIGNATURES_MAP: dict[str, tuple[Any, tuple[Any, ...]]] = {
     ),
 }
 
-_SYMBOL_CACHE_LOCK = threading.Lock()
-_SYMBOL_CACHE: dict[tuple[str, str, str], Any] = {}
-
-
-def _is_available() -> bool:
-    package = sys.modules.get("phydrax._meshcore")
-    if package is not None:
-        override = getattr(package, "meshcore_available", None)
-        if callable(override) and override is not meshcore_available:
-            return bool(override())
-    return meshcore_available()
+register_signatures(_SIGNATURES_MAP)
 
 
 def _resolve_symbol(name: str, /) -> Any:
-    if not _is_available():
+    if not meshcore_available():
         return None
     try:
         library = _load_library()
     except MeshcoreUnavailableError:
         return None
-    cache_key = (str(library.path), library.build_hash, name)
-    with _SYMBOL_CACHE_LOCK:
-        if cache_key in _SYMBOL_CACHE:
-            return _SYMBOL_CACHE[cache_key]
-        restype, argtypes = _SIGNATURES_MAP[name]
-        try:
-            function = library._library[name]
-        except AttributeError:
-            function = None
-        if function is not None:
-            function.restype = restype
-            function.argtypes = argtypes
-        _SYMBOL_CACHE[cache_key] = function
-        return function
+    try:
+        return library[name]
+    except KeyError:
+        return None
+
+
+def _real_array(value: object, name: str, /) -> np.ndarray:
+    array = np.asarray(value)
+    if array.dtype.kind not in "fiu":
+        raise TypeError(f"{name} must be a real numeric array.")
+    return np.ascontiguousarray(array, dtype=np.float64)
+
+
+def _check_status_or_escalate(status: int, operation: str, /) -> bool:
+    """Return True on OK, False on documented domain escalation, else raise."""
+    if status == MeshcoreStatus.OK:
+        return True
+    if status in (MeshcoreStatus.RANGE_ERROR, MeshcoreStatus.UNRESOLVED):
+        return False
+    _raise_for_call(status, operation)
+    return False
 
 
 def _select_starting_limbs(values: Sequence[Fraction], /) -> tuple[int, ...]:
     max_bits = 1
     for value in values:
+        if not isinstance(value, Fraction):
+            raise TypeError("Exact spline inputs must contain Fraction values.")
         nb = value.numerator.bit_length()
         db = value.denominator.bit_length()
         if nb > max_bits:
@@ -177,25 +182,41 @@ def bspline_bezier_extract_f64(
     knots: np.ndarray, controls: np.ndarray, degree: int, /
 ) -> tuple[np.ndarray, np.ndarray] | None:
     """Native binary64 Boehm knot-insertion Bezier extraction along axis 0."""
+    degree_ = _int32_argument(degree, "degree")
+    if degree_ < 1:
+        raise ValueError("B-spline degree must be at least 1.")
+    knots_c = _real_array(knots, "knots")
+    if knots_c.ndim != 1:
+        raise ValueError("knots must be a 1-D array.")
+    controls_c = _real_array(controls, "controls")
+    if controls_c.ndim < 1 or controls_c.shape[0] <= 0:
+        raise ValueError(
+            "controls must have at least one dimension and positive axis-0 extent."
+        )
+    control_count = controls_c.shape[0]
+    if knots_c.shape[0] != control_count + degree_ + 1:
+        raise ValueError(
+            f"knots length ({knots_c.shape[0]}) must equal control_count + degree + 1 "
+            f"({control_count + degree_ + 1})."
+        )
+    trailing_shape = controls_c.shape[1:]
+    trailing_width = math.prod(trailing_shape)
+    if trailing_width <= 0:
+        raise ValueError("controls trailing dimensions must have positive product.")
     fn = _resolve_symbol("phx_mc_bspline_bezier_extract_f64")
     if fn is None:
         return None
-    knots_c = np.ascontiguousarray(knots, dtype=np.float64).reshape(-1)
-    controls_c = np.ascontiguousarray(controls, dtype=np.float64)
-    control_count = controls_c.shape[0]
-    trailing_shape = controls_c.shape[1:]
-    trailing_width = int(np.prod(trailing_shape)) if trailing_shape else 1
     flat_controls = controls_c.reshape((control_count, trailing_width))
 
     max_spans = max(1, control_count)
     out_span_count = np.zeros((1,), dtype=np.int64)
-    out_pieces = np.empty((max_spans, degree + 1, trailing_width), dtype=np.float64)
+    out_pieces = np.empty((max_spans, degree_ + 1, trailing_width), dtype=np.float64)
     out_bounds = np.empty((max_spans, 2), dtype=np.float64)
     status = int(
         fn(
             control_count,
             trailing_width,
-            degree,
+            degree_,
             _data_pointer(knots_c),
             _data_pointer(flat_controls),
             max_spans,
@@ -206,13 +227,13 @@ def bspline_bezier_extract_f64(
     )
     if status == MeshcoreStatus.CAPACITY_EXCEEDED:
         max_spans = int(out_span_count[0])
-        out_pieces = np.empty((max_spans, degree + 1, trailing_width), dtype=np.float64)
+        out_pieces = np.empty((max_spans, degree_ + 1, trailing_width), dtype=np.float64)
         out_bounds = np.empty((max_spans, 2), dtype=np.float64)
         status = int(
             fn(
                 control_count,
                 trailing_width,
-                degree,
+                degree_,
                 _data_pointer(knots_c),
                 _data_pointer(flat_controls),
                 max_spans,
@@ -221,10 +242,10 @@ def bspline_bezier_extract_f64(
                 _data_pointer(out_bounds),
             )
         )
-    if status != MeshcoreStatus.OK:
+    if not _check_status_or_escalate(status, "bspline_bezier_extract_f64"):
         return None
     spans = int(out_span_count[0])
-    pieces = out_pieces[:spans].reshape((spans, degree + 1, *trailing_shape))
+    pieces = out_pieces[:spans].reshape((spans, degree_ + 1, *trailing_shape))
     return pieces, out_bounds[:spans]
 
 
@@ -236,28 +257,48 @@ def bspline_bezier_extract_interval(
     /,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
     """Native outward-rounded interval Boehm knot-insertion Bezier extraction."""
+    degree_ = _int32_argument(degree, "degree")
+    if degree_ < 1:
+        raise ValueError("B-spline degree must be at least 1.")
+    knots_c = _real_array(knots, "knots")
+    if knots_c.ndim != 1:
+        raise ValueError("knots must be a 1-D array.")
+    lo_c = _real_array(controls_lower, "controls_lower")
+    hi_c = _real_array(controls_upper, "controls_upper")
+    if lo_c.ndim < 1 or lo_c.shape[0] <= 0:
+        raise ValueError(
+            "controls_lower must have at least one dimension and positive axis-0 extent."
+        )
+    if hi_c.shape != lo_c.shape:
+        raise ValueError(
+            f"controls_upper shape {hi_c.shape} must match controls_lower shape {lo_c.shape}."
+        )
+    control_count = lo_c.shape[0]
+    if knots_c.shape[0] != control_count + degree_ + 1:
+        raise ValueError(
+            f"knots length ({knots_c.shape[0]}) must equal control_count + degree + 1 "
+            f"({control_count + degree_ + 1})."
+        )
+    trailing_shape = lo_c.shape[1:]
+    trailing_width = math.prod(trailing_shape)
+    if trailing_width <= 0:
+        raise ValueError("controls trailing dimensions must have positive product.")
     fn = _resolve_symbol("phx_mc_bspline_bezier_extract_interval")
     if fn is None:
         return None
-    knots_c = np.ascontiguousarray(knots, dtype=np.float64).reshape(-1)
-    lo_c = np.ascontiguousarray(controls_lower, dtype=np.float64)
-    hi_c = np.ascontiguousarray(controls_upper, dtype=np.float64)
-    control_count = lo_c.shape[0]
-    trailing_shape = lo_c.shape[1:]
-    trailing_width = int(np.prod(trailing_shape)) if trailing_shape else 1
     flat_lo = lo_c.reshape((control_count, trailing_width))
     flat_hi = hi_c.reshape((control_count, trailing_width))
 
     max_spans = max(1, control_count)
     out_span_count = np.zeros((1,), dtype=np.int64)
-    out_lo = np.empty((max_spans, degree + 1, trailing_width), dtype=np.float64)
-    out_hi = np.empty((max_spans, degree + 1, trailing_width), dtype=np.float64)
+    out_lo = np.empty((max_spans, degree_ + 1, trailing_width), dtype=np.float64)
+    out_hi = np.empty((max_spans, degree_ + 1, trailing_width), dtype=np.float64)
     out_bounds = np.empty((max_spans, 2), dtype=np.float64)
     status = int(
         fn(
             control_count,
             trailing_width,
-            degree,
+            degree_,
             _data_pointer(knots_c),
             _data_pointer(flat_lo),
             _data_pointer(flat_hi),
@@ -270,14 +311,14 @@ def bspline_bezier_extract_interval(
     )
     if status == MeshcoreStatus.CAPACITY_EXCEEDED:
         max_spans = int(out_span_count[0])
-        out_lo = np.empty((max_spans, degree + 1, trailing_width), dtype=np.float64)
-        out_hi = np.empty((max_spans, degree + 1, trailing_width), dtype=np.float64)
+        out_lo = np.empty((max_spans, degree_ + 1, trailing_width), dtype=np.float64)
+        out_hi = np.empty((max_spans, degree_ + 1, trailing_width), dtype=np.float64)
         out_bounds = np.empty((max_spans, 2), dtype=np.float64)
         status = int(
             fn(
                 control_count,
                 trailing_width,
-                degree,
+                degree_,
                 _data_pointer(knots_c),
                 _data_pointer(flat_lo),
                 _data_pointer(flat_hi),
@@ -288,11 +329,11 @@ def bspline_bezier_extract_interval(
                 _data_pointer(out_bounds),
             )
         )
-    if status != MeshcoreStatus.OK:
+    if not _check_status_or_escalate(status, "bspline_bezier_extract_interval"):
         return None
     spans = int(out_span_count[0])
-    pieces_lo = out_lo[:spans].reshape((spans, degree + 1, *trailing_shape))
-    pieces_hi = out_hi[:spans].reshape((spans, degree + 1, *trailing_shape))
+    pieces_lo = out_lo[:spans].reshape((spans, degree_ + 1, *trailing_shape))
+    pieces_hi = out_hi[:spans].reshape((spans, degree_ + 1, *trailing_shape))
     return pieces_lo, pieces_hi, out_bounds[:spans]
 
 
@@ -300,10 +341,17 @@ def bspline_span_extract_exact(
     local_knots: Sequence[Fraction], degree: int, /
 ) -> tuple[tuple[Fraction, ...], ...] | None:
     """Native checked wide-integer exact univariate span extraction matrix."""
+    degree_ = _int32_argument(degree, "degree")
+    if degree_ < 0:
+        raise ValueError("B-spline degree must be non-negative.")
+    if len(local_knots) != 2 * degree_ + 2:
+        raise ValueError(
+            f"local_knots length ({len(local_knots)}) must equal 2 * degree + 2 ({2 * degree_ + 2})."
+        )
     fn = _resolve_symbol("phx_mc_bspline_span_extract_exact")
     if fn is None:
         return None
-    count = (degree + 1) * (degree + 1)
+    count = (degree_ + 1) * (degree_ + 1)
     for limbs in _select_starting_limbs(local_knots):
         packed = _pack_fractions(local_knots, limbs)
         if packed is None:
@@ -314,7 +362,7 @@ def bspline_span_extract_exact(
         out_den = np.empty((count * byte_width,), dtype=np.uint8)
         status = int(
             fn(
-                degree,
+                degree_,
                 limbs,
                 _data_pointer(lk_num),
                 _data_pointer(lk_den),
@@ -324,10 +372,12 @@ def bspline_span_extract_exact(
         )
         if status == MeshcoreStatus.RANGE_ERROR:
             continue
-        if status != MeshcoreStatus.OK:
+        if status == MeshcoreStatus.UNRESOLVED:
             return None
+        if status != MeshcoreStatus.OK:
+            _raise_for_call(status, "bspline_span_extract_exact")
         flat = _unpack_fractions(out_num, out_den, count, limbs)
-        width = degree + 1
+        width = degree_ + 1
         return tuple(flat[row * width : (row + 1) * width] for row in range(width))
     return None
 
@@ -341,11 +391,20 @@ def bspline_basis_extract_exact(
     /,
 ) -> tuple[Fraction, ...] | None:
     """Native checked wide-integer exact single-basis Bezier extraction."""
+    degree_ = _int32_argument(degree, "degree")
+    if degree_ < 0:
+        raise ValueError("B-spline degree must be non-negative.")
+    basis_index_ = _nonnegative_capacity(basis_index, "basis_index", _I64_MAX)
+    basis_count = len(knots) - degree_ - 1
+    if basis_count <= 0 or basis_index_ >= basis_count:
+        raise ValueError(
+            f"basis_index ({basis_index_}) must lie in [0, {max(0, basis_count)})."
+        )
     fn = _resolve_symbol("phx_mc_bspline_basis_extract_exact")
     if fn is None:
         return None
     all_inputs = (*knots, lower, upper)
-    count = degree + 1
+    count = degree_ + 1
     for limbs in _select_starting_limbs(all_inputs):
         packed_knots = _pack_fractions(knots, limbs)
         packed_lo = _pack_fractions((lower,), limbs)
@@ -361,8 +420,8 @@ def bspline_basis_extract_exact(
         status = int(
             fn(
                 len(knots),
-                degree,
-                basis_index,
+                degree_,
+                basis_index_,
                 limbs,
                 _data_pointer(k_num),
                 _data_pointer(k_den),
@@ -376,8 +435,10 @@ def bspline_basis_extract_exact(
         )
         if status == MeshcoreStatus.RANGE_ERROR:
             continue
-        if status != MeshcoreStatus.OK:
+        if status == MeshcoreStatus.UNRESOLVED:
             return None
+        if status != MeshcoreStatus.OK:
+            _raise_for_call(status, "bspline_basis_extract_exact")
         return _unpack_fractions(out_num, out_den, count, limbs)
     return None
 
@@ -386,12 +447,14 @@ def bernstein_product_1d_exact(
     left: Sequence[Fraction], right: Sequence[Fraction], /
 ) -> tuple[Fraction, ...] | None:
     """Native checked wide-integer exact 1D Bernstein product."""
-    fn = _resolve_symbol("phx_mc_bernstein_product_1d_exact")
-    if fn is None:
-        return None
     left_degree = len(left) - 1
     right_degree = len(right) - 1
     if left_degree < 0 or right_degree < 0:
+        raise ValueError("Bernstein coefficient sequences must be non-empty.")
+    _int32_argument(left_degree, "left_degree")
+    _int32_argument(right_degree, "right_degree")
+    fn = _resolve_symbol("phx_mc_bernstein_product_1d_exact")
+    if fn is None:
         return None
     out_count = left_degree + right_degree + 1
     all_inputs = (*left, *right)
@@ -418,8 +481,10 @@ def bernstein_product_1d_exact(
         )
         if status == MeshcoreStatus.RANGE_ERROR:
             continue
-        if status != MeshcoreStatus.OK:
+        if status == MeshcoreStatus.UNRESOLVED:
             return None
+        if status != MeshcoreStatus.OK:
+            _raise_for_call(status, "bernstein_product_1d_exact")
         return _unpack_fractions(out_num, out_den, out_count, limbs)
     return None
 
@@ -428,13 +493,21 @@ def bernstein_product_2d_exact(
     left: Sequence[Sequence[Fraction]], right: Sequence[Sequence[Fraction]], /
 ) -> tuple[tuple[Fraction, ...], ...] | None:
     """Native checked wide-integer exact 2D tensor Bernstein product."""
+    if not left or not left[0] or not right or not right[0]:
+        raise ValueError("2D Bernstein coefficient nets must be non-empty.")
+    lu, lv = len(left) - 1, len(left[0]) - 1
+    ru, rv = len(right) - 1, len(right[0]) - 1
+    if any(len(row) != lv + 1 for row in left) or any(
+        len(row) != rv + 1 for row in right
+    ):
+        raise ValueError("2D Bernstein coefficient nets must be rectangular.")
+    _int32_argument(lu, "left_u")
+    _int32_argument(lv, "left_v")
+    _int32_argument(ru, "right_u")
+    _int32_argument(rv, "right_v")
     fn = _resolve_symbol("phx_mc_bernstein_product_2d_exact")
     if fn is None:
         return None
-    if not left or not left[0] or not right or not right[0]:
-        return None
-    lu, lv = len(left) - 1, len(left[0]) - 1
-    ru, rv = len(right) - 1, len(right[0]) - 1
     flat_left = [value for row in left for value in row]
     flat_right = [value for row in right for value in row]
     out_u = lu + ru + 1
@@ -466,8 +539,10 @@ def bernstein_product_2d_exact(
         )
         if status == MeshcoreStatus.RANGE_ERROR:
             continue
-        if status != MeshcoreStatus.OK:
+        if status == MeshcoreStatus.UNRESOLVED:
             return None
+        if status != MeshcoreStatus.OK:
+            _raise_for_call(status, "bernstein_product_2d_exact")
         flat = _unpack_fractions(out_num, out_den, out_count, limbs)
         return tuple(flat[row * out_v : (row + 1) * out_v] for row in range(out_u))
     return None
@@ -487,13 +562,21 @@ def tspline_junction_extensions(
     | None
 ):
     """Native T-junction ray marching and ASTS closed-segment non-intersection test."""
+    verts_c = _native_integer_array(vertex_uv, "vertex_uv", np.dtype(np.int64))
+    edges_c = _native_integer_array(edge_verts, "edge_verts", np.dtype(np.int32))
+    axis_c = _native_integer_array(edge_axis, "edge_axis", np.dtype(np.uint8))
+    domain_c = _native_integer_array(domain_uv, "domain_uv", np.dtype(np.int64))
+    if verts_c.ndim != 2 or verts_c.shape[1] != 2:
+        raise ValueError("vertex_uv must have shape (vertex_count, 2).")
+    if edges_c.ndim != 2 or edges_c.shape[1] != 2:
+        raise ValueError("edge_verts must have shape (edge_count, 2).")
+    if axis_c.shape != (edges_c.shape[0],):
+        raise ValueError(f"edge_axis must have shape ({edges_c.shape[0]},).")
+    if domain_c.shape != (4,):
+        raise ValueError("domain_uv must have shape (4,).")
     fn = _resolve_symbol("phx_mc_tspline_junction_extensions")
     if fn is None:
         return None
-    verts_c = np.ascontiguousarray(vertex_uv, dtype=np.int64)
-    edges_c = np.ascontiguousarray(edge_verts, dtype=np.int32)
-    axis_c = np.ascontiguousarray(edge_axis, dtype=np.uint8)
-    domain_c = np.ascontiguousarray(domain_uv, dtype=np.int64)
     vertex_count = verts_c.shape[0]
     edge_count = edges_c.shape[0]
 
@@ -532,7 +615,7 @@ def tspline_junction_extensions(
                 _data_pointer(out_suitable),
             )
         )
-    if status != MeshcoreStatus.OK:
+    if not _check_status_or_escalate(status, "tspline_junction_extensions"):
         return None
     count = int(out_count[0])
     records = tuple(
@@ -563,13 +646,32 @@ def tspline_verify_trace_continuity(
     /,
 ) -> bool | None:
     """Native checked wide-integer exact cross-piece C^k trace continuity check."""
+    order = _int32_argument(continuity_order, "continuity_order")
+    if order < 0 or order > 3:
+        raise ValueError("continuity_order must lie in [0, 3].")
+    piece_count = len(piece_bounds)
+    flat_bounds: list[Fraction] = []
+    for bounds in piece_bounds:
+        if len(bounds) != 4:
+            raise ValueError("Each piece_bounds entry must have length 4.")
+        flat_bounds.extend(bounds)
+    offsets_c = _native_integer_array(
+        piece_row_offsets, "piece_row_offsets", np.dtype(np.int64)
+    )
+    anchors_c = _native_integer_array(anchor_rows, "anchor_rows", np.dtype(np.int32))
+    if anchors_c.ndim != 1:
+        raise ValueError("anchor_rows must be a 1-D integer sequence.")
+    _validate_csr_offsets(
+        offsets_c, piece_count, anchors_c.shape[0], "piece_row_offsets", exact_end=True
+    )
+    expected_ops = anchors_c.shape[0] * 16
+    if len(ops_flat) != expected_ops:
+        raise ValueError(
+            f"ops_flat length ({len(ops_flat)}) must equal anchor_rows length * 16 ({expected_ops})."
+        )
     fn = _resolve_symbol("phx_mc_tspline_verify_trace_continuity")
     if fn is None:
         return None
-    piece_count = len(piece_bounds)
-    flat_bounds = [value for bounds in piece_bounds for value in bounds]
-    offsets_c = np.ascontiguousarray(piece_row_offsets, dtype=np.int64)
-    anchors_c = np.ascontiguousarray(anchor_rows, dtype=np.int32)
     out_cont = np.zeros((1,), dtype=np.int32)
 
     all_inputs = (*flat_bounds, *ops_flat)
@@ -581,7 +683,7 @@ def tspline_verify_trace_continuity(
         status = int(
             fn(
                 piece_count,
-                continuity_order,
+                order,
                 limbs,
                 _data_pointer(p_bounds[0]),
                 _data_pointer(p_bounds[1]),
@@ -594,8 +696,10 @@ def tspline_verify_trace_continuity(
         )
         if status == MeshcoreStatus.RANGE_ERROR:
             continue
-        if status != MeshcoreStatus.OK:
+        if status == MeshcoreStatus.UNRESOLVED:
             return None
+        if status != MeshcoreStatus.OK:
+            _raise_for_call(status, "tspline_verify_trace_continuity")
         return bool(out_cont[0])
     return None
 
@@ -616,10 +720,26 @@ def tspline_piece_jacobian_bounds(
     | None
 ):
     """Native checked wide-integer piece denominator and rational derivative bounds."""
+    pieces = _nonnegative_capacity(piece_count, "piece_count", _I64_MAX)
+    dim = _int32_argument(ambient_dim, "ambient_dim")
+    if dim < 1:
+        raise ValueError("ambient_dim must be at least 1.")
+    expected_hom = pieces * 16 * (dim + 1)
+    if len(homogeneous_flat) != expected_hom:
+        raise ValueError(
+            f"homogeneous_flat length ({len(homogeneous_flat)}) must equal "
+            f"piece_count * 16 * (ambient_dim + 1) ({expected_hom})."
+        )
+    expected_widths = pieces * 2
+    if len(piece_widths_flat) != expected_widths:
+        raise ValueError(
+            f"piece_widths_flat length ({len(piece_widths_flat)}) must equal "
+            f"piece_count * 2 ({expected_widths})."
+        )
     fn = _resolve_symbol("phx_mc_tspline_piece_jacobian_bounds")
     if fn is None:
         return None
-    deriv_count = piece_count * ambient_dim * 2
+    deriv_count = pieces * dim * 2
     all_inputs = (*homogeneous_flat, *piece_widths_flat)
     for limbs in _select_starting_limbs(all_inputs):
         p_hom = _pack_fractions(homogeneous_flat, limbs)
@@ -628,17 +748,17 @@ def tspline_piece_jacobian_bounds(
             continue
         byte_width = 8 * limbs
         out_denom_pos = np.zeros((1,), dtype=np.int32)
-        out_valid = np.zeros((piece_count,), dtype=np.uint8)
-        out_dlo_n = np.zeros((piece_count * byte_width,), dtype=np.uint8)
-        out_dlo_d = np.zeros((piece_count * byte_width,), dtype=np.uint8)
+        out_valid = np.zeros((pieces,), dtype=np.uint8)
+        out_dlo_n = np.zeros((pieces * byte_width,), dtype=np.uint8)
+        out_dlo_d = np.zeros((pieces * byte_width,), dtype=np.uint8)
         out_lo_n = np.zeros((deriv_count * byte_width,), dtype=np.uint8)
         out_lo_d = np.zeros((deriv_count * byte_width,), dtype=np.uint8)
         out_hi_n = np.zeros((deriv_count * byte_width,), dtype=np.uint8)
         out_hi_d = np.zeros((deriv_count * byte_width,), dtype=np.uint8)
         status = int(
             fn(
-                piece_count,
-                ambient_dim,
+                pieces,
+                dim,
                 limbs,
                 _data_pointer(p_hom[0]),
                 _data_pointer(p_hom[1]),
@@ -656,23 +776,25 @@ def tspline_piece_jacobian_bounds(
         )
         if status == MeshcoreStatus.RANGE_ERROR:
             continue
-        if status != MeshcoreStatus.OK:
+        if status == MeshcoreStatus.UNRESOLVED:
             return None
+        if status != MeshcoreStatus.OK:
+            _raise_for_call(status, "tspline_piece_jacobian_bounds")
         valid_flags = tuple(bool(v) for v in out_valid)
-        denom_lowers = _unpack_fractions(out_dlo_n, out_dlo_d, piece_count, limbs)
+        denom_lowers = _unpack_fractions(out_dlo_n, out_dlo_d, pieces, limbs)
         # Only unpack valid pieces' derivative slots to avoid zero denominators on invalid pieces.
         deriv_pairs: list[tuple[Fraction, Fraction]] = []
         lo_mv_n = memoryview(out_lo_n).cast("B")
         lo_mv_d = memoryview(out_lo_d).cast("B")
         hi_mv_n = memoryview(out_hi_n).cast("B")
         hi_mv_d = memoryview(out_hi_d).cast("B")
-        for p in range(piece_count):
+        for p in range(pieces):
             if not valid_flags[p]:
-                for _ in range(ambient_dim * 2):
+                for _ in range(dim * 2):
                     deriv_pairs.append((Fraction(0), Fraction(0)))
                 continue
-            base = p * ambient_dim * 2
-            for k in range(ambient_dim * 2):
+            base = p * dim * 2
+            for k in range(dim * 2):
                 off = (base + k) * byte_width
                 lo_n = int.from_bytes(
                     lo_mv_n[off : off + byte_width], "little", signed=True
@@ -705,10 +827,23 @@ def tspline_solve_local_transfer(
     /,
 ) -> tuple[int, bool, tuple[tuple[Fraction, ...], ...] | None] | None:
     """Native checked wide-integer exact local dense solve A X = B."""
+    rows_ = _int32_argument(rows, "rows")
+    cols_ = _int32_argument(cols, "cols")
+    rhs_ = _int32_argument(rhs_count, "rhs_count")
+    if rows_ < 0 or cols_ < 0 or rhs_ < 0:
+        raise ValueError("rows, cols, and rhs_count must be non-negative.")
+    if len(a_flat) != rows_ * cols_:
+        raise ValueError(
+            f"a_flat length ({len(a_flat)}) must equal rows * cols ({rows_ * cols_})."
+        )
+    if len(b_flat) != rows_ * rhs_:
+        raise ValueError(
+            f"b_flat length ({len(b_flat)}) must equal rows * rhs_count ({rows_ * rhs_})."
+        )
     fn = _resolve_symbol("phx_mc_tspline_solve_local_transfer")
     if fn is None:
         return None
-    out_count = cols * rhs_count
+    out_count = cols_ * rhs_
     all_inputs = (*a_flat, *b_flat)
     for limbs in _select_starting_limbs(all_inputs):
         p_a = _pack_fractions(a_flat, limbs)
@@ -722,9 +857,9 @@ def tspline_solve_local_transfer(
         out_x_d = np.zeros((max(1, out_count) * byte_width,), dtype=np.uint8)
         status = int(
             fn(
-                rows,
-                cols,
-                rhs_count,
+                rows_,
+                cols_,
+                rhs_,
                 limbs,
                 _data_pointer(p_a[0]),
                 _data_pointer(p_a[1]),
@@ -738,14 +873,16 @@ def tspline_solve_local_transfer(
         )
         if status == MeshcoreStatus.RANGE_ERROR:
             continue
-        if status != MeshcoreStatus.OK:
+        if status == MeshcoreStatus.UNRESOLVED:
             return None
+        if status != MeshcoreStatus.OK:
+            _raise_for_call(status, "tspline_solve_local_transfer")
         rank = int(out_rank[0])
         consistent = bool(out_consistent[0])
-        if rank == cols and consistent:
+        if rank == cols_ and consistent:
             flat_x = _unpack_fractions(out_x_n, out_x_d, out_count, limbs)
             solutions = tuple(
-                flat_x[row * rhs_count : (row + 1) * rhs_count] for row in range(cols)
+                flat_x[row * rhs_ : (row + 1) * rhs_] for row in range(cols_)
             )
             return rank, True, solutions
         return rank, consistent, None

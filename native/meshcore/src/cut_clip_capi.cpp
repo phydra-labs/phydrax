@@ -15,6 +15,27 @@ bool valid_word_limbs(int32_t w) noexcept {
   return w == 4 || w == 8 || w == 16 || w == 32 || w == 64;
 }
 
+bool normal_nonzero(const double* n) noexcept {
+  const double len_sq = (n[0] * n[0] + n[1] * n[1]) + n[2] * n[2];
+  return std::isfinite(len_sq) && len_sq > 0.0;
+}
+
+bool valid_amr_fill_output(const phx_mc_amr_cut_cell_output* output) noexcept {
+  if (output->component_capacity < 0 || output->vertex_capacity < 0 || output->face_capacity < 0 ||
+      output->face_vertex_capacity < 0 || output->simplex_capacity < 0) {
+    return false;
+  }
+  if (output->vertex_points == nullptr) return true;
+  return output->vertex_is_cut != nullptr && output->vertex_grid_keys != nullptr &&
+         output->vertex_edge_frac != nullptr && output->vertex_references != nullptr &&
+         output->vertex_body_tags != nullptr && output->comp_measures != nullptr &&
+         output->comp_centroids != nullptr && output->comp_face_offsets != nullptr &&
+         output->comp_simplex_offsets != nullptr && output->face_vertex_offsets != nullptr &&
+         output->face_vertices != nullptr && output->face_kinds != nullptr &&
+         output->face_axes != nullptr && output->face_sides != nullptr &&
+         output->face_body_tags != nullptr && output->simplex_points != nullptr;
+}
+
 }  // namespace
 
 extern "C" {
@@ -65,8 +86,13 @@ int32_t phx_mc_amr_cut_cell_2d(const int64_t* cell_coord, int64_t divisions, con
     if (!fp_scope.established()) return PHX_MC_INTERNAL_ERROR;
     if (cell_coord == nullptr || lower == nullptr || upper == nullptr || references == nullptr ||
         physical == nullptr || phi == nullptr || body_tags == nullptr || output == nullptr ||
-        divisions < 1 || !std::isfinite(tolerance) || tolerance <= 0.0 || divisions > 4096) {
+        divisions < 1 || !std::isfinite(tolerance) || tolerance <= 0.0 || divisions > 4096 ||
+        !valid_amr_fill_output(output)) {
       return PHX_MC_INVALID_ARGUMENT;
+    }
+    for (int d = 0; d < 2; ++d) {
+      if (!std::isfinite(lower[d]) || !std::isfinite(upper[d])) return PHX_MC_NONFINITE_INPUT;
+      if (!(lower[d] < upper[d])) return PHX_MC_INVALID_ARGUMENT;
     }
     const int64_t samples = (divisions + 1) * (divisions + 1);
     for (int64_t i = 0; i < 2 * samples; ++i) {
@@ -91,8 +117,13 @@ int32_t phx_mc_amr_cut_cell_3d(const int64_t* cell_coord, int64_t divisions, con
     if (!fp_scope.established()) return PHX_MC_INTERNAL_ERROR;
     if (cell_coord == nullptr || lower == nullptr || upper == nullptr || references == nullptr ||
         physical == nullptr || phi == nullptr || body_tags == nullptr || output == nullptr ||
-        divisions < 1 || !std::isfinite(tolerance) || tolerance <= 0.0 || divisions > 256) {
+        divisions < 1 || !std::isfinite(tolerance) || tolerance <= 0.0 || divisions > 256 ||
+        !valid_amr_fill_output(output)) {
       return PHX_MC_INVALID_ARGUMENT;
+    }
+    for (int d = 0; d < 3; ++d) {
+      if (!std::isfinite(lower[d]) || !std::isfinite(upper[d])) return PHX_MC_NONFINITE_INPUT;
+      if (!(lower[d] < upper[d])) return PHX_MC_INVALID_ARGUMENT;
     }
     const int64_t samples = (divisions + 1) * (divisions + 1) * (divisions + 1);
     for (int64_t i = 0; i < 3 * samples; ++i) {
@@ -231,8 +262,12 @@ int32_t phx_mc_fracture_clip_cell_plane(
     if (vertex_count < 4 || face_count < 4 || vertices == nullptr || face_offsets == nullptr ||
         face_vertices == nullptr || face_normals == nullptr || plane_normal == nullptr ||
         out_vertex_count == nullptr || out_face_count == nullptr || out_fv_count == nullptr ||
-        !std::isfinite(plane_offset) || !std::isfinite(plane_tol) || plane_tol < 0.0 ||
-        face_offsets[0] != 0) {
+        out_vertex_capacity < 0 || out_face_capacity < 0 || out_fv_capacity < 0 ||
+        (out_vertices != nullptr && (out_face_offsets == nullptr || out_face_vertices == nullptr ||
+                                     out_face_normals == nullptr)) ||
+        !phx::mc::addressable(vertex_count, 3, sizeof(double)) ||
+        !phx::mc::addressable(face_count, 3, sizeof(double)) || !std::isfinite(plane_offset) ||
+        !std::isfinite(plane_tol) || plane_tol < 0.0 || face_offsets[0] != 0) {
       return PHX_MC_INVALID_ARGUMENT;
     }
     for (int64_t i = 0; i < 3 * vertex_count; ++i) {
@@ -244,8 +279,12 @@ int32_t phx_mc_fracture_clip_cell_plane(
     for (int i = 0; i < 3; ++i) {
       if (!std::isfinite(plane_normal[i])) return PHX_MC_NONFINITE_INPUT;
     }
+    if (!normal_nonzero(plane_normal)) return PHX_MC_INVALID_INPUT;
     for (int64_t f = 0; f < face_count; ++f) {
-      if (face_offsets[f + 1] - face_offsets[f] < 3) return PHX_MC_INVALID_INPUT;
+      if (!normal_nonzero(face_normals + 3 * f)) return PHX_MC_INVALID_INPUT;
+      if (face_offsets[f + 1] < face_offsets[f] || face_offsets[f + 1] - face_offsets[f] < 3) {
+        return PHX_MC_INVALID_INPUT;
+      }
     }
     for (int64_t k = 0; k < face_offsets[face_count]; ++k) {
       if (face_vertices[k] < 0 || face_vertices[k] >= vertex_count) return PHX_MC_INVALID_INPUT;
@@ -271,18 +310,34 @@ int32_t phx_mc_fracture_clip_voronoi_cells(int64_t shell_vertex_count, const dou
     if (shell_vertex_count < 4 || shell_face_count < 4 || site_count < 1 ||
         shell_vertices == nullptr || shell_face_offsets == nullptr ||
         shell_face_vertices == nullptr || shell_face_normals == nullptr || sites == nullptr ||
-        output == nullptr || !std::isfinite(plane_tol) || plane_tol < 0.0 ||
-        !std::isfinite(min_volume) || min_volume < 0.0 || shell_face_offsets[0] != 0) {
+        output == nullptr || output->cell_capacity < 0 || output->vertex_capacity < 0 ||
+        output->face_capacity < 0 || output->fv_capacity < 0 ||
+        (output->vertices != nullptr &&
+         (output->cell_vertex_offsets == nullptr || output->cell_face_offsets == nullptr ||
+          output->face_vertex_offsets == nullptr || output->face_vertices == nullptr ||
+          output->face_normals == nullptr)) ||
+        !phx::mc::addressable(shell_vertex_count, 3, sizeof(double)) ||
+        !phx::mc::addressable(shell_face_count, 3, sizeof(double)) ||
+        !phx::mc::addressable(site_count, 3, sizeof(double)) || !std::isfinite(plane_tol) ||
+        plane_tol < 0.0 || !std::isfinite(min_volume) || min_volume < 0.0 ||
+        shell_face_offsets[0] != 0) {
       return PHX_MC_INVALID_ARGUMENT;
     }
     for (int64_t i = 0; i < 3 * shell_vertex_count; ++i) {
       if (!std::isfinite(shell_vertices[i])) return PHX_MC_NONFINITE_INPUT;
     }
+    for (int64_t i = 0; i < 3 * shell_face_count; ++i) {
+      if (!std::isfinite(shell_face_normals[i])) return PHX_MC_NONFINITE_INPUT;
+    }
     for (int64_t i = 0; i < 3 * site_count; ++i) {
       if (!std::isfinite(sites[i])) return PHX_MC_NONFINITE_INPUT;
     }
     for (int64_t f = 0; f < shell_face_count; ++f) {
-      if (shell_face_offsets[f + 1] - shell_face_offsets[f] < 3) return PHX_MC_INVALID_INPUT;
+      if (!normal_nonzero(shell_face_normals + 3 * f)) return PHX_MC_INVALID_INPUT;
+      if (shell_face_offsets[f + 1] < shell_face_offsets[f] ||
+          shell_face_offsets[f + 1] - shell_face_offsets[f] < 3) {
+        return PHX_MC_INVALID_INPUT;
+      }
     }
     for (int64_t k = 0; k < shell_face_offsets[shell_face_count]; ++k) {
       if (shell_face_vertices[k] < 0 || shell_face_vertices[k] >= shell_vertex_count) {
@@ -305,9 +360,11 @@ int32_t phx_mc_fracture_coplanar_interfaces(
   return phx::mc::guarded([&]() -> int32_t {
     const phx::mc::GradualNearestScope fp_scope;
     if (!fp_scope.established()) return PHX_MC_INTERNAL_ERROR;
-    if (cell_count < 0 || out_bond_count == nullptr || !std::isfinite(normal_tol) ||
-        normal_tol < 0.0 || !std::isfinite(plane_tol) || plane_tol < 0.0 ||
-        !std::isfinite(area_tol) || area_tol < 0.0 ||
+    if (cell_count < 0 || out_bond_capacity < 0 || out_bond_count == nullptr ||
+        (out_left != nullptr && (out_right == nullptr || out_areas == nullptr ||
+                                 out_normals == nullptr || out_centroids == nullptr)) ||
+        !std::isfinite(normal_tol) || normal_tol < 0.0 || !std::isfinite(plane_tol) ||
+        plane_tol < 0.0 || !std::isfinite(area_tol) || area_tol < 0.0 ||
         (cell_count > 0 &&
          (cell_vertex_offsets == nullptr || vertices == nullptr || cell_face_offsets == nullptr ||
           face_vertex_offsets == nullptr || face_vertices == nullptr || face_normals == nullptr ||
@@ -318,16 +375,43 @@ int32_t phx_mc_fracture_coplanar_interfaces(
       *out_bond_count = 0;
       return PHX_MC_OK;
     }
-    if (cell_vertex_offsets[0] != 0 || cell_face_offsets[0] != 0 || face_vertex_offsets[0] != 0) {
+    if (!phx::mc::addressable(cell_count, 3, sizeof(double)) || cell_vertex_offsets[0] != 0 ||
+        cell_face_offsets[0] != 0 || face_vertex_offsets[0] != 0) {
       return PHX_MC_INVALID_ARGUMENT;
+    }
+    for (int64_t c = 0; c < cell_count; ++c) {
+      if (cell_vertex_offsets[c + 1] < cell_vertex_offsets[c] ||
+          cell_face_offsets[c + 1] < cell_face_offsets[c]) {
+        return PHX_MC_INVALID_INPUT;
+      }
     }
     const int64_t total_v = cell_vertex_offsets[cell_count];
     const int64_t total_f = cell_face_offsets[cell_count];
+    if (!phx::mc::addressable(total_v, 3, sizeof(double)) ||
+        !phx::mc::addressable(total_f, 3, sizeof(double))) {
+      return PHX_MC_INVALID_ARGUMENT;
+    }
     for (int64_t i = 0; i < 3 * total_v; ++i) {
       if (!std::isfinite(vertices[i])) return PHX_MC_NONFINITE_INPUT;
     }
     for (int64_t i = 0; i < 3 * total_f; ++i) {
       if (!std::isfinite(face_normals[i])) return PHX_MC_NONFINITE_INPUT;
+    }
+    for (int64_t f = 0; f < total_f; ++f) {
+      if (!normal_nonzero(face_normals + 3 * f)) return PHX_MC_INVALID_INPUT;
+      if (face_vertex_offsets[f + 1] <= face_vertex_offsets[f]) {
+        return PHX_MC_INVALID_INPUT;
+      }
+    }
+    for (int64_t c = 0; c < cell_count; ++c) {
+      const int64_t cell_v_count = cell_vertex_offsets[c + 1] - cell_vertex_offsets[c];
+      for (int64_t f = cell_face_offsets[c]; f < cell_face_offsets[c + 1]; ++f) {
+        for (int64_t k = face_vertex_offsets[f]; k < face_vertex_offsets[f + 1]; ++k) {
+          if (face_vertices[k] < 0 || face_vertices[k] >= cell_v_count) {
+            return PHX_MC_INVALID_INPUT;
+          }
+        }
+      }
     }
     for (int64_t i = 0; i < 3 * cell_count; ++i) {
       if (!std::isfinite(centroids[i])) return PHX_MC_NONFINITE_INPUT;

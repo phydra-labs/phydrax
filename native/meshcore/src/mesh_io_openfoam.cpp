@@ -29,8 +29,7 @@ bool set_of_err(OpenFoamResult& out, int32_t kind, std::string msg) {
   return false;
 }
 
-bool skip_ws_and_comments(const char* data, int64_t length, int64_t& pos,
-                          OpenFoamResult& out) noexcept {
+bool skip_ws_and_comments(const char* data, int64_t length, int64_t& pos, OpenFoamResult& out) {
   while (pos < length) {
     const unsigned char ch = static_cast<unsigned char>(data[pos]);
     if (is_of_ws(ch)) {
@@ -640,6 +639,8 @@ bool of_parse_boundary(const char* data, int64_t length, OpenFoamResult& out) {
 
 int32_t of_encode_ascii_points(int64_t point_count, const double* points, std::string& out) {
   if (point_count < 0 || (point_count > 0 && points == nullptr)) return PHX_MC_INVALID_ARGUMENT;
+  const GradualNearestScope fp_mode;
+  if (!fp_mode.established()) return PHX_MC_INTERNAL_ERROR;
   out.clear();
   out.reserve(static_cast<std::size_t>(point_count) * 48U + 16U);
   append_int64(out, point_count);
@@ -661,8 +662,11 @@ int32_t of_encode_ascii_faces(int64_t face_count, const int64_t* face_offsets,
                               const int32_t* face_vertices, std::string& out) {
   if (face_count < 0 || face_offsets == nullptr) return PHX_MC_INVALID_ARGUMENT;
   if (face_offsets[0] != 0) return PHX_MC_INVALID_INPUT;
+  for (int64_t f = 0; f < face_count; ++f) {
+    if (face_offsets[f + 1] < face_offsets[f]) return PHX_MC_INVALID_INPUT;
+  }
   const int64_t total_v = face_offsets[face_count];
-  if (total_v < 0 || (total_v > 0 && face_vertices == nullptr)) return PHX_MC_INVALID_ARGUMENT;
+  if (total_v > 0 && face_vertices == nullptr) return PHX_MC_INVALID_ARGUMENT;
   out.clear();
   out.reserve(static_cast<std::size_t>(face_count) * 24U + 16U);
   append_int64(out, face_count);

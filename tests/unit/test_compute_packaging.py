@@ -79,10 +79,30 @@ def test_compute_sdist_contains_standalone_build_inputs_and_licenses(
             "pyproject.toml",
             "CMakeLists.txt",
             "exports.map",
+            "cmake/phx_graph_tda.cmake",
+            "cmake/phx_graph_tda_csr.cmake",
+            "cmake/phx_sparse_cpu.cmake",
+            "cmake/phx_domain_cpu.cmake",
+            "cmake/phx_domain_cpu_bem.cmake",
             "include/phx_compute_base.h",
+            "include/phx_graph_tda.h",
+            "include/phx_graph_tda_csr.h",
+            "include/phx_sparse_cpu.h",
+            "include/phx_domain_cpu.h",
+            "include/phx_domain_bem.h",
             "src/base/base_capi.cpp",
+            "src/ffi/compute_ffi_table.cpp",
+            "src/graph_tda/tda_reduction.cpp",
+            "src/graph_tda/coloring.cpp",
+            "src/ffi/graph_cpu_ffi.cpp",
+            "src/sparse/supernodal.cpp",
+            "src/sparse/sparse_capi.cpp",
+            "src/ffi/sparse_cpu_ffi.cpp",
+            "src/domain/ml_trees.cpp",
+            "src/domain/bem_galerkin3d.cpp",
             "tests/test_compute_base.cpp",
             "python/phydrax_compute/__init__.py",
+            "python/phydrax_compute/py.typed",
         ):
             assert archive.getmember(prefix + name).isfile()
 
@@ -119,6 +139,8 @@ def test_compute_wheel_from_extracted_sdist(compute_sdist: Path, tmp_path: Path)
             and name.endswith((".so", ".dylib", ".dll"))
             for name in members
         )
+        assert "phydrax_compute/__init__.py" in members
+        assert "phydrax_compute/py.typed" in members
         [metadata] = [name for name in members if name.endswith(".dist-info/METADATA")]
         prefix = metadata.removesuffix("METADATA")
         assert_license_metadata(archive.read(metadata))
@@ -128,6 +150,7 @@ def test_compute_wheel_from_extracted_sdist(compute_sdist: Path, tmp_path: Path)
                 archive.read(prefix + "RECORD").decode().splitlines()
             )
         )
+        assert "phydrax_compute/py.typed" in record
         for name in LICENSE_FILES:
             member = prefix + "licenses/" + name
             data = archive.read(member)

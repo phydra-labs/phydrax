@@ -998,15 +998,15 @@ int32_t phx_mc_urban_triangulate_lod2(int64_t ring_count, const int64_t* ring_of
     if (summary == nullptr) return PHX_MC_INVALID_ARGUMENT;
     std::memset(summary, 0, sizeof(*summary));
     auto handle = std::make_unique<phx_mc_urban_lod2_result>();
-    handle->ok = phx::mc::mesh_io::urban_triangulate_lod2(ring_count, ring_offsets, ring_xyz,
-                                                          weld_tol, handle->res);
+    const int32_t rc = phx::mc::mesh_io::urban_triangulate_lod2(ring_count, ring_offsets, ring_xyz,
+                                                                weld_tol, handle->res);
+    handle->ok = (rc == PHX_MC_OK);
     summary->error_kind = handle->res.error_kind;
     summary->vertex_count = static_cast<int64_t>(handle->res.vertices.size() / 3U);
     summary->triangle_count = static_cast<int64_t>(handle->res.triangles.size() / 3U);
     summary->error_message_length = static_cast<int64_t>(handle->res.error_message.size());
-    const bool ok = handle->ok;
     if (out_res != nullptr) *out_res = handle.release();
-    return ok ? PHX_MC_OK : PHX_MC_INVALID_INPUT;
+    return rc;
   });
 }
 

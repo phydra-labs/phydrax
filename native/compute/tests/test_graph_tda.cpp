@@ -561,6 +561,265 @@ void test_pgm_elimination_and_junction_tree() {
   PHX_CHECK(ord_mult[0] == 3);
 }
 
+void test_graph_tda_audit_regressions() {
+  // CRITICAL-1: log2 FLOP DP handles either_l2 >= 1024 without exp2 overflow,
+  // and single-input contraction accounts for factor 2.0 on contracted legs.
+  {
+    constexpr int64_t kNumLabels = 24;
+    std::vector<int64_t> sizes(static_cast<std::size_t>(kNumLabels), int64_t{1} << 50);
+    std::vector<int64_t> offsets = {0};
+    std::vector<int32_t> flat;
+    auto push_range = [&](int32_t lo, int32_t hi) {
+      for (int32_t l = lo; l < hi; ++l)
+        flat.push_back(l);
+      offsets.push_back(static_cast<int64_t>(flat.size()));
+    };
+    push_range(0, 12);
+    push_range(6, 18);
+    push_range(12, 24);
+    for (int32_t l = 0; l < 6; ++l)
+      flat.push_back(l);
+    for (int32_t l = 18; l < 24; ++l)
+      flat.push_back(l);
+    offsets.push_back(static_cast<int64_t>(flat.size()));
+    push_range(0, 24);  // 24 * 50 = 1200 >= 1024
+
+    std::vector<int32_t> ssa_l(4, -1);
+    std::vector<int32_t> ssa_r(4, -1);
+    double log10_flops = 0.0;
+    double log2_peak = 0.0;
+    PHX_CHECK(phx_compute_tn_hypergraph_path(5, kNumLabels, sizes.data(), offsets.data(),
+                                             flat.data(), 0, nullptr, 4, 0.1, 0.05, 6, 7ULL, -1.0,
+                                             ssa_l.data(), ssa_r.data(), &log10_flops,
+                                             &log2_peak) == PHX_COMPUTE_OK);
+    PHX_CHECK(std::isfinite(log10_flops) && log10_flops > 360.0);
+    PHX_CHECK(std::isfinite(log2_peak) && log2_peak >= 1200.0 - 1e-9);
+    std::vector<uint8_t> seen(9, 0);
+    for (std::size_t s = 0; s < 4; ++s) {
+      const int32_t a = ssa_l[s];
+      const int32_t b = ssa_r[s];
+      const int32_t lim = static_cast<int32_t>(5 + s);
+      PHX_CHECK(a >= 0 && b > a && b < lim);
+      PHX_CHECK(seen[static_cast<std::size_t>(a)] == 0 && seen[static_cast<std::size_t>(b)] == 0);
+      seen[static_cast<std::size_t>(a)] = 1;
+      seen[static_cast<std::size_t>(b)] = 1;
+    }
+
+    // Single-input contracted vs uncontracted log10 FLOPs.
+    const int64_t s1_sizes[2] = {8, 16};
+    const int64_t s1_off[2] = {0, 2};
+    const int32_t s1_in[2] = {0, 1};
+    const int32_t s1_out_c[1] = {0};
+    double f_c = 0.0;
+    double p_c = 0.0;
+    PHX_CHECK(phx_compute_tn_hypergraph_path(1, 2, s1_sizes, s1_off, s1_in, 1, s1_out_c, 1, 0.1,
+                                             0.0, 0, 0ULL, -1.0, nullptr, nullptr, &f_c,
+                                             &p_c) == PHX_COMPUTE_OK);
+    PHX_CHECK_NEAR(f_c, 8.0 * std::log10(2.0), 1e-12);
+    PHX_CHECK_NEAR(p_c, 7.0, 1e-12);
+
+    double f_u = 0.0;
+    PHX_CHECK(phx_compute_tn_hypergraph_path(1, 2, s1_sizes, s1_off, s1_in, 2, s1_in, 1, 0.1, 0.0,
+                                             0, 0ULL, -1.0, nullptr, nullptr, &f_u,
+                                             nullptr) == PHX_COMPUTE_OK);
+    PHX_CHECK_NEAR(f_u, 7.0 * std::log10(2.0), 1e-12);
+  }
+
+  // CRITICAL-3: Wasserstein diagonal distance formula for q = 1, 0.5, 2, 3, inf.
+  {
+    const int32_t deg[1] = {0};
+    const double birth[1] = {0.0};
+    const double death[1] = {4.0};
+    const uint8_t fin[1] = {1};
+    int32_t assign[1] = {-1};
+    uint8_t valid = 0;
+    double dist = 0.0;
+
+    PHX_CHECK(phx_compute_tda_wasserstein_distance(1, deg, birth, death, fin, 0, nullptr, nullptr,
+                                                   nullptr, nullptr, 1.0, 1.0, &dist, assign,
+                                                   &valid) == PHX_COMPUTE_OK);
+    PHX_CHECK(valid == 1);
+    PHX_CHECK_NEAR(dist, 4.0, 1e-12);
+
+    PHX_CHECK(phx_compute_tda_wasserstein_distance(1, deg, birth, death, fin, 0, nullptr, nullptr,
+                                                   nullptr, nullptr, 2.0, 0.5, &dist, assign,
+                                                   &valid) == PHX_COMPUTE_OK);
+    PHX_CHECK(valid == 1);
+    PHX_CHECK_NEAR(dist, 4.0, 1e-12);
+
+    PHX_CHECK(phx_compute_tda_wasserstein_distance(1, deg, birth, death, fin, 0, nullptr, nullptr,
+                                                   nullptr, nullptr, 2.0, 3.0, &dist, assign,
+                                                   &valid) == PHX_COMPUTE_OK);
+    PHX_CHECK(valid == 1);
+    PHX_CHECK_NEAR(dist, 4.0 * std::pow(2.0, 1.0 / 3.0 - 1.0), 1e-12);
+
+    PHX_CHECK(phx_compute_tda_wasserstein_distance(1, deg, birth, death, fin, 0, nullptr, nullptr,
+                                                   nullptr, nullptr, 2.0, 2.0, &dist, assign,
+                                                   &valid) == PHX_COMPUTE_OK);
+    PHX_CHECK(valid == 1);
+    PHX_CHECK_NEAR(dist, 4.0 / std::sqrt(2.0), 1e-12);
+
+    PHX_CHECK(phx_compute_tda_wasserstein_distance(1, deg, birth, death, fin, 0, nullptr, nullptr,
+                                                   nullptr, nullptr, 2.0,
+                                                   std::numeric_limits<double>::infinity(), &dist,
+                                                   assign, &valid) == PHX_COMPUTE_OK);
+    PHX_CHECK(valid == 1);
+    PHX_CHECK_NEAR(dist, 2.0, 1e-12);
+  }
+
+  // CRITICAL-4 & MEDIUM-1: 1e-8 Cech equilateral triangle & solver tolerance decoupling.
+  {
+    const double s = 1e-8;
+    const double tri_small[6] = {0.0, 0.0, s, 0.0, 0.5 * s, 0.5 * std::sqrt(3.0) * s};
+    phx_tda_complex_summary sum{};
+    phx_tda_complex_result* res = nullptr;
+    // Exact circumradius = s / sqrt(3) ~= 5.7735e-9; radius 6.0e-9 must include the 2-simplex.
+    PHX_CHECK(phx_compute_tda_cech_simplices(3, 2, tri_small, 6.0e-9, 2, 100, 1e-13, &sum, &res) ==
+              PHX_COMPUTE_OK);
+    PHX_CHECK(sum.max_found_dim == 2 && sum.total_simplices == 7);
+    phx_compute_tda_complex_free(res);
+
+    res = nullptr;
+    PHX_CHECK(phx_compute_tda_cech_simplices(3, 2, tri_small, 5.5e-9, 2, 100, 1e-13, &sum, &res) ==
+              PHX_COMPUTE_OK);
+    PHX_CHECK(sum.max_found_dim == 1 && sum.total_simplices == 6);
+    phx_compute_tda_complex_free(res);
+
+    // Tight geometric predicate_tolerance (1e-15) does not break internal Welzl solver.
+    const double tri_unit[6] = {0.0, 0.0, 1.0, 0.0, 0.5, 0.5 * std::sqrt(3.0)};
+    res = nullptr;
+    PHX_CHECK(phx_compute_tda_cech_simplices(3, 2, tri_unit, 0.6, 2, 100, 1e-15, &sum, &res) ==
+              PHX_COMPUTE_OK);
+    PHX_CHECK(sum.max_found_dim == 2 && sum.total_simplices == 7);
+    phx_compute_tda_complex_free(res);
+
+    // LOW-2: duplicate points rejected even when maximum_dimension == 0.
+    const double dup[4] = {1.0, 2.0, 1.0, 2.0};
+    res = nullptr;
+    PHX_CHECK(phx_compute_tda_rips_simplices(2, 2, dup, 1.0, 0, 100, 1e-12, &sum, &res) ==
+              PHX_COMPUTE_INVALID_INPUT);
+    PHX_CHECK(res == nullptr);
+    PHX_CHECK(phx_compute_tda_cech_simplices(2, 2, dup, 1.0, 0, 100, 1e-12, &sum, &res) ==
+              PHX_COMPUTE_INVALID_INPUT);
+    PHX_CHECK(res == nullptr);
+  }
+
+  // HIGH-3: ein_optimal_dp skips prunable overflowing pairs instead of aborting.
+  {
+    // ab, bc, cd -> ad with a=1e6, b=1e7, c=2, d=1e6:
+    // (0, 2) overflows int64 (2e19), while ((0, 1), 2) has exact FLOPs 4.4e13.
+    const int64_t sizes[4] = {1000000LL, 10000000LL, 2LL, 1000000LL};
+    const int64_t offsets[4] = {0, 2, 4, 6};
+    const int32_t in_labs[6] = {0, 1, 1, 2, 2, 3};
+    const int32_t out_labs[2] = {0, 3};
+    int32_t ssa_l[2] = {-1, -1};
+    int32_t ssa_r[2] = {-1, -1};
+    int64_t flops = 0;
+    PHX_CHECK(phx_compute_ein_optimal_dp(3, 4, sizes, offsets, in_labs, 2, out_labs, -1.0, ssa_l,
+                                         ssa_r, &flops) == PHX_COMPUTE_OK);
+    PHX_CHECK(flops == 44000000000000LL);
+    PHX_CHECK(ssa_l[0] == 0 && ssa_r[0] == 1);
+    PHX_CHECK(ssa_l[1] == 2 && ssa_r[1] == 3);
+  }
+
+  // HIGH-7 & MEDIUM-5: TDA clearing with sparse large degrees, negative degree refusal,
+  // and initial_peak_entries exceeding max_reduction_entries.
+  {
+    const int64_t off[3] = {0, 0, 1};
+    const int32_t rows[1] = {0};
+    const int64_t vals[1] = {1};
+    const int32_t huge_deg[2] = {0, 1000000000};
+    const int32_t neg_deg[2] = {-1, 1};
+    for (const int64_t mod : {int64_t{2}, int64_t{5}}) {
+      phx_tda_reduction_stats st_ok{};
+      phx_tda_reduction_result* h = nullptr;
+      PHX_CHECK(phx_compute_tda_reduce_columns(2, 2, off, rows, vals, mod, 0, 1, huge_deg, 1000,
+                                               1000, 1000, 0, 0, 0, &st_ok, &h) == PHX_COMPUTE_OK);
+      PHX_CHECK(st_ok.pivot_count == 1 && st_ok.zero_count == 1);
+      phx_compute_tda_reduction_free(h);
+
+      phx_tda_reduction_stats st_neg{};
+      h = nullptr;
+      PHX_CHECK(phx_compute_tda_reduce_columns(2, 2, off, rows, vals, mod, 0, 1, neg_deg, 1000,
+                                               1000, 1000, 0, 0, 0, &st_neg,
+                                               &h) == PHX_COMPUTE_RANGE_ERROR);
+      PHX_CHECK(h == nullptr);
+
+      phx_tda_reduction_stats st_cap{};
+      h = nullptr;
+      PHX_CHECK(phx_compute_tda_reduce_columns(2, 2, off, rows, vals, mod, 0, 0, nullptr, 1000, 5,
+                                               1000, 0, 10, 0, &st_cap,
+                                               &h) == PHX_COMPUTE_CAPACITY_EXCEEDED);
+      PHX_CHECK(st_cap.exceeded_limit == 2 && h == nullptr);
+    }
+  }
+
+  // MEDIUM-6: Stage 2 Hadamard folding strips dead contracted indices.
+  {
+    // T0=(a,b), T1=(b,c), T2=(a,c), T3=(d), T4=(e) -> (a,d,e) with a=2, b=2, c=10^6, d=10, e=100.
+    // After folding (T0,T1) with T2 into id=6, stripping dead c drops id=6's footprint from 2*10^6
+    // to 2 so Stage 3 outer products pair id=6 with T3(d=10) before T4(e=100).
+    const int64_t sizes[5] = {2LL, 2LL, 1000000LL, 10LL, 100LL};
+    const int64_t offsets[6] = {0, 2, 4, 6, 7, 8};
+    const int32_t in_labs[8] = {0, 1, 1, 2, 0, 2, 3, 4};
+    const int32_t out_labs[3] = {0, 3, 4};
+    int32_t ssa_l[4] = {-1, -1, -1, -1};
+    int32_t ssa_r[4] = {-1, -1, -1, -1};
+    PHX_CHECK(phx_compute_ein_greedy_ssa(5, 5, sizes, offsets, in_labs, 3, out_labs, -1.0, ssa_l,
+                                         ssa_r) == PHX_COMPUTE_OK);
+    PHX_CHECK((ssa_l[2] == 3 && ssa_r[2] == 6) || (ssa_l[2] == 6 && ssa_r[2] == 3));
+  }
+
+  // MEDIUM-7: inverted-index junction tree on disconnected components and 200-clique chain.
+  {
+    const int64_t disc_off[3] = {0, 2, 4};
+    const int32_t disc_vars[4] = {0, 1, 2, 3};
+    phx_pgm_elim_summary sum{};
+    phx_pgm_elim_result* res = nullptr;
+    PHX_CHECK(phx_compute_pgm_junction_tree(4, 2, disc_off, disc_vars, &sum, &res) ==
+              PHX_COMPUTE_OK);
+    PHX_CHECK(sum.clique_count == 2 && sum.total_separator_entries == 0);
+    std::vector<int32_t> parents(2, -99);
+    std::vector<int64_t> sep_off(3, -1);
+    PHX_CHECK(phx_compute_pgm_elimination_copy(res, nullptr, nullptr, nullptr, nullptr, nullptr,
+                                               sep_off.data(), nullptr,
+                                               parents.data()) == PHX_COMPUTE_OK);
+    PHX_CHECK(parents[0] == -1 && parents[1] == 0);
+    PHX_CHECK(sep_off[0] == 0 && sep_off[1] == 0 && sep_off[2] == 0);
+    phx_compute_pgm_elimination_free(res);
+
+    constexpr int64_t kChain = 200;
+    std::vector<int64_t> ch_off(static_cast<std::size_t>(kChain) + 1);
+    std::vector<int32_t> ch_vars;
+    ch_vars.reserve(static_cast<std::size_t>(2 * kChain));
+    for (int64_t i = 0; i < kChain; ++i) {
+      ch_off[static_cast<std::size_t>(i)] = static_cast<int64_t>(ch_vars.size());
+      ch_vars.push_back(static_cast<int32_t>(i));
+      ch_vars.push_back(static_cast<int32_t>(i + 1));
+    }
+    ch_off[static_cast<std::size_t>(kChain)] = static_cast<int64_t>(ch_vars.size());
+    res = nullptr;
+    PHX_CHECK(phx_compute_pgm_junction_tree(kChain + 1, kChain, ch_off.data(), ch_vars.data(), &sum,
+                                            &res) == PHX_COMPUTE_OK);
+    PHX_CHECK(sum.clique_count == kChain && sum.total_separator_entries == kChain - 1);
+    phx_compute_pgm_elimination_free(res);
+  }
+
+  // MEDIUM-8: tn_auto_slice rejects double-consumed SSA operand IDs.
+  {
+    const int64_t sizes[2] = {4, 4};
+    const int64_t offsets[4] = {0, 1, 2, 3};
+    const int32_t in_labs[3] = {0, 0, 1};
+    const int32_t bad_l[2] = {0, 0};
+    const int32_t bad_r[2] = {1, 2};
+    int32_t cnt = 0;
+    int32_t out_l[2] = {0, 0};
+    PHX_CHECK(phx_compute_tn_auto_slice(3, 2, sizes, offsets, in_labs, 0, nullptr, bad_l, bad_r, 4,
+                                        16, 2, &cnt, out_l, nullptr, nullptr,
+                                        nullptr) == PHX_COMPUTE_INVALID_INPUT);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -571,5 +830,6 @@ int main() {
   test_ein_greedy_and_optimal_dp();
   test_tn_hypergraph_and_auto_slice();
   test_pgm_elimination_and_junction_tree();
+  test_graph_tda_audit_regressions();
   return phx::compute::test::finish("test_graph_tda");
 }

@@ -109,6 +109,20 @@ void check_process() {
   }
 }
 
+void register_process() {
+  const int current = process_id();
+  int owner = pool_process.load(std::memory_order_acquire);
+  if (owner == current) return;
+  if (owner == 0) {
+    if (pool_process.compare_exchange_strong(owner, current, std::memory_order_acq_rel,
+                                             std::memory_order_acquire)) {
+      return;
+    }
+    if (owner == current) return;
+  }
+  throw std::logic_error("parallel_for cannot use an inherited worker pool after fork");
+}
+
 class CallLifetime final {
  public:
   CallLifetime() {
@@ -144,7 +158,9 @@ class RegionLifetime final {
 
 class GlobalLease final {
  public:
-  GlobalLease() : acquired_(acquire_global_lease()) {
+  GlobalLease() {
+    register_process();
+    acquired_ = acquire_global_lease();
     if (!acquired_) {
       throw std::logic_error("parallel_for worker pool is shutting down");
     }
@@ -156,7 +172,7 @@ class GlobalLease final {
   GlobalLease& operator=(const GlobalLease&) = delete;
 
  private:
-  bool acquired_;
+  bool acquired_ = false;
 };
 
 int32_t run_inline(std::size_t count, ParallelRequest request, std::size_t chunks,
@@ -368,10 +384,7 @@ struct PoolLifetime final {
 };
 
 WorkerPool& process_pool() {
-  check_process();
-  int empty = 0;
-  pool_process.compare_exchange_strong(empty, process_id(), std::memory_order_acq_rel);
-  check_process();
+  register_process();
   static PoolLifetime lifetime;
   return *lifetime.pool;
 }

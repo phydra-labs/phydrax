@@ -330,6 +330,9 @@ def _screen_tube_native(
     binding: _Binding,
     interval: _Range,
     box: _Box,
+    center: _Vector,
+    radii: _Vector,
+    weights: _Vector,
     inverse: _Matrix,
     /,
 ) -> bool:
@@ -345,6 +348,24 @@ def _screen_tube_native(
     b_hi = np.asarray(
         [_outward_float(hi, upward=True) for _, hi in box], dtype=np.float64
     )
+    c_lo = np.asarray(
+        [_outward_float(val, upward=False) for val in center], dtype=np.float64
+    )
+    c_hi = np.asarray(
+        [_outward_float(val, upward=True) for val in center], dtype=np.float64
+    )
+    rad_lo = np.asarray(
+        [_outward_float(val, upward=False) for val in radii], dtype=np.float64
+    )
+    rad_hi = np.asarray(
+        [_outward_float(val, upward=True) for val in radii], dtype=np.float64
+    )
+    w_lo = np.asarray(
+        [_outward_float(val, upward=False) for val in weights], dtype=np.float64
+    )
+    w_hi = np.asarray(
+        [_outward_float(val, upward=True) for val in weights], dtype=np.float64
+    )
     r_lo = np.asarray(
         [[_outward_float(val, upward=False) for val in row] for row in inverse],
         dtype=np.float64,
@@ -358,6 +379,15 @@ def _screen_tube_native(
         and np.isfinite(p_hi)
         and np.all(np.isfinite(b_lo))
         and np.all(np.isfinite(b_hi))
+        and np.all(np.isfinite(c_lo))
+        and np.all(np.isfinite(c_hi))
+        and np.all(np.isfinite(rad_lo))
+        and np.all(np.isfinite(rad_hi))
+        and np.all(np.isfinite(w_lo))
+        and np.all(np.isfinite(w_hi))
+        and np.all(rad_lo >= 0.0)
+        and np.all(w_lo >= 0.0)
+        and np.all(w_hi > 0.0)
         and np.all(np.isfinite(r_lo))
         and np.all(np.isfinite(r_hi))
     ):
@@ -376,6 +406,12 @@ def _screen_tube_native(
         b_hi,
         r_lo,
         r_hi,
+        center_lower=c_lo,
+        center_upper=c_hi,
+        radius_lower=rad_lo,
+        radius_upper=rad_hi,
+        weight_lower=w_lo,
+        weight_upper=w_hi,
     )
     return screened is not None and screened[0] == CERT_FALSE
 
@@ -388,11 +424,14 @@ def _prove_tube(
     resources: ExactProofResources,
     /,
 ) -> _TubeProof | None:
-    if resources.max_bits >= 64 and _screen_tube_native(binding, interval, box, inverse):
-        return None
     midpoint_radii = tuple(_mid_radius(bounds, resources) for bounds in box)
     center = tuple(midpoint for midpoint, _ in midpoint_radii)
     radii = tuple(radius for _, radius in midpoint_radii)
+    weights = tuple(radius or _ONE for radius in radii)
+    if resources.max_bits >= 64 and _screen_tube_native(
+        binding, interval, box, center, radii, weights, inverse
+    ):
+        return None
     center_box = (*((value, value) for value in center), interval)
     state_box = (*box, interval)
     values, derivatives = _polynomial_ranges(
@@ -412,7 +451,6 @@ def _prove_tube(
     matrix = tuple(tuple(mid for mid, _ in row) for row in matrix_bounds)
     matrix_radius = tuple(tuple(rad for _, rad in row) for row in matrix_bounds)
     majorant = family_majorant(matrix, matrix_radius, inverse, resources)
-    weights = tuple(radius or _ONE for radius in radii)
     weighted = _weighted_rows(majorant, weights, resources)
     theta = max(
         resources.divide(norm, w) for norm, w in zip(weighted, weights, strict=True)

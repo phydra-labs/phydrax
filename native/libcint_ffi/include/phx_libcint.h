@@ -61,7 +61,6 @@ enum phx_libcint_layout_constants {
   PHX_LIBCINT_BAS_SLOTS = 8,
 
   PHX_LIBCINT_PTR_RINV_ORIG = 4,
-  PHX_LIBCINT_PTR_RANGE_OMEGA = 8,
   PHX_LIBCINT_AS_RINV_ORIG_ATOM = 17,
   PHX_LIBCINT_AS_ECPBAS_OFFSET = 18,
   PHX_LIBCINT_AS_NECPBAS = 19,
@@ -255,6 +254,18 @@ PHX_LIBCINT_API int32_t phx_libcint_direct_jk_jvp2(
     const double* env, int64_t env_size, const double* density, int32_t nao,
     const double* d_positions_1, const double* d_positions_2, double screening_threshold,
     int32_t num_threads, double* out_ddj, double* out_ddk);
+
+/* Direct 1st-order nuclear adjoint (VJP) of (J, K) contracting cotangents
+ * `cotangent_j` and `cotangent_k` (each (nao, nao)) into nuclear gradient
+ * `out_grad_positions` (shape (natm, 3)) via a single Schwarz-screened
+ * int2e_ip1 pass without forming O(N^4). */
+PHX_LIBCINT_API int32_t phx_libcint_direct_jk_vjp(int32_t is_sph, const int32_t* atm, int32_t natm,
+                                                  const int32_t* bas, int32_t nbas,
+                                                  const double* env, int64_t env_size,
+                                                  const double* density, const double* cotangent_j,
+                                                  const double* cotangent_k, int32_t nao,
+                                                  double screening_threshold, int32_t num_threads,
+                                                  double* out_grad_positions);
 
 /* Three-center two-electron density-fitting integrals into C-contiguous
  * (ncomp, naux, nao, nao). `bas` stores `nbas_orb` orbital shells followed by

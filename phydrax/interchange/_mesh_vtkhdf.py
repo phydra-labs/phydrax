@@ -1879,7 +1879,7 @@ def _append_polyhedron_block(
             st_off, st_data = encoded
             buffers.connectivity.append(st_data)
             buffers.offsets.append(st_off[1:] + buffers.conn_count)
-            buffers.conn_count += int(st_data.size)
+            buffers.conn_count += st_data.size
             return {
                 "name": block.name,
                 "cell_kind": "polyhedron",
@@ -3135,7 +3135,7 @@ def _decode_single_cell_entry(
                 "vtk_type": vtype,
                 "nodes": verts_sorted,
                 "loops": loops,
-                "arity": int(verts_sorted.size),
+                "arity": verts_sorted.size,
                 "cid": cid,
                 "cell_index": global_c,
             },
@@ -3145,7 +3145,7 @@ def _decode_single_cell_entry(
         raw_nodes = seg + p_off
         if point_remap is not None:
             raw_nodes = point_remap[raw_nodes]
-        arity = int(raw_nodes.size)
+        arity = raw_nodes.size
         if arity < 3:
             raise ResourceReadError("malformed", "VTK_POLYGON requires >= 3 vertices.")
         poly_kind = (
@@ -3179,7 +3179,7 @@ def _decode_single_cell_entry(
                 )
         else:
             kind = _LAGRANGE_TYPE_TO_KIND[vtype]
-            order = _infer_lagrange_order(kind, int(raw_nodes.size))
+            order = _infer_lagrange_order(kind, raw_nodes.size)
             ser = False
         return (
             {

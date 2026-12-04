@@ -1938,6 +1938,9 @@ class _Builder:
 
     def _literal(self, value: jax_core.Literal, /) -> _Tensor:
         literal = np.asarray(value.val)
+        if literal.dtype == jax.dtypes.float0:
+            exact = np.zeros(literal.shape, dtype=np.float64)
+            return self._seed(exact, exact, exact=exact)
         if literal.dtype.kind not in "biuf" or np.any(~np.isfinite(literal)):
             raise IntervalExtensionError(
                 "native interval literals must be finite real values."

@@ -1884,6 +1884,7 @@ void assemble_2d(const phx_mc_overset_2d_parts& in, const phx_mc_overset_2d_resu
   }
 
   int64_t orphans = 0;
+  std::vector<uint8_t> seen_part(static_cast<size_t>(in.part_count), 0);
   for (size_t ridx = 0; ridx < receptors.size(); ++ridx) {
     const int64_t v = receptors[ridx];
     const int32_t own_part = receptor_part[ridx];
@@ -1901,7 +1902,7 @@ void assemble_2d(const phx_mc_overset_2d_parts& in, const phx_mc_overset_2d_resu
     bool has_best = false;
     Cand2D best{};
     bool blocked = false;
-    std::vector<uint8_t> seen_part(static_cast<size_t>(in.part_count), 0);
+    std::fill(seen_part.begin(), seen_part.end(), uint8_t{0});
 
     auto better_than = [](const Cand2D& a, const Cand2D& b) noexcept {
       if (a.tier != b.tier) return a.tier < b.tier;
@@ -2108,30 +2109,42 @@ void assemble_polyhedral(const phx_mc_overset_poly_parts& in,
         if (cross || touch) holes[static_cast<size_t>(v)] = 1;
         if (touch) contact[static_cast<size_t>(v)] = 1;
       }
+      std::vector<int64_t> tri_stamp(w.tris.size(), -1);
       for (int64_t c = in.cell_offsets[p]; c < in.cell_offsets[p + 1]; ++c) {
-        if (!overlaps(cell_boxes[static_cast<size_t>(c)], w.bounds)) continue;
+        const Box& cbox = cell_boxes[static_cast<size_t>(c)];
+        if (!overlaps(cbox, w.bounds)) continue;
         bool is_cut = false;
-        for (const auto& wt : w.tris) {
+        w.bins.visit_box(cbox, [&](int32_t tidx) {
+          if (is_cut) return;
+          const auto tu = static_cast<size_t>(tidx);
+          if (tri_stamp[tu] == c) return;
+          tri_stamp[tu] = c;
+          const Box& tb = w.tri_boxes[tu];
+          if (!overlaps(cbox, tb)) return;
+          const auto& wt = w.tris[tu];
           const double* wp[3] = {in.vertices + 3 * wt[0], in.vertices + 3 * wt[1],
                                  in.vertices + 3 * wt[2]};
           const int64_t wid[3] = {wt[0], wt[1], wt[2]};
           for (const auto& ct : cell_tris[static_cast<size_t>(c)]) {
             const double* cp[3] = {in.vertices + 3 * ct[0], in.vertices + 3 * ct[1],
                                    in.vertices + 3 * ct[2]};
+            Box ctb = empty_box();
+            extend(ctb, cp[0]);
+            extend(ctb, cp[1]);
+            extend(ctb, cp[2]);
+            if (!overlaps(ctb, tb)) continue;
             const int64_t cid[3] = {ct[0], ct[1], ct[2]};
             Contact contact_res{};
             const int32_t res = intersect_triangles(cp, wp, cid, wid, contact_res);
             if (res == PHX_MC_OK && contact_res.kind != PHX_MC_DISJOINT) {
               is_cut = true;
-              break;
+              return;
             }
           }
-          if (is_cut) break;
-          if (contains(cell_boxes[static_cast<size_t>(c)], wp[0]) && point_in_poly_cell(c, wp[0])) {
+          if (contains(cbox, wp[0]) && point_in_poly_cell(c, wp[0])) {
             is_cut = true;
-            break;
           }
-        }
+        });
         if (is_cut) cut[static_cast<size_t>(c)] = 1;
       }
     }
@@ -2246,6 +2259,7 @@ void assemble_polyhedral(const phx_mc_overset_poly_parts& in,
   }
 
   int64_t orphans = 0;
+  std::vector<uint8_t> seen_part(static_cast<size_t>(in.part_count), 0);
   for (size_t ridx = 0; ridx < receptors.size(); ++ridx) {
     const int64_t v = receptors[ridx];
     const int32_t own_part = receptor_part[ridx];
@@ -2262,7 +2276,7 @@ void assemble_polyhedral(const phx_mc_overset_poly_parts& in,
     bool has_best = false;
     PolyCand best{};
     bool blocked = false;
-    std::vector<uint8_t> seen_part(static_cast<size_t>(in.part_count), 0);
+    std::fill(seen_part.begin(), seen_part.end(), uint8_t{0});
 
     auto better_than = [](const PolyCand& a, const PolyCand& b) noexcept {
       if (a.tier != b.tier) return a.tier < b.tier;

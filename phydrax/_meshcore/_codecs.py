@@ -11,7 +11,7 @@ import threading
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from enum import IntEnum
-from typing import Any
+from typing import Any, assert_never
 
 import numpy as np
 
@@ -2336,21 +2336,47 @@ def nanovdb_encode(
     if fns is None:
         return None
     fn_enc, fn_sz, fn_cp, fn_free = fns
+    gtype = NanoVdbGridType(grid_type)
+    crc_mode = NanoVdbChecksumMode(checksum_mode)
     name_bytes = name.encode("utf-8")
     name_pin, name_ptr, name_len = _bytes_view(name_bytes)
     vs = np.ascontiguousarray(voxel_size, dtype=np.float64)
     orig = np.ascontiguousarray(origin, dtype=np.float64)
     bg = np.ascontiguousarray(background, dtype=np.float64)
+    if vs.shape != (3,) or orig.shape != (3,) or bg.shape != (3,):
+        raise ValueError("voxel_size, origin, and background must each have shape (3,).")
     coords = np.ascontiguousarray(coords_i32, dtype=np.int32)
+    if coords.ndim != 2 or coords.shape[1] != 3:
+        raise ValueError(f"coords_i32 must have shape (N, 3); got {coords.shape}.")
     vals = np.ascontiguousarray(values_raw)
+    match gtype:
+        case NanoVdbGridType.FLOAT32:
+            expected_dtype = np.dtype(np.float32)
+            expected_shape: tuple[int, ...] = (coords.shape[0],)
+        case NanoVdbGridType.FLOAT64:
+            expected_dtype = np.dtype(np.float64)
+            expected_shape = (coords.shape[0],)
+        case NanoVdbGridType.VEC3F:
+            expected_dtype = np.dtype(np.float32)
+            expected_shape = (coords.shape[0], 3)
+        case unreachable:
+            assert_never(unreachable)
+    if vals.dtype != expected_dtype:
+        raise ValueError(
+            f"values_raw dtype must be {expected_dtype} for {gtype.name}; got {vals.dtype}."
+        )
+    if vals.shape != expected_shape:
+        raise ValueError(
+            f"values_raw shape must be {expected_shape} for {gtype.name}; got {vals.shape}."
+        )
     err_buf = ctypes.create_string_buffer(512)
     handle = ctypes.c_void_p(0)
     status = fn_enc(
         name_ptr,
         name_len,
-        int(grid_type),
+        int(gtype),
         grid_class,
-        int(checksum_mode),
+        int(crc_mode),
         _ptr(vs),
         _ptr(orig),
         _ptr(bg),
@@ -2392,6 +2418,18 @@ def nanovdb_decode_header(
         512,
         ctypes.addressof(err_buf),
     )
+    if status == MeshcoreStatus.CAPACITY_EXCEEDED and info.name_length > 256:
+        required = info.name_length
+        name_buf = ctypes.create_string_buffer(required)
+        status = fn_dec(
+            ptr,
+            length,
+            ctypes.byref(info),
+            required,
+            ctypes.addressof(name_buf),
+            512,
+            ctypes.addressof(err_buf),
+        )
     _ = pin
     if status != 0:
         err_msg = err_buf.value.decode("utf-8", errors="replace")

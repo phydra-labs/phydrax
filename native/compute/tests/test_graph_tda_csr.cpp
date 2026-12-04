@@ -647,6 +647,256 @@ void test_dependency_map_store() {
   phx_compute_dep_store_destroy(store);
 }
 
+void test_csr_audit_regressions() {
+  // CRITICAL-2 & HIGH-9: structural_dep_map shape, broadcast, axis, and conv validation.
+  {
+    phx_dep_store* store = nullptr;
+    PHX_CHECK(phx_compute_dep_store_create(&store) == PHX_COMPUTE_OK && store != nullptr);
+
+    int32_t id6 = -1;
+    int32_t id1 = -1;
+    int32_t id3 = -1;
+    int32_t id5 = -1;
+    PHX_CHECK(phx_compute_dep_identity(store, 6, &id6) == PHX_COMPUTE_OK);
+    PHX_CHECK(phx_compute_dep_identity(store, 1, &id1) == PHX_COMPUTE_OK);
+    PHX_CHECK(phx_compute_dep_identity(store, 3, &id3) == PHX_COMPUTE_OK);
+    PHX_CHECK(phx_compute_dep_identity(store, 5, &id5) == PHX_COMPUTE_OK);
+
+    // Mismatched out_shape rejected in elementwise_binary (including same total size, wrong shape).
+    const std::array<int64_t, 2> sh23 = {2, 3};
+    const std::array<int64_t, 1> sh1 = {1};
+    const std::array<int64_t, 2> sh44 = {4, 4};
+    const std::array<int64_t, 1> sh6 = {6};
+    int32_t out_id = -1;
+    PHX_CHECK(phx_compute_dep_elementwise_binary(store, id6, id1, 2, sh23.data(), 1, sh1.data(), 2,
+                                                 sh44.data(), 0, 0,
+                                                 &out_id) == PHX_COMPUTE_INVALID_INPUT);
+    PHX_CHECK(phx_compute_dep_elementwise_binary(store, id6, id1, 2, sh23.data(), 1, sh1.data(), 1,
+                                                 sh6.data(), 0, 0,
+                                                 &out_id) == PHX_COMPUTE_INVALID_INPUT);
+
+    // Valid general broadcast (2, 1) + (1, 3) -> (2, 3) succeeds and produces exact union.
+    int32_t id2 = -1;
+    PHX_CHECK(phx_compute_dep_identity(store, 2, &id2) == PHX_COMPUTE_OK);
+    const std::array<int64_t, 2> sh21 = {2, 1};
+    const std::array<int64_t, 2> sh13 = {1, 3};
+    PHX_CHECK(phx_compute_dep_elementwise_binary(store, id2, id3, 2, sh21.data(), 2, sh13.data(), 2,
+                                                 sh23.data(), 0, 0, &out_id) == PHX_COMPUTE_OK);
+    int64_t sz = 0;
+    int64_t nnz = 0;
+    PHX_CHECK(phx_compute_dep_to_csr_sizes(store, out_id, &sz, &nnz) == PHX_COMPUTE_OK);
+    // (0,0)->{0}, (0,1)->{0,1}, (0,2)->{0,2}, (1,0)->{0,1}, (1,1)->{1}, (1,2)->{1,2} => nnz=10.
+    PHX_CHECK(sz == 6 && nnz == 10);
+
+    // elementwise_nary rejects incompatible size (3 vs 5).
+    const std::array<int32_t, 2> nary_bad = {id3, id5};
+    PHX_CHECK(phx_compute_dep_elementwise_nary(store, 2, nary_bad.data(), 5, &out_id) ==
+              PHX_COMPUTE_INVALID_INPUT);
+
+    // broadcast rejects duplicate broadcast_dims.
+    const std::array<int64_t, 2> sh22 = {2, 2};
+    const std::array<int32_t, 2> dup_bdims = {0, 0};
+    int32_t id4 = -1;
+    PHX_CHECK(phx_compute_dep_identity(store, 4, &id4) == PHX_COMPUTE_OK);
+    PHX_CHECK(phx_compute_dep_broadcast(store, id4, 2, sh22.data(), 2, sh22.data(),
+                                        dup_bdims.data(), &out_id) == PHX_COMPUTE_INVALID_INPUT);
+
+    // dot_general rejects duplicate contracting axis and batch/contract axis overlap.
+    const std::array<int32_t, 2> dup_lc = {1, 1};
+    const std::array<int32_t, 2> dup_rc = {0, 1};
+    PHX_CHECK(phx_compute_dep_dot_general(store, id4, id4, 2, sh22.data(), 2, sh22.data(), 2,
+                                          dup_lc.data(), dup_rc.data(), 0, nullptr, nullptr,
+                                          nullptr, nullptr, &out_id) == PHX_COMPUTE_INVALID_INPUT);
+    const int32_t ov = 0;
+    PHX_CHECK(phx_compute_dep_dot_general(store, id4, id4, 2, sh22.data(), 2, sh22.data(), 1, &ov,
+                                          &ov, 1, &ov, &ov, nullptr, nullptr,
+                                          &out_id) == PHX_COMPUTE_INVALID_INPUT);
+
+    // conv rejects duplicate axes, non-divisible groups, batch mismatch, and zero stride.
+    const std::array<int64_t, 3> c_in = {2, 4, 4};
+    const std::array<int64_t, 3> c_out = {2, 4, 3};
+    int32_t sp = 2;
+    int32_t dup_sp = 0;
+    int64_t k_sz = 2;
+    int64_t w_str = 1;
+    int64_t zero_str = 0;
+    int64_t dil = 1;
+    int64_t pad = 0;
+    int32_t id32 = -1;
+    PHX_CHECK(phx_compute_dep_identity(store, 32, &id32) == PHX_COMPUTE_OK);
+    PHX_CHECK(phx_compute_dep_conv(store, id32, 3, c_in.data(), c_out.data(), 0, 1, &dup_sp, 0, 1,
+                                   &sp, &k_sz, &w_str, &dil, &dil, &pad, 1, 1,
+                                   &out_id) == PHX_COMPUTE_INVALID_INPUT);
+    PHX_CHECK(phx_compute_dep_conv(store, id32, 3, c_in.data(), c_out.data(), 0, 1, &sp, 0, 1, &sp,
+                                   &k_sz, &w_str, &dil, &dil, &pad, 3, 1,
+                                   &out_id) == PHX_COMPUTE_INVALID_INPUT);
+    const std::array<int64_t, 3> bad_batch_out = {3, 4, 3};
+    PHX_CHECK(phx_compute_dep_conv(store, id32, 3, c_in.data(), bad_batch_out.data(), 0, 1, &sp, 0,
+                                   1, &sp, &k_sz, &w_str, &dil, &dil, &pad, 1, 1,
+                                   &out_id) == PHX_COMPUTE_INVALID_INPUT);
+    PHX_CHECK(phx_compute_dep_conv(store, id32, 3, c_in.data(), c_out.data(), 0, 1, &sp, 0, 1, &sp,
+                                   &k_sz, &zero_str, &dil, &dil, &pad, 1, 1,
+                                   &out_id) == PHX_COMPUTE_RANGE_ERROR);
+
+    phx_compute_dep_store_destroy(store);
+  }
+
+  // HIGH-1: shortest_path_field large positive and negative base offsets avoid cancellation.
+  {
+    const double costs[3] = {1.0, 1.0, 2.5};
+    const int32_t src_v[1] = {0};
+    const int32_t es[3] = {0, 1, 0};
+    const int32_t et[3] = {1, 2, 2};
+    const uint8_t ev[3] = {1, 1, 1};
+    for (const double base : {1e16, -1e16}) {
+      const double offsets[1] = {base};
+      double dist[3] = {};
+      int32_t pred[3] = {};
+      int32_t hops[3] = {};
+      int32_t order[3] = {};
+      int32_t root[3] = {};
+      int32_t sweeps = 0;
+      int64_t work = 0;
+      PHX_CHECK(phx_compute_shortest_path_field(3, 3, 1, costs, src_v, offsets, es, et, ev, dist,
+                                                pred, hops, order, root, &sweeps,
+                                                &work) == PHX_COMPUTE_OK);
+      PHX_CHECK(hops[0] == 0 && hops[1] == 1 && hops[2] == 2);
+      PHX_CHECK(pred[0] == -1 && pred[1] == 0 && pred[2] == 1);
+      PHX_CHECK(root[0] == 0 && root[1] == -1 && root[2] == -1);
+      PHX_CHECK(order[0] == 0 && order[1] == 1 && order[2] == 2);
+    }
+  }
+
+  // HIGH-2: periodic KD-tree at large 1e13 and 1e16 coordinates matches brute-force bit-for-bit.
+  {
+    constexpr int64_t ns = 80;
+    constexpr int64_t nt = 10;
+    constexpr int32_t dim = 2;
+    const std::array<double, 2> box = {0.7, 0.9};
+    const double radius = 0.25;
+    constexpr int64_t k = 3;
+
+    for (const double shift : {1e13, 1e16}) {
+      std::mt19937_64 rng(shift < 1e15 ? 777ULL : 888ULL);
+      std::uniform_real_distribution<double> u0(0.0, box[0]);
+      std::uniform_real_distribution<double> u1(0.0, box[1]);
+      std::vector<double> src(static_cast<std::size_t>(ns * dim));
+      std::vector<double> dst(static_cast<std::size_t>(nt * dim));
+      for (int64_t i = 0; i < ns; ++i) {
+        src[static_cast<std::size_t>(i * dim)] = shift + u0(rng);
+        src[static_cast<std::size_t>(i * dim + 1)] = -shift + u1(rng);
+      }
+      for (int64_t i = 0; i < nt; ++i) {
+        dst[static_cast<std::size_t>(i * dim)] = shift + u0(rng);
+        dst[static_cast<std::size_t>(i * dim + 1)] = -shift + u1(rng);
+      }
+      int64_t n_pairs = 0;
+      phx_spatial_query_result* res = nullptr;
+      PHX_CHECK(phx_compute_spatial_query_pairs_create(ns, nt, dim, src.data(), dst.data(),
+                                                       box.data(), 1, radius, k, 0, 1, &n_pairs,
+                                                       &res) == PHX_COMPUTE_OK);
+      std::vector<int32_t> kd_s(static_cast<std::size_t>(n_pairs));
+      std::vector<int32_t> kd_t(static_cast<std::size_t>(n_pairs));
+      PHX_CHECK(phx_compute_spatial_query_pairs_copy(res, kd_s.data(), kd_t.data()) ==
+                PHX_COMPUTE_OK);
+      phx_compute_spatial_query_pairs_destroy(res);
+
+      std::vector<int32_t> ref_s;
+      std::vector<int32_t> ref_t;
+      for (int64_t t = 0; t < nt; ++t) {
+        std::vector<std::pair<double, int32_t>> all_d;
+        all_d.reserve(static_cast<std::size_t>(ns));
+        for (int64_t s = 0; s < ns; ++s) {
+          double sq = 0.0;
+          for (int32_t d = 0; d < dim; ++d) {
+            const double raw = dst[static_cast<std::size_t>(t * dim + d)] -
+                               src[static_cast<std::size_t>(s * dim + d)];
+            const double diff = raw - box[static_cast<std::size_t>(d)] *
+                                          std::nearbyint(raw / box[static_cast<std::size_t>(d)]);
+            sq += diff * diff;
+          }
+          const double dist = std::sqrt(sq);
+          if (dist <= radius) {
+            ref_s.push_back(static_cast<int32_t>(s));
+            ref_t.push_back(static_cast<int32_t>(t));
+          }
+          all_d.emplace_back(dist, static_cast<int32_t>(s));
+        }
+        std::sort(all_d.begin(), all_d.end());
+        for (int64_t j = 0; j < k; ++j) {
+          ref_s.push_back(all_d[static_cast<std::size_t>(j)].second);
+          ref_t.push_back(static_cast<int32_t>(t));
+        }
+      }
+      PHX_CHECK(kd_s == ref_s);
+      PHX_CHECK(kd_t == ref_t);
+    }
+  }
+
+  // HIGH-8: dist_partition_proposals with edge_weights == nullptr equals unit weights.
+  {
+    const int64_t offsets[3] = {0, 2, 4};
+    const int64_t entity_ids[2] = {10, 20};
+    const int32_t labels[2] = {0, 0};
+    const int32_t edge_labels[4] = {1, 1, 0, 1};
+    const int64_t unit_w[4] = {1, 1, 1, 1};
+    const int64_t v_weights[2] = {1, 1};
+    const int64_t loads[2] = {4, 2};
+    const int64_t targets[2] = {3, 3};
+    const int64_t capacities[2] = {5, 5};
+    const int64_t protected_ids[2] = {-1, -1};
+
+    std::vector<int64_t> prop_null(10, 0);
+    std::vector<int64_t> off_null(3, 0);
+    PHX_CHECK(phx_compute_dist_partition_proposals(2, 2, offsets, entity_ids, labels, edge_labels,
+                                                   nullptr, v_weights, loads, targets, capacities,
+                                                   protected_ids, prop_null.data(),
+                                                   off_null.data()) == PHX_COMPUTE_OK);
+
+    std::vector<int64_t> prop_unit(10, 0);
+    std::vector<int64_t> off_unit(3, 0);
+    PHX_CHECK(phx_compute_dist_partition_proposals(
+                  2, 2, offsets, entity_ids, labels, edge_labels, unit_w, v_weights, loads, targets,
+                  capacities, protected_ids, prop_unit.data(), off_unit.data()) == PHX_COMPUTE_OK);
+    PHX_CHECK(off_null == off_unit);
+    const auto total = static_cast<std::size_t>(off_null[2] * 5);
+    PHX_CHECK(total > 0);
+    for (std::size_t i = 0; i < total; ++i) {
+      PHX_CHECK(prop_null[i] == prop_unit[i]);
+    }
+  }
+
+  // MEDIUM-9: duplicate (g, v) and (r, c) entries handled consistently in coloring & validators.
+  {
+    const std::array<int64_t, 6> groups = {0, 0, 0, 1, 1, 1};
+    const std::array<int64_t, 6> verts = {0, 0, 1, 1, 2, 2};
+    std::array<int32_t, 3> colors = {-1, -1, -1};
+    int32_t num_colors = 0;
+    PHX_CHECK(phx_compute_color_distance2_bipartite(3, 2, 6, groups.data(), verts.data(),
+                                                    colors.data(), &num_colors) == PHX_COMPUTE_OK);
+    int32_t valid = 0;
+    PHX_CHECK(phx_compute_validate_ordinary_coloring(3, 2, 6, groups.data(), verts.data(),
+                                                     colors.data(), num_colors,
+                                                     &valid) == PHX_COMPUTE_OK);
+    PHX_CHECK(valid == 1);
+
+    // Symmetric 3x3 path 0-1-2 with duplicated edges (0,1) and (1,0).
+    const std::array<int64_t, 9> s_rows = {0, 0, 0, 1, 1, 1, 1, 2, 2};
+    const std::array<int64_t, 9> s_cols = {0, 1, 1, 0, 0, 1, 2, 1, 2};
+    std::array<int32_t, 3> s_colors = {-1, -1, -1};
+    std::array<int32_t, 9> gc = {};
+    std::array<int32_t, 9> ge = {};
+    int32_t s_nc = 0;
+    PHX_CHECK(phx_compute_color_symmetric_star(3, 9, s_rows.data(), s_cols.data(), s_colors.data(),
+                                               gc.data(), ge.data(), &s_nc) == PHX_COMPUTE_OK);
+    int32_t err = -1;
+    PHX_CHECK(phx_compute_validate_symmetric_coloring(3, 9, s_rows.data(), s_cols.data(),
+                                                      s_colors.data(), gc.data(), ge.data(), s_nc,
+                                                      0, &err) == PHX_COMPUTE_OK);
+    PHX_CHECK(err == 0);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -659,5 +909,6 @@ int main() {
   test_shortest_path_field();
   test_spatial_query_kdtree_and_periodic();
   test_dependency_map_store();
+  test_csr_audit_regressions();
   return phx::compute::test::finish("test_graph_tda_csr");
 }

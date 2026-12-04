@@ -48,15 +48,26 @@ bool points_identical(const double* a, const double* b, int32_t dim) noexcept {
   return true;
 }
 
+// Fixed relative tolerance for internal linear solver, barycentric KKT, and
+// Welzl enclosure verification, decoupled from geometric predicate_tolerance.
+constexpr double kSebInternalTol = 1e-11;
+
 // Solve small m x m linear system A * x = b via Gaussian elimination with partial pivoting.
 bool solve_linear_small(int32_t m, std::vector<double>& a, std::vector<double>& b,
-                        std::vector<double>& x, double tol) {
+                        std::vector<double>& x) {
   const auto um = static_cast<std::size_t>(m);
   const std::vector<double> a_orig = a;
   const std::vector<double> b_orig = b;
+  double max_a = 0.0;
+  for (std::size_t i = 0; i < um * um; ++i) {
+    max_a = std::max(max_a, std::abs(a_orig[i]));
+  }
+  if (max_a == 0.0 || !std::isfinite(max_a)) {
+    return false;
+  }
   double max_rhs = 0.0;
   for (std::size_t i = 0; i < um; ++i) {
-    max_rhs = std::max(max_rhs, std::abs(b[i]));
+    max_rhs = std::max(max_rhs, std::abs(b_orig[i]));
   }
   for (std::size_t col = 0; col < um; ++col) {
     std::size_t piv = col;
@@ -68,7 +79,7 @@ bool solve_linear_small(int32_t m, std::vector<double>& a, std::vector<double>& 
         piv = r;
       }
     }
-    if (best <= 1e-15 * std::max(1.0, max_rhs)) {
+    if (best <= 1e-14 * max_a) {
       return false;
     }
     if (piv != col) {
@@ -88,6 +99,7 @@ bool solve_linear_small(int32_t m, std::vector<double>& a, std::vector<double>& 
     }
   }
   x.assign(um, 0.0);
+  double max_x = 0.0;
   for (int32_t r = m - 1; r >= 0; --r) {
     const auto ur = static_cast<std::size_t>(r);
     double sum = b[ur];
@@ -96,8 +108,9 @@ bool solve_linear_small(int32_t m, std::vector<double>& a, std::vector<double>& 
     }
     x[ur] = sum / a[ur * um + ur];
     if (!std::isfinite(x[ur])) return false;
+    max_x = std::max(max_x, std::abs(x[ur]));
   }
-  // Verify residual on original system.
+  // Verify scale-invariant backward residual on original system.
   double max_res = 0.0;
   for (std::size_t i = 0; i < um; ++i) {
     double acc = 0.0;
@@ -106,7 +119,8 @@ bool solve_linear_small(int32_t m, std::vector<double>& a, std::vector<double>& 
     }
     max_res = std::max(max_res, std::abs(acc - b_orig[i]));
   }
-  return max_res <= tol * std::max(1.0, max_rhs);
+  const double scale = max_rhs + static_cast<double>(um) * max_a * max_x;
+  return max_res <= kSebInternalTol * scale;
 }
 
 struct Ball {
@@ -116,8 +130,7 @@ struct Ball {
   bool kkt_certified = false;
 };
 
-Ball circumsphere_from_support(const double* cloud, int32_t dim, const std::vector<int32_t>& sup,
-                               double tol) {
+Ball circumsphere_from_support(const double* cloud, int32_t dim, const std::vector<int32_t>& sup) {
   Ball ball;
   const auto ud = static_cast<std::size_t>(dim);
   ball.center.assign(ud, 0.0);
@@ -151,14 +164,27 @@ Ball circumsphere_from_support(const double* cloud, int32_t dim, const std::vect
   const auto um = static_cast<std::size_t>(m);
   const double* base = cloud + static_cast<std::size_t>(sup[0]) * ud;
   std::vector<double> dirs(um * ud);
-  std::vector<double> rhs(um);
+  double max_dir = 0.0;
   for (std::size_t i = 0; i < um; ++i) {
     const double* pi = cloud + static_cast<std::size_t>(sup[i + 1]) * ud;
-    double norm_sq = 0.0;
     for (std::size_t k = 0; k < ud; ++k) {
       const double diff = pi[k] - base[k];
       dirs[i * ud + k] = diff;
-      norm_sq += diff * diff;
+      max_dir = std::max(max_dir, std::abs(diff));
+    }
+  }
+  if (max_dir == 0.0 || !std::isfinite(max_dir)) {
+    ball.valid = false;
+    return ball;
+  }
+  std::vector<double> scaled_dirs(um * ud);
+  std::vector<double> rhs(um);
+  for (std::size_t i = 0; i < um; ++i) {
+    double norm_sq = 0.0;
+    for (std::size_t k = 0; k < ud; ++k) {
+      const double sd = dirs[i * ud + k] / max_dir;
+      scaled_dirs[i * ud + k] = sd;
+      norm_sq += sd * sd;
     }
     rhs[i] = norm_sq;
   }
@@ -167,7 +193,7 @@ Ball circumsphere_from_support(const double* cloud, int32_t dim, const std::vect
     for (std::size_t j = i; j < um; ++j) {
       double dot = 0.0;
       for (std::size_t k = 0; k < ud; ++k) {
-        dot += dirs[i * ud + k] * dirs[j * ud + k];
+        dot += scaled_dirs[i * ud + k] * scaled_dirs[j * ud + k];
       }
       const double g = 2.0 * dot;
       gram[i * um + j] = g;
@@ -175,7 +201,7 @@ Ball circumsphere_from_support(const double* cloud, int32_t dim, const std::vect
     }
   }
   std::vector<double> coeffs;
-  if (!solve_linear_small(m, gram, rhs, coeffs, tol)) {
+  if (!solve_linear_small(m, gram, rhs, coeffs)) {
     ball.valid = false;
     return ball;
   }
@@ -184,12 +210,12 @@ Ball circumsphere_from_support(const double* cloud, int32_t dim, const std::vect
   bool convex_hull = true;
   for (std::size_t i = 0; i < um; ++i) {
     sum_alpha += coeffs[i];
-    if (coeffs[i] < -tol) convex_hull = false;
+    if (coeffs[i] < -kSebInternalTol) convex_hull = false;
     for (std::size_t k = 0; k < ud; ++k) {
       ball.center[k] += coeffs[i] * dirs[i * ud + k];
     }
   }
-  if (1.0 - sum_alpha < -tol) convex_hull = false;
+  if (1.0 - sum_alpha < -kSebInternalTol) convex_hull = false;
   ball.radius = euclidean_distance(base, ball.center.data(), dim);
   ball.valid = std::isfinite(ball.radius);
   ball.kkt_certified = ball.valid && convex_hull;
@@ -197,28 +223,27 @@ Ball circumsphere_from_support(const double* cloud, int32_t dim, const std::vect
 }
 
 Ball welzl_recurse(const double* cloud, int32_t dim, const std::vector<int32_t>& pts, std::size_t n,
-                   std::vector<int32_t>& support, double tol) {
+                   std::vector<int32_t>& support) {
   if (n == 0 || static_cast<int32_t>(support.size()) == dim + 1) {
-    return circumsphere_from_support(cloud, dim, support, tol);
+    return circumsphere_from_support(cloud, dim, support);
   }
-  Ball b = welzl_recurse(cloud, dim, pts, n - 1, support, tol);
+  Ball b = welzl_recurse(cloud, dim, pts, n - 1, support);
   if (!b.valid) return b;
   const int32_t p_idx = pts[n - 1];
   const double* p = cloud + static_cast<std::size_t>(p_idx) * static_cast<std::size_t>(dim);
-  const double eps = 1e-12 * std::max(1.0, b.radius);
+  const double eps = kSebInternalTol * b.radius;
   if (b.radius >= 0.0 && euclidean_distance(p, b.center.data(), dim) <= b.radius + eps) {
     return b;
   }
   support.push_back(p_idx);
-  Ball b2 = welzl_recurse(cloud, dim, pts, n - 1, support, tol);
+  Ball b2 = welzl_recurse(cloud, dim, pts, n - 1, support);
   support.pop_back();
   return b2;
 }
 
 // Support-subset exact fallback matching _smallest_enclosing_radius in _advanced.py.
 bool smallest_enclosing_radius_subsets(const double* cloud, int32_t dim,
-                                       const std::vector<int32_t>& pts, double tol,
-                                       double& out_radius) {
+                                       const std::vector<int32_t>& pts, double& out_radius) {
   const std::size_t k = pts.size();
   const std::size_t max_s = std::min(k, static_cast<std::size_t>(dim) + 1);
   double best = std::numeric_limits<double>::infinity();
@@ -226,7 +251,7 @@ bool smallest_enclosing_radius_subsets(const double* cloud, int32_t dim,
   sup.reserve(max_s);
 
   auto eval_support = [&]() {
-    const Ball b = circumsphere_from_support(cloud, dim, sup, tol);
+    const Ball b = circumsphere_from_support(cloud, dim, sup);
     if (!b.valid) return;
     double r = 0.0;
     for (const int32_t idx : pts) {
@@ -262,7 +287,7 @@ bool smallest_enclosing_radius_subsets(const double* cloud, int32_t dim,
 }
 
 bool smallest_enclosing_radius(const double* cloud, int32_t dim, const std::vector<int32_t>& pts,
-                               double tol, double& out_radius) {
+                               double& out_radius) {
   const std::size_t k = pts.size();
   if (k <= 1) {
     out_radius = 0.0;
@@ -277,7 +302,7 @@ bool smallest_enclosing_radius(const double* cloud, int32_t dim, const std::vect
   // Try fast Welzl miniball with KKT optimality check first.
   std::vector<int32_t> support;
   support.reserve(static_cast<std::size_t>(dim) + 1);
-  const Ball b = welzl_recurse(cloud, dim, pts, k, support, tol);
+  const Ball b = welzl_recurse(cloud, dim, pts, k, support);
   if (b.valid && b.kkt_certified && b.radius >= 0.0) {
     double max_d = 0.0;
     const auto ud = static_cast<std::size_t>(dim);
@@ -285,13 +310,13 @@ bool smallest_enclosing_radius(const double* cloud, int32_t dim, const std::vect
       max_d = std::max(max_d, euclidean_distance(cloud + static_cast<std::size_t>(idx) * ud,
                                                  b.center.data(), dim));
     }
-    if (std::isfinite(max_d) && max_d <= b.radius + tol) {
+    if (std::isfinite(max_d) && max_d <= b.radius * (1.0 + kSebInternalTol)) {
       out_radius = max_d;
       return true;
     }
   }
   // Exact support-subset fallback handles any cocircular/collinear degeneracy.
-  return smallest_enclosing_radius_subsets(cloud, dim, pts, tol, out_radius);
+  return smallest_enclosing_radius_subsets(cloud, dim, pts, out_radius);
 }
 
 std::unique_ptr<phx_tda_complex_result> pack_complex_levels(
@@ -355,7 +380,10 @@ double ground_diag_distance(double b, double d, double ground_order) {
   if (std::isinf(ground_order)) {
     return pers * 0.5;
   }
-  return pers / std::pow(2.0, 1.0 / ground_order);
+  if (ground_order <= 1.0) {
+    return pers;
+  }
+  return pers * std::pow(2.0, 1.0 / ground_order - 1.0);
 }
 
 // Hopcroft-Karp maximum bipartite matching for n_left left nodes and n_right right nodes.
@@ -730,7 +758,7 @@ PHX_COMPUTE_API int32_t phx_compute_tda_rips_simplices(
       double dist;
     };
     std::vector<std::vector<Neighbor>> adj(n);
-    if (maximum_dimension >= 1 && n >= 2) {
+    if (n >= 2) {
       for (std::size_t u = 0; u < n; ++u) {
         const double* pu = points + u * d_amb;
         for (std::size_t v = u + 1; v < n; ++v) {
@@ -738,13 +766,15 @@ PHX_COMPUTE_API int32_t phx_compute_tda_rips_simplices(
           if (points_identical(pu, pv, ambient_dim)) {
             return PHX_COMPUTE_INVALID_INPUT;
           }
-          const double dist = euclidean_distance(pu, pv, ambient_dim);
-          const double margin = radius - dist;
-          if (std::abs(margin) <= predicate_tolerance) {
-            return PHX_COMPUTE_UNRESOLVED;
-          }
-          if (margin > 0.0) {
-            adj[u].push_back(Neighbor{static_cast<int32_t>(v), dist});
+          if (maximum_dimension >= 1) {
+            const double dist = euclidean_distance(pu, pv, ambient_dim);
+            const double margin = radius - dist;
+            if (std::abs(margin) <= predicate_tolerance) {
+              return PHX_COMPUTE_UNRESOLVED;
+            }
+            if (margin > 0.0) {
+              adj[u].push_back(Neighbor{static_cast<int32_t>(v), dist});
+            }
           }
         }
       }
@@ -869,7 +899,7 @@ PHX_COMPUTE_API int32_t phx_compute_tda_cech_simplices(
     const double edge_limit =
         2.0 * (radius + 2.0 * predicate_tolerance) + 1e-12 * std::max(1.0, radius);
     std::vector<std::vector<int32_t>> adj(n);
-    if (maximum_dimension >= 1 && n >= 2) {
+    if (n >= 2) {
       for (std::size_t u = 0; u < n; ++u) {
         const double* pu = points + u * d_amb;
         for (std::size_t v = u + 1; v < n; ++v) {
@@ -877,9 +907,11 @@ PHX_COMPUTE_API int32_t phx_compute_tda_cech_simplices(
           if (points_identical(pu, pv, ambient_dim)) {
             return PHX_COMPUTE_INVALID_INPUT;
           }
-          const double dist = euclidean_distance(pu, pv, ambient_dim);
-          if (dist <= edge_limit) {
-            adj[u].push_back(static_cast<int32_t>(v));
+          if (maximum_dimension >= 1) {
+            const double dist = euclidean_distance(pu, pv, ambient_dim);
+            if (dist <= edge_limit) {
+              adj[u].push_back(static_cast<int32_t>(v));
+            }
           }
         }
       }
@@ -912,7 +944,7 @@ PHX_COMPUTE_API int32_t phx_compute_tda_cech_simplices(
         const int32_t w = candidates[idx];
         clique.push_back(w);
         double seb_r = 0.0;
-        if (!smallest_enclosing_radius(points, ambient_dim, clique, predicate_tolerance, seb_r)) {
+        if (!smallest_enclosing_radius(points, ambient_dim, clique, seb_r)) {
           clique.pop_back();
           return PHX_COMPUTE_DEGENERATE_INPUT;
         }

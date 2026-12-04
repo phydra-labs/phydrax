@@ -210,7 +210,7 @@ struct WorkTracker {
   StepOutcome charge(int64_t ops = 1) noexcept {
     if (!enabled) return StepOutcome::kOk;
     if (ops < 0) return StepOutcome::kRangeError;
-    if (max_operations > 0 && ops > max_operations - operations) {
+    if (max_operations > 0 && (operations > max_operations || ops > max_operations - operations)) {
       limit_hit = PHX_MC_SNF_LIMIT_OPERATIONS;
       return StepOutcome::kLimitHit;
     }
@@ -449,7 +449,8 @@ int32_t run_snf_typed(int64_t rows, int64_t cols, const uint8_t* input_matrix,
       if (st != StepOutcome::kOk) return st;
     }
     if (record_trace) {
-      if (work.enabled) {
+      // Replay mode charges retain_trace(4 * replay_count) upfront before the loop.
+      if (work.enabled && replay_count < 0) {
         const StepOutcome st = work.retain_trace(4);
         if (st != StepOutcome::kOk) return st;
       }
@@ -760,6 +761,13 @@ bool valid_word_limbs(int32_t word_limbs) noexcept {
   return word_limbs == 4 || word_limbs == 8 || word_limbs == 16;
 }
 
+bool valid_work_limits(const phx_mc_snf_work_limits* limits) noexcept {
+  if (limits == nullptr) return true;
+  return limits->max_entries >= 0 && limits->max_operations >= 0 && limits->max_bits >= 0 &&
+         limits->initial_operations >= 0 && limits->initial_peak_bits >= 0 &&
+         limits->initial_peak_dense_entries >= 0 && limits->initial_trace_entries >= 0;
+}
+
 }  // namespace
 
 extern "C" {
@@ -773,8 +781,8 @@ int32_t phx_mc_exact_integer_snf(
     int64_t trace_capacity, int64_t* out_trace_count, int32_t* out_trace_meta,
     uint8_t* out_trace_factors, phx_mc_snf_work_stats* out_stats) {
   return phx::mc::guarded([&]() -> int32_t {
-    if (rows < 0 || cols < 0 || !valid_word_limbs(word_limbs) || out_rank == nullptr ||
-        trace_capacity < 0) {
+    if (rows < 0 || cols < 0 || !valid_word_limbs(word_limbs) || !valid_work_limits(work_limits) ||
+        out_rank == nullptr || trace_capacity < 0) {
       return PHX_MC_INVALID_ARGUMENT;
     }
     const std::size_t word_bytes = static_cast<std::size_t>(word_limbs) * 8;
@@ -841,7 +849,8 @@ int32_t phx_mc_exact_integer_matmul(int64_t rows, int64_t inner, int64_t cols, i
                                     const phx_mc_snf_work_limits* work_limits, uint8_t* out_matrix,
                                     phx_mc_snf_work_stats* out_stats) {
   return phx::mc::guarded([&]() -> int32_t {
-    if (rows < 0 || inner < 0 || cols < 0 || !valid_word_limbs(word_limbs)) {
+    if (rows < 0 || inner < 0 || cols < 0 || !valid_word_limbs(word_limbs) ||
+        !valid_work_limits(work_limits)) {
       return PHX_MC_INVALID_ARGUMENT;
     }
     const std::size_t word_bytes = static_cast<std::size_t>(word_limbs) * 8;

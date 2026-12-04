@@ -11,7 +11,6 @@ import functools
 import importlib
 import importlib.metadata
 import importlib.util
-import sys
 import threading
 from collections.abc import Callable, Mapping
 from enum import IntEnum
@@ -60,6 +59,7 @@ _I64 = ctypes.c_int64
 
 _ParallelChunkCallback = ctypes.CFUNCTYPE(_I32, _P, _I64, _I64, _I64)
 
+_LOAD_LOCK = threading.Lock()
 _SIGNATURES: dict[str, tuple[Any, tuple[Any, ...]]] = {}
 
 _FFI_REGISTER_LOCK = threading.Lock()
@@ -126,13 +126,14 @@ _BLAS_CAPSULES: tuple[tuple[str, str], ...] = (
 
 def register_signatures(signatures: Mapping[str, tuple[Any, tuple[Any, ...]]], /) -> None:
     """Register native compute C ABI entry-point signatures into the central loader."""
-    for name, signature in signatures.items():
-        existing = _SIGNATURES.get(name)
-        if existing is not None and existing != signature:
-            raise ValueError(
-                f"Conflicting compute C ABI signature registration for {name!r}."
-            )
-        _SIGNATURES[name] = signature
+    with _LOAD_LOCK:
+        for name, signature in signatures.items():
+            existing = _SIGNATURES.get(name)
+            if existing is not None and existing != signature:
+                raise ValueError(
+                    f"Conflicting compute C ABI signature registration for {name!r}."
+                )
+            _SIGNATURES[name] = signature
 
 
 def _library_input_compute() -> str:
@@ -204,7 +205,8 @@ class ComputeLibrary:
         existing = self._functions.get(name)
         if existing is not None:
             return existing
-        signature = _SIGNATURES.get(name)
+        with _LOAD_LOCK:
+            signature = _SIGNATURES.get(name)
         if signature is None:
             raise KeyError(name)
         with self._lock:
@@ -324,7 +326,9 @@ def _bind(library: ctypes.CDLL, path: Path, /) -> ComputeLibrary | str:
     """Bind C ABI symbols, verify release/FP arithmetic, and register SciPy BLAS."""
     functions: dict[str, Any] = {}
     missing: list[str] = []
-    for name, (restype, argtypes) in _SIGNATURES.items():
+    with _LOAD_LOCK:
+        registered_signatures = tuple(_SIGNATURES.items())
+    for name, (restype, argtypes) in registered_signatures:
         # ctypes reports an unresolved symbol only as AttributeError.
         try:
             function = library[name]
@@ -450,15 +454,15 @@ def load_compute() -> ComputeLibrary:
 
 def _load_library() -> ComputeLibrary:
     """Load compute while honoring monkeypatches on ``phydrax._compute.load_compute``."""
-    package = sys.modules.get("phydrax._compute")
-    if package is not None:
-        override = getattr(package, "load_compute", None)
-        if callable(override) and override is not load_compute:
-            resolved = override()
-            if isinstance(resolved, ComputeLibrary):
-                return resolved
-            raise TypeError("phydrax._compute.load_compute must return a ComputeLibrary.")
-    return load_compute()
+    from .. import _compute
+
+    override = _compute.load_compute
+    if override is load_compute:
+        return load_compute()
+    resolved = override()
+    if isinstance(resolved, ComputeLibrary):
+        return resolved
+    raise TypeError("phydrax._compute.load_compute must return a ComputeLibrary.")
 
 
 def compute_identity() -> str:

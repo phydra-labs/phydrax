@@ -987,7 +987,7 @@ def _read_legacy_cell_list(
             raise ValueError("Truncated VTK legacy CELLS array.")
         k = int(raw[pos])
         pos += 1
-        if pos + k > raw.size:
+        if k < 0 or pos + k > raw.size:
             raise ValueError("Truncated VTK legacy cell vertex list.")
         conn_list.append(raw[pos : pos + k])
         pos += k
@@ -1053,10 +1053,10 @@ def _decode_legacy_unstructured_cells(
             ):
                 new_conn.append(native_poly.unique_vertices)
                 new_offset_parts.append(running_c + native_poly.cell_unique_offsets[1:])
-                running_c += int(native_poly.unique_vertices.size)
+                running_c += native_poly.unique_vertices.size
                 face_parts.append(run_data)
                 face_offset_parts.append(running_f + run_offs[1:])
-                running_f += int(run_data.size)
+                running_f += run_data.size
                 continue
         poly_conn_offsets: list[int] = []
         poly_face_offsets: list[int] = []

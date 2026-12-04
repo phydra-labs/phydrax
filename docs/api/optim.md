@@ -257,6 +257,8 @@ convex-upper inequalities, concave-lower inequalities, and affine equalities.
 The method does not accept generic nonlinear equalities or nonconvex tangent
 cuts, and makes no global nonconvex MINLP claim.
 
+::: phydrax.optim.HiGHSMixedInteger
+
 ## Canonical conic programming and interoperability
 
 `ConicProgram` accepts dense arrays or fixed-topology
@@ -2242,6 +2244,10 @@ is never promoted.
 ---
 
 ::: phydrax.optim.DensePrimalDualQP
+
+---
+
+::: phydrax.optim.HiGHSConvex
 
 ---
 

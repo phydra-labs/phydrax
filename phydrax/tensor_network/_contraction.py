@@ -9,7 +9,7 @@ from collections.abc import Sequence
 from math import prod
 from numbers import Integral
 from time import perf_counter
-from typing import Literal
+from typing import assert_never, Literal
 
 import equinox as eqx
 import jax
@@ -35,7 +35,7 @@ from .._trainable import NonTrainableState
 from .._validation import finite_real_scalar, positive_finite_float, positive_integer
 from ..ein import contract, contract_path_shapes, get_symbol
 from ..ein._contract import _ssa_to_linear
-from ..typing import checked
+from ..typing import checked, parse
 from ._contraction_provider import (
     ContractionExecutionPolicy,
     ContractionExecutor,
@@ -51,6 +51,9 @@ from ._schedule import (
     ReverseScheduleEvidence,
 )
 from ._topology import ContractionLeg, ContractionOperand, ContractionStructure
+
+
+type ContractionOptimizer = Literal["greedy", "optimal", "hypergraph"]
 
 
 class ContractionResourcePolicy(StrictModule):
@@ -287,18 +290,16 @@ def _hypergraph_contract_path(
 def _bounded_contract_path(
     equation: str,
     shapes: tuple[tuple[int, ...], ...],
-    optimizer: str,
+    optimizer: Literal["greedy", "optimal"],
     timeout: float,
     /,
 ) -> tuple[tuple[int, ...], ...]:
     deadline = perf_counter() + timeout
     match optimizer:
-        case "greedy":
-            mode: Literal["greedy", "optimal"] = "greedy"
-        case "optimal":
-            mode = "optimal"
+        case "greedy" | "optimal":
+            mode: Literal["greedy", "optimal"] = optimizer
         case _:
-            raise ValueError("optimizer must be 'greedy', 'optimal', or 'hypergraph'.")
+            assert_never(optimizer)
     path, _ = contract_path_shapes(equation, shapes, optimize=mode, deadline=deadline)
     return path
 
@@ -371,9 +372,11 @@ def plan_contraction(
         )
     if path_planner is not None and not isinstance(path_planner, ContractionPathPlanner):
         raise TypeError("path_planner must be ContractionPathPlanner or None.")
-    optimizer_ = "greedy" if optimizer is None else optimizer
-    if optimizer_ not in ("greedy", "optimal", "hypergraph"):
-        raise ValueError("optimizer must be 'greedy', 'optimal', or 'hypergraph'.")
+    optimizer_: ContractionOptimizer = parse(
+        "greedy" if optimizer is None else optimizer,
+        ContractionOptimizer,
+        "optimizer",
+    )
     imported_path = None if path is None else tuple(tuple(step) for step in path)
     path_identity = canonical_fingerprint(
         {
@@ -412,11 +415,13 @@ def plan_contraction(
     if output_elements > resources_.maximum_output_elements:
         raise MemoryError("Contraction output exceeds maximum_output_elements.")
     if imported_path is None and path_planner is None:
-        search_bound = (
-            (0 if len(shapes) <= 2 else 32 * len(shapes))
-            if optimizer_ == "hypergraph"
-            else planner_search_state_bound(len(shapes), optimizer_)
-        )
+        match optimizer_:
+            case "hypergraph":
+                search_bound = 0 if len(shapes) <= 2 else 32 * len(shapes)
+            case "greedy" | "optimal":
+                search_bound = planner_search_state_bound(len(shapes), optimizer_)
+            case _:
+                assert_never(optimizer_)
     else:
         search_bound = 0
     if search_bound > planner_.maximum_search_states:
@@ -437,26 +442,24 @@ def plan_contraction(
         provenance = canonical_fingerprint(
             {"request": path_planner.planner_id, "build": build}
         )
-    elif optimizer_ == "hypergraph":
-        path_ = _hypergraph_contract_path(
-            structure,
-            equation,
-            shapes,
-            planner_.maximum_planning_seconds,
-        )
-        source = "hypergraph"
-        provenance = canonical_fingerprint(
-            {"native_optimizer": "hypergraph", "planner": planner_.policy_id}
-        )
-        if path_ and len(path_[-1]) == 1:
-            path_ = path_[:-1]
     else:
-        path_ = _bounded_contract_path(
-            equation,
-            shapes,
-            optimizer_,
-            planner_.maximum_planning_seconds,
-        )
+        match optimizer_:
+            case "hypergraph":
+                path_ = _hypergraph_contract_path(
+                    structure,
+                    equation,
+                    shapes,
+                    planner_.maximum_planning_seconds,
+                )
+            case "greedy" | "optimal":
+                path_ = _bounded_contract_path(
+                    equation,
+                    shapes,
+                    optimizer_,
+                    planner_.maximum_planning_seconds,
+                )
+            case _:
+                assert_never(optimizer_)
         source = optimizer_
         provenance = canonical_fingerprint(
             {"native_optimizer": optimizer_, "planner": planner_.policy_id}

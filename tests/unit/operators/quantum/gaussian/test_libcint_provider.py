@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import ctypes
+import importlib.metadata
 import math
 from collections.abc import Generator
 from contextlib import contextmanager
-from pathlib import Path
 from typing import Any
 
 import equinox as eqx
@@ -61,20 +61,11 @@ from phydrax.operators.quantum.gaussian._spherical import (
 )
 
 
-_REPO_ROOT = Path(__file__).resolve().parents[5]
-
-
-def _built_ffi_library_path() -> Path | None:
-    build_dir = _REPO_ROOT / ".build" / "libcint-ffi"
-    for name in (
-        "libphydrax_libcint.dylib",
-        "libphydrax_libcint.so",
-        "phydrax_libcint.dll",
-    ):
-        candidate = build_dir / name
-        if candidate.is_file():
-            return candidate
-    return None
+def _require_ffi_wrapper() -> LibcintFFILibrary:
+    try:
+        return load_libcint_ffi()
+    except LibcintUnavailableError as error:
+        pytest.skip(str(error))
 
 
 def _make_system(
@@ -313,11 +304,20 @@ def test_libcint_layout_conversions_preserve_contractions_and_support_angular_ho
     np.testing.assert_allclose(layout.density_from_vendor(v_dens), dens, atol=1.0e-14)
     np.testing.assert_allclose(np.sum(mat * dens), np.sum(v_mat * v_dens), atol=1.0e-13)
 
-    # Dynamic array leaves + deterministic fingerprint.
+    # Functional PyTree round-trip & deterministic fingerprint.
     layout_again = LibcintBasisLayout(basis)
     assert layout.layout_id == layout_again.layout_id
-    leaves = jax.tree_util.tree_leaves(eqx.filter(layout, eqx.is_array))
-    assert len(leaves) == 15
+    leaves, treedef = jax.tree_util.tree_flatten(layout)
+    restored = jax.tree_util.tree_unflatten(treedef, leaves)
+    assert isinstance(restored, LibcintBasisLayout)
+    assert restored.layout_id == layout.layout_id
+    assert restored.basis_function_count == layout.basis_function_count
+    assert restored.shell_count == layout.shell_count
+    np.testing.assert_allclose(restored.matrix_from_vendor(v_mat), mat, atol=1.0e-14)
+    np.testing.assert_allclose(restored.density_to_vendor(dens), v_dens, atol=1.0e-14)
+    array_leaves = jax.tree_util.tree_leaves(eqx.filter(layout, eqx.is_array))
+    assert array_leaves
+    assert all(bool(jnp.all(jnp.isfinite(leaf))) for leaf in array_leaves)
 
     # Mixed representations are rejected.
     mixed = phx.operators.quantum.gaussian.GaussianBasisPlan(
@@ -1146,6 +1146,7 @@ def _make_analytic_s_mock_table(
 def _bound_mock_ffi(
     ffi: LibcintFFILibrary,
     basis: phx.operators.quantum.gaussian.PreparedGaussianBasis,
+    monkeypatch: pytest.MonkeyPatch,
     *,
     aux_basis: phx.operators.quantum.gaussian.PreparedGaussianBasis | None = None,
 ) -> Generator[LibcintLibrary, None, None]:
@@ -1162,30 +1163,26 @@ def _bound_mock_ffi(
         identity=f"phydrax-libcint {ffi.version} {ffi.build_hash} (analytic-s-mock)",
         ffi=ffi,
     )
-    original_load = mod.load_libcint
 
     def _override_load() -> LibcintLibrary:
         return wrapper
 
-    monkeypatch = pytest.MonkeyPatch()
-    monkeypatch.setattr(mod, "load_libcint", _override_load)
-    try:
-        _ = keepalive  # keep ctypes function pointers alive during test
-        yield wrapper
-    finally:
-        monkeypatch.undo()
-        assert mod.load_libcint is original_load
-        ffi.unbind_library()
+    with monkeypatch.context() as scoped:
+        scoped.setattr(mod, "load_libcint", _override_load)
+        try:
+            _ = keepalive  # keep ctypes function pointers alive during test
+            yield wrapper
+        finally:
+            ffi.unbind_library()
 
 
-def test_ffi_wrapper_self_test_and_analytic_mock_primal_grad_hessian_parity() -> None:
-    ffi_path = _built_ffi_library_path()
-    if ffi_path is None:
-        pytest.skip(
-            "Built libphydrax_libcint library not present under .build/libcint-ffi."
-        )
-    ffi = load_libcint_ffi(ffi_path)
-    assert ffi.version == "0.2.2"
+@pytest.mark.libcint_native
+@pytest.mark.strict_jax
+def test_ffi_wrapper_self_test_and_analytic_mock_primal_grad_hessian_parity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ffi = _require_ffi_wrapper()
+    assert ffi.version == importlib.metadata.version("phydrax")
     assert len(ffi.build_hash) == 64
     if ffi.has_xla_ffi:
         names = [name for name, _ in ffi.ffi_handlers]
@@ -1214,7 +1211,7 @@ def test_ffi_wrapper_self_test_and_analytic_mock_primal_grad_hessian_parity() ->
     charges = jnp.asarray([1.0, 1.0], dtype=jnp.float64)
     density = jnp.asarray([[0.65, 0.25], [0.25, 0.55]], dtype=jnp.float64)
 
-    with _bound_mock_ffi(ffi, basis):
+    with _bound_mock_ffi(ffi, basis, monkeypatch):
         prep_direct = LibcintIntegralPlan(
             mode="direct", screening_threshold=0.0, num_threads=2
         ).prepare(basis)
@@ -1301,13 +1298,135 @@ def test_ffi_wrapper_self_test_and_analytic_mock_primal_grad_hessian_parity() ->
         np.testing.assert_allclose(d2_j_lc, d2_j_ref, rtol=1e-11, atol=1e-11)
         np.testing.assert_allclose(d2_k_lc, d2_k_ref, rtol=1e-11, atol=1e-11)
 
-        # 3. Explicit refusal of non-nuclear tangents and 3rd-order AD.
+        # 3. Direct J/K forward & reverse AD (jvp, jacfwd, 2nd-order cross-derivs, vjp, grad, jit)
+        # w.r.t. BOTH positions and arbitrary non-symmetric density!
+        asym_density = jnp.asarray([[0.65, 0.31], [0.19, 0.55]], dtype=jnp.float64)
+        d_pos = jnp.asarray(
+            [[0.12, -0.07, 0.05], [-0.09, 0.14, -0.06]], dtype=jnp.float64
+        )
+        d_dens = jnp.asarray([[0.08, -0.11], [0.05, 0.13]], dtype=jnp.float64)
+        w_j = jnp.asarray([[0.7, -0.2], [0.4, 0.9]], dtype=jnp.float64)
+        w_k = jnp.asarray([[-0.3, 0.6], [-0.5, 0.8]], dtype=jnp.float64)
+
+        def _jk_ref(r: jax.Array, d: jax.Array) -> tuple[jax.Array, jax.Array]:
+            eri = gaussian.electron_repulsion_tensor(basis, r)
+            return (
+                phx.ein.contract("cd,abcd->ab", d, eri),
+                phx.ein.contract("bd,abcd->ac", d, eri),
+            )
+
+        primal_lc, tangent_lc = jax.jvp(
+            prep_direct.direct_jk_matrices, (positions, asym_density), (d_pos, d_dens)
+        )
+        primal_ref, tangent_ref = jax.jvp(
+            _jk_ref, (positions, asym_density), (d_pos, d_dens)
+        )
+        np.testing.assert_allclose(primal_lc[0], primal_ref[0], rtol=1e-13, atol=1e-13)
+        np.testing.assert_allclose(primal_lc[1], primal_ref[1], rtol=1e-13, atol=1e-13)
+        np.testing.assert_allclose(tangent_lc[0], tangent_ref[0], rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(tangent_lc[1], tangent_ref[1], rtol=1e-12, atol=1e-12)
+
+        # 2nd-order mixed nuclear-density derivatives via jacfwd(jacfwd).
+        h2_lc = jax.jacfwd(
+            jax.jacfwd(prep_direct.direct_jk_matrices, argnums=(0, 1)), argnums=(0, 1)
+        )(positions, asym_density)
+        h2_ref = jax.jacfwd(jax.jacfwd(_jk_ref, argnums=(0, 1)), argnums=(0, 1))(
+            positions, asym_density
+        )
+        for out_idx in range(2):
+            for a_idx in range(2):
+                for b_idx in range(2):
+                    np.testing.assert_allclose(
+                        h2_lc[out_idx][a_idx][b_idx],
+                        h2_ref[out_idx][a_idx][b_idx],
+                        rtol=1e-11,
+                        atol=1e-11,
+                    )
+
+        # Reverse-mode AD: jax.vjp, jax.grad, and jax.jit(jax.grad) w.r.t. BOTH positions & density.
+        def _jk_loss_lc(r: jax.Array, d: jax.Array) -> jax.Array:
+            j_m, k_m = prep_direct.direct_jk_matrices(r, d)
+            return jnp.sum(w_j * j_m) + jnp.sum(w_k * k_m)
+
+        def _jk_loss_ref(r: jax.Array, d: jax.Array) -> jax.Array:
+            j_m, k_m = _jk_ref(r, d)
+            return jnp.sum(w_j * j_m) + jnp.sum(w_k * k_m)
+
+        grad_r_lc, grad_d_lc = jax.grad(_jk_loss_lc, argnums=(0, 1))(
+            positions, asym_density
+        )
+        grad_r_ref, grad_d_ref = jax.grad(_jk_loss_ref, argnums=(0, 1))(
+            positions, asym_density
+        )
+        np.testing.assert_allclose(grad_r_lc, grad_r_ref, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(grad_d_lc, grad_d_ref, rtol=1e-12, atol=1e-12)
+
+        jit_grad_r, jit_grad_d = jax.jit(jax.grad(_jk_loss_lc, argnums=(0, 1)))(
+            positions, asym_density
+        )
+        np.testing.assert_allclose(jit_grad_r, grad_r_ref, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(jit_grad_d, grad_d_ref, rtol=1e-12, atol=1e-12)
+
+        # Explicit refusal of non-nuclear charge tangents, 3rd-order nuclear AD, and partial spin densities.
         with pytest.raises(NotImplementedError, match="nuclear-charge"):
             jax.jacfwd(prep_direct.nuclear_attraction, argnums=1)(positions, charges)
-        with pytest.raises(NotImplementedError, match="density"):
-            jax.jacfwd(prep_direct.direct_jk_matrices, argnums=1)(positions, density)
         with pytest.raises(NotImplementedError, match="up to 2nd order"):
             jax.jacfwd(jax.jacfwd(jax.jacfwd(prep_direct.overlap)))(positions)
+        with pytest.raises(ValueError, match="alpha_density and beta_density"):
+            prep_direct.gradient(
+                positions, charges, density, density, alpha_density=0.5 * density
+            )
+
+        # Conservative Schwarz screening: primal & derivatives share the exact quartet mask.
+        far_positions = jnp.asarray(
+            [[0.0, 0.0, -2.5], [0.0, 0.0, 2.5]], dtype=jnp.float64
+        )
+        screen_thr = 0.05
+        prep_direct_scr = LibcintIntegralPlan(
+            mode="direct", screening_threshold=screen_thr, num_threads=2
+        ).prepare(basis)
+        prep_dense_scr = LibcintIntegralPlan(
+            mode="dense", screening_threshold=screen_thr, num_threads=2
+        ).prepare(basis)
+        eri_scr = prep_dense_scr.electron_repulsion(far_positions)
+        j_scr, k_scr = prep_direct_scr.direct_jk_matrices(far_positions, asym_density)
+        np.testing.assert_allclose(
+            j_scr, phx.ein.contract("cd,abcd->ab", asym_density, eri_scr), atol=1e-13
+        )
+        np.testing.assert_allclose(
+            k_scr, phx.ein.contract("bd,abcd->ac", asym_density, eri_scr), atol=1e-13
+        )
+        d1_eri_scr = jax.jacfwd(prep_dense_scr.electron_repulsion)(far_positions)
+        d1_j_scr, d1_k_scr = jax.jacfwd(
+            lambda r: prep_direct_scr.direct_jk_matrices(r, asym_density)
+        )(far_positions)
+        np.testing.assert_allclose(
+            d1_j_scr,
+            phx.ein.contract("cd,abcdAx->abAx", asym_density, d1_eri_scr),
+            rtol=1e-12,
+            atol=1e-12,
+        )
+        np.testing.assert_allclose(
+            d1_k_scr,
+            phx.ein.contract("bd,abcdAx->acAx", asym_density, d1_eri_scr),
+            rtol=1e-12,
+            atol=1e-12,
+        )
+        grad_r_scr, grad_d_scr = jax.grad(
+            lambda r, d: (
+                jnp.sum(w_j * prep_direct_scr.direct_jk_matrices(r, d)[0])
+                + jnp.sum(w_k * prep_direct_scr.direct_jk_matrices(r, d)[1])
+            ),
+            argnums=(0, 1),
+        )(far_positions, asym_density)
+        grad_r_scr_ref = phx.ein.contract(
+            "ab,abAx->Ax", w_j, d1_j_scr
+        ) + phx.ein.contract("ab,abAx->Ax", w_k, d1_k_scr)
+        np.testing.assert_allclose(grad_r_scr, grad_r_scr_ref, rtol=1e-12, atol=1e-12)
+        grad_d_scr_ref = phx.ein.contract("ab,abcd->cd", w_j, eri_scr) + phx.ein.contract(
+            "ac,abcd->bd", w_k, eri_scr
+        )
+        np.testing.assert_allclose(grad_d_scr, grad_d_scr_ref, rtol=1e-12, atol=1e-12)
 
         # 4. End-to-end RHF & UHF SCF + analytic nuclear gradient parity with native exact HF!
         sector_rhf = phx.chemistry.MolecularElectronicSectorPlan(0, 1).prepare(system)
@@ -1374,13 +1493,12 @@ def test_ffi_wrapper_self_test_and_analytic_mock_primal_grad_hessian_parity() ->
         )
 
 
-def test_ffi_mock_density_fitting_primal_grad_hessian_and_scf_gradient() -> None:
-    ffi_path = _built_ffi_library_path()
-    if ffi_path is None:
-        pytest.skip(
-            "Built libphydrax_libcint library not present under .build/libcint-ffi."
-        )
-    ffi = load_libcint_ffi(ffi_path)
+@pytest.mark.libcint_native
+@pytest.mark.strict_jax
+def test_ffi_mock_density_fitting_primal_grad_hessian_and_scf_gradient(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ffi = _require_ffi_wrapper()
     _, system = _make_system(
         (1, 1),
         np.asarray([[0.0, 0.0, -0.37], [0.0, 0.0, 0.37]], dtype=np.float64),
@@ -1406,7 +1524,7 @@ def test_ffi_mock_density_fitting_primal_grad_hessian_and_scf_gradient() -> None
     )
     density = jnp.asarray([[0.65, 0.25], [0.25, 0.55]], dtype=jnp.float64)
 
-    with _bound_mock_ffi(ffi, orb_basis, aux_basis=aux_basis):
+    with _bound_mock_ffi(ffi, orb_basis, monkeypatch, aux_basis=aux_basis):
         df_plan = LibcintIntegralPlan(
             mode="density-fitting",
             auxiliary_basis=aux_basis,
@@ -1487,13 +1605,12 @@ def test_ffi_mock_density_fitting_primal_grad_hessian_and_scf_gradient() -> None
         np.testing.assert_allclose(df_grad.gradient, fd_energy_grad, rtol=1e-6, atol=1e-7)
 
 
-def test_ffi_mock_ecp_provider_primal_grad_hessian_and_translational_invariance() -> None:
-    ffi_path = _built_ffi_library_path()
-    if ffi_path is None:
-        pytest.skip(
-            "Built libphydrax_libcint library not present under .build/libcint-ffi."
-        )
-    ffi = load_libcint_ffi(ffi_path)
+@pytest.mark.libcint_native
+@pytest.mark.strict_jax
+def test_ffi_mock_ecp_provider_primal_grad_hessian_and_translational_invariance(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ffi = _require_ffi_wrapper()
     _, system = _make_system(
         (1, 6),
         np.asarray([[0.0, 0.0, -0.5], [0.0, 0.0, 0.6]], dtype=np.float64),
@@ -1515,7 +1632,7 @@ def test_ffi_mock_ecp_provider_primal_grad_hessian_and_translational_invariance(
     ).prepare(system)
     positions = jnp.asarray([[0.1, -0.2, -0.5], [-0.15, 0.25, 0.65]], dtype=jnp.float64)
 
-    with _bound_mock_ffi(ffi, basis):
+    with _bound_mock_ffi(ffi, basis, monkeypatch):
         provider = LibcintECPProvider(num_threads=2)
         result = provider.evaluate(basis, ecp, positions, derivative_order=2)
         assert bool(result.successful)
@@ -1556,13 +1673,14 @@ def test_ffi_mock_ecp_provider_primal_grad_hessian_and_translational_invariance(
 # ===========================================================================
 
 
-@pytest.mark.skipif(
-    not libcint_available(), reason="Live libcint shared library is not installed."
-)
+@pytest.mark.libcint_native
+@pytest.mark.strict_jax
 @pytest.mark.parametrize("pure", (False, True), ids=("cartesian", "spherical"))
 def test_live_libcint_primal_grad_and_hessian_machine_precision_parity(
     pure: bool,
 ) -> None:
+    if not libcint_available():
+        pytest.skip("Live libcint shared library is not installed.")
     _, system = _make_system(
         (1, 3),
         np.asarray([[0.0, 0.0, -0.4], [0.0, 0.0, 0.6]], dtype=np.float64),
@@ -1667,3 +1785,34 @@ def test_live_libcint_primal_grad_and_hessian_machine_precision_parity(
             rtol=1e-11,
             atol=1e-11,
         )
+
+    # Reverse-mode AD (jax.grad) w.r.t. BOTH positions & density for Cartesian and spherical L=0..2!
+    w_j = jnp.asarray(rng.normal(size=(nao, nao)), dtype=jnp.float64)
+    w_k = jnp.asarray(rng.normal(size=(nao, nao)), dtype=jnp.float64)
+    asym_d = jnp.asarray(rng.normal(size=(nao, nao)), dtype=jnp.float64)
+    g_r_lc, g_d_lc = jax.grad(
+        lambda r, d: (
+            jnp.sum(w_j * prep_direct.direct_jk_matrices(r, d)[0])
+            + jnp.sum(w_k * prep_direct.direct_jk_matrices(r, d)[1])
+        ),
+        argnums=(0, 1),
+    )(positions, asym_d)
+    g_r_ref, g_d_ref = jax.grad(
+        lambda r, d: (
+            jnp.sum(
+                w_j
+                * phx.ein.contract(
+                    "cd,abcd->ab", d, gaussian.electron_repulsion_tensor(basis, r)
+                )
+            )
+            + jnp.sum(
+                w_k
+                * phx.ein.contract(
+                    "bd,abcd->ac", d, gaussian.electron_repulsion_tensor(basis, r)
+                )
+            )
+        ),
+        argnums=(0, 1),
+    )(positions, asym_d)
+    np.testing.assert_allclose(g_r_lc, g_r_ref, rtol=1e-11, atol=1e-11)
+    np.testing.assert_allclose(g_d_lc, g_d_ref, rtol=1e-12, atol=1e-12)
