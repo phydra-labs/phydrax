@@ -5,24 +5,25 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import Literal, TypeAlias
+from typing import assert_never, final, Literal
 
 import equinox as eqx
+import jax
 import jax.numpy as jnp
-import numpy as np
 from jax import Array
 
 from ..._fingerprint import canonical_fingerprint
 from ..._strict import StrictModule
+from ..._validation import finite_real_scalar, positive_integer
 from ...typing import checked, parse
 from ..core import Currency, FinancialTimestamp
 from ..market import DataLineage, QuoteTiePolicy
+from ..market._status import MarketStatus
 from ..market._transforms import (
     adjust_for_corporate_actions,
     CorporateActionAdjustment,
     CorporateActionSeries,
     price_returns,
-    realized_measure,
     RealizedMeasure,
     RealizedMeasureKind as MarketRealizedMeasureKind,
     ReturnBatch,
@@ -31,10 +32,11 @@ from ..market._transforms import (
 from ._datasets import PreparedPointInTimePanel
 
 
-ReturnKind: TypeAlias = Literal["simple", "log"]
-RealizedMeasureKind: TypeAlias = Literal["variance", "volatility", "bipower-variation"]
+type ReturnKind = Literal["simple", "log"]
+type RealizedMeasureKind = Literal["variance", "volatility", "bipower-variation"]
 
 
+@final
 class CorporateActionBinding(StrictModule):
     """Bind canonical market corporate actions to one econometric panel channel."""
 
@@ -60,8 +62,7 @@ class CorporateActionBinding(StrictModule):
     ) -> None:
         if not isinstance(quote_key_id, str) or not quote_key_id.strip():
             raise ValueError("quote_key_id must be nonempty.")
-        if not isinstance(tie_policy, QuoteTiePolicy):
-            raise TypeError("tie_policy must be a QuoteTiePolicy.")
+        tie_policy = parse(tie_policy, QuoteTiePolicy, "tie_policy")
         self.series = series
         self.price_currency = price_currency
         self.input_lineage = input_lineage
@@ -81,6 +82,7 @@ class CorporateActionBinding(StrictModule):
         )
 
 
+@final
 class CorporateActionAdjustmentResult(StrictModule):
     """Fixed-shape aggregation of canonical per-channel market adjustments."""
 
@@ -94,12 +96,15 @@ class CorporateActionAdjustmentResult(StrictModule):
 
 
 def _observation_count(observation_ids: Sequence[str], /) -> int:
-    active = np.asarray(
-        [bool(identifier) for identifier in observation_ids], dtype=np.bool_
-    )
-    count = int(np.sum(active))
-    if not np.array_equal(active, np.arange(active.size) < count):
-        raise ValueError("market transform inputs require an observation prefix.")
+    count = 0
+    saw_empty = False
+    for identifier in observation_ids:
+        if identifier:
+            if saw_empty:
+                raise ValueError("market transform inputs require an observation prefix.")
+            count += 1
+        else:
+            saw_empty = True
     return count
 
 
@@ -166,6 +171,7 @@ def apply_corporate_actions(
     )
 
 
+@final
 class ReturnDefinition(StrictModule):
     """Econometric panel return convention layered over canonical market returns."""
 
@@ -177,9 +183,11 @@ class ReturnDefinition(StrictModule):
         self, *, kind: ReturnKind = "simple", maximum_gap_ns: int | None = None
     ) -> None:
         kind = parse(kind, ReturnKind, "kind")
-        gap = None if maximum_gap_ns is None else int(maximum_gap_ns)
-        if gap is not None and gap <= 0:
-            raise ValueError("maximum_gap_ns must be positive or None.")
+        gap = (
+            None
+            if maximum_gap_ns is None
+            else positive_integer(maximum_gap_ns, "maximum_gap_ns")
+        )
         self.kind = kind
         self.maximum_gap_ns = gap
         self.definition_id = canonical_fingerprint(
@@ -191,6 +199,7 @@ class ReturnDefinition(StrictModule):
         )
 
 
+@final
 class ReturnResult(StrictModule):
     """Fixed-shape panel of canonical market ReturnBatch results."""
 
@@ -239,7 +248,11 @@ def compute_returns(
     edge_capacity = panel.capacity - 1
     values = jnp.zeros((panel.series_count, edge_capacity), dtype=prices.dtype)
     valid = jnp.zeros((panel.series_count, edge_capacity), dtype=jnp.bool_)
-    status = jnp.zeros((panel.series_count, edge_capacity), dtype=jnp.int32)
+    status = jnp.full(
+        (panel.series_count, edge_capacity),
+        MarketStatus.MISSING_FACTOR.value,
+        dtype=jnp.int32,
+    )
     starts = jnp.zeros((panel.series_count, edge_capacity), dtype=jnp.int64)
     ends = jnp.zeros((panel.series_count, edge_capacity), dtype=jnp.int64)
     batches = []
@@ -247,6 +260,7 @@ def compute_returns(
     market_kind = (
         MarketReturnKind.SIMPLE if definition.kind == "simple" else MarketReturnKind.LOG
     )
+    stale_code = jnp.asarray(MarketStatus.STALE.value, dtype=jnp.int32)
     for channel in range(panel.series_count):
         count = _observation_count(panel.observation_ids[channel])
         if count < 2:
@@ -259,15 +273,22 @@ def compute_returns(
             kind=market_kind,
         )
         batch_valid = batch.valid_mask
+        batch_status = batch.status
         if definition.maximum_gap_ns is not None:
-            batch_valid = batch_valid & (
+            within_gap = (
                 batch.interval_end_ns - batch.interval_start_ns
                 <= definition.maximum_gap_ns
+            )
+            batch_valid = batch_valid & within_gap
+            batch_status = jnp.where(
+                within_gap,
+                batch_status,
+                jnp.bitwise_or(batch_status, stale_code),
             )
         size = count - 1
         values = values.at[channel, :size].set(jnp.where(batch_valid, batch.values, 0.0))
         valid = valid.at[channel, :size].set(batch_valid)
-        status = status.at[channel, :size].set(batch.status)
+        status = status.at[channel, :size].set(batch_status)
         starts = starts.at[channel, :size].set(batch.interval_start_ns)
         ends = ends.at[channel, :size].set(batch.interval_end_ns)
         batches.append(batch)
@@ -298,6 +319,7 @@ def compute_returns(
     )
 
 
+@final
 class RealizedMeasureDefinition(StrictModule):
     kind: RealizedMeasureKind = eqx.field(static=True)
     window: int = eqx.field(static=True)
@@ -312,9 +334,9 @@ class RealizedMeasureDefinition(StrictModule):
         annualization: float = 1.0,
     ) -> None:
         kind = parse(kind, RealizedMeasureKind, "kind")
-        window_ = int(window)
-        annualization_ = float(annualization)
-        if window_ < 2 or not np.isfinite(annualization_) or annualization_ <= 0.0:
+        window_ = positive_integer(window, "window")
+        annualization_ = finite_real_scalar(annualization, "annualization")
+        if window_ < 2 or annualization_ <= 0.0:
             raise ValueError(
                 "window must be at least two and annualization positive/finite."
             )
@@ -331,6 +353,7 @@ class RealizedMeasureDefinition(StrictModule):
         )
 
 
+@final
 class RealizedMeasureResult(StrictModule):
     values: Array
     valid_mask: Array
@@ -343,6 +366,95 @@ class RealizedMeasureResult(StrictModule):
     definition_id: str = eqx.field(static=True)
     result_id: str = eqx.field(static=True)
     kind: RealizedMeasureKind = eqx.field(static=True)
+
+
+def _market_realized_measure_kind(
+    kind: RealizedMeasureKind, /
+) -> MarketRealizedMeasureKind:
+    match kind:
+        case "variance":
+            return MarketRealizedMeasureKind.VARIANCE
+        case "volatility":
+            return MarketRealizedMeasureKind.VOLATILITY
+        case "bipower-variation":
+            return MarketRealizedMeasureKind.BIPOWER_VARIATION
+        case _:
+            assert_never(kind)
+
+
+def _vectorized_windowed_measures(
+    values: Array,
+    valid_mask: Array,
+    status: Array,
+    has_batch: Array,
+    kind: RealizedMeasureKind,
+    window: int,
+    annualization: float,
+    /,
+) -> tuple[Array, Array, Array, Array]:
+    edge_count = values.shape[1]
+    output_count = edge_count - window + 1
+    dtype = values.dtype
+    zero = jnp.asarray(0.0, dtype=dtype)
+    one = jnp.asarray(1.0, dtype=dtype)
+    zero_i32 = jnp.asarray(0, dtype=jnp.int32)
+    success_code = jnp.asarray(MarketStatus.SUCCESS.value, dtype=jnp.int32)
+    missing_code = jnp.asarray(MarketStatus.MISSING_FACTOR.value, dtype=jnp.int32)
+    scale = jnp.asarray(annualization, dtype=dtype)
+    bipower_scale = jnp.asarray(jnp.pi / 2.0, dtype=dtype) * scale
+    starts = jnp.arange(output_count, dtype=jnp.int32)
+
+    def _window_measure(
+        channel_values: Array,
+        channel_valid: Array,
+        channel_status: Array,
+        start: Array,
+    ) -> tuple[Array, Array, Array, Array]:
+        val_w = jax.lax.dynamic_slice(channel_values, (start,), (window,))
+        valid_w = jax.lax.dynamic_slice(channel_valid, (start,), (window,))
+        status_w = jax.lax.dynamic_slice(channel_status, (start,), (window,))
+        accepted = valid_w & (status_w == success_code)
+        complete = jnp.all(accepted)
+        safe_val_w = jnp.where(accepted, val_w, zero)
+        variance = jnp.sum(jnp.where(accepted, safe_val_w * safe_val_w, zero)) * scale
+        match kind:
+            case "variance":
+                raw_value = variance
+            case "volatility":
+                safe_var = jnp.where(variance > zero, variance, one)
+                raw_value = jnp.where(variance > zero, jnp.sqrt(safe_var), zero)
+            case "bipower-variation":
+                products = jnp.abs(safe_val_w[1:] * safe_val_w[:-1])
+                pair_valid = accepted[1:] & accepted[:-1]
+                complete = complete & jnp.all(pair_valid)
+                raw_value = jnp.sum(jnp.where(pair_valid, products, zero)) * bipower_scale
+            case _:
+                assert_never(kind)
+        out_status = jnp.where(complete, success_code, missing_code)
+        out_value = jnp.where(complete, raw_value, zero)
+        obs_count = jnp.sum(accepted.astype(jnp.int32))
+        return out_value, complete, out_status, obs_count
+
+    def _channel_measures(
+        channel_values: Array, channel_valid: Array, channel_status: Array
+    ) -> tuple[Array, Array, Array, Array]:
+        return jax.vmap(
+            lambda start: _window_measure(
+                channel_values, channel_valid, channel_status, start
+            )
+        )(starts)
+
+    active = has_batch[:, None]
+    safe_values = jnp.where(active, values, zero)
+    raw_values, raw_valid, raw_status, raw_counts = jax.vmap(_channel_measures)(
+        safe_values, valid_mask, status
+    )
+    return (
+        jnp.where(active, raw_values, zero),
+        jnp.where(active, raw_valid, jnp.asarray(False, dtype=jnp.bool_)),
+        jnp.where(active, raw_status, zero_i32),
+        jnp.where(active, raw_counts, zero_i32),
+    )
 
 
 def compute_realized_measures(
@@ -360,62 +472,68 @@ def compute_realized_measures(
     if edge_count < definition.window:
         raise ValueError("return capacity is smaller than the realized-measure window.")
     output_count = edge_count - definition.window + 1
-    values = jnp.zeros((series_count, output_count), dtype=returns.values.dtype)
-    valid = jnp.zeros((series_count, output_count), dtype=jnp.bool_)
-    status = jnp.zeros((series_count, output_count), dtype=jnp.int32)
-    counts = jnp.zeros((series_count, output_count), dtype=jnp.int32)
-    measures = []
-    market_kind = {
-        "variance": MarketRealizedMeasureKind.VARIANCE,
-        "volatility": MarketRealizedMeasureKind.VOLATILITY,
-        "bipower-variation": MarketRealizedMeasureKind.BIPOWER_VARIATION,
-    }[definition.kind]
+    market_kind = _market_realized_measure_kind(definition.kind)
     by_channel = {
         channel: batch
         for channel, batch in zip(returns.batch_channels, returns.batches, strict=True)
     }
-    for channel in range(series_count):
-        lineage = by_channel[channel].lineage if channel in by_channel else None
-        if lineage is None:
-            continue
-        for output in range(output_count):
-            end = output + definition.window
-            batch = ReturnBatch(
-                returns.interval_start_ns[channel, output:end],
-                returns.interval_end_ns[channel, output:end],
-                returns.values[channel, output:end],
-                returns.valid_mask[channel, output:end],
-                returns.status[channel, output:end],
-                MarketReturnKind.SIMPLE
-                if returns.kind == "simple"
-                else MarketReturnKind.LOG,
-                lineage,
-                canonical_fingerprint(
-                    {
-                        "kind": "econometric-return-window",
-                        "returns": returns.result_id,
-                        "channel": channel,
-                        "start": output,
-                        "end": end,
-                    }
-                ),
+    has_batch = jnp.asarray(
+        tuple(channel in by_channel for channel in range(series_count)),
+        dtype=jnp.bool_,
+    )
+    values, valid, status, counts = _vectorized_windowed_measures(
+        returns.values,
+        returns.valid_mask,
+        returns.status,
+        has_batch,
+        definition.kind,
+        definition.window,
+        definition.annualization,
+    )
+    channel_measures: list[RealizedMeasure] = []
+    for channel in sorted(by_channel):
+        batch = by_channel[channel]
+        derived = DataLineage.derived(
+            f"realized-{market_kind.value}",
+            (batch.lineage,),
+            source_id="phydrax.finance.econometrics",
+            dataset_id=canonical_fingerprint(
+                {
+                    "kind": "econometric-realized-measure-channel",
+                    "returns": returns.result_id,
+                    "batch": batch.return_id,
+                    "channel": channel,
+                    "window": definition.window,
+                    "output_count": output_count,
+                    "measure_kind": market_kind.value,
+                    "annualization": definition.annualization,
+                }
+            ),
+        )
+        measure_id = canonical_fingerprint(
+            {
+                "kind": "econometric-realized-measure-channel-result",
+                "lineage": derived.lineage_id,
+                "measure_kind": market_kind.value,
+            }
+        )
+        channel_measures.append(
+            RealizedMeasure(
+                values[channel],
+                valid[channel],
+                status[channel],
+                market_kind,
+                counts[channel],
+                derived,
+                measure_id,
             )
-            measure = realized_measure(
-                batch,
-                kind=market_kind,
-                annualization=definition.annualization,
-            )
-            values = values.at[channel, output].set(measure.value)
-            valid = valid.at[channel, output].set(measure.valid)
-            status = status.at[channel, output].set(measure.status)
-            counts = counts.at[channel, output].set(measure.observation_count)
-            measures.append(measure)
+        )
     result_id = canonical_fingerprint(
         {
             "kind": "econometric-realized-measure-result",
             "returns": returns.result_id,
             "definition": definition.definition_id,
-            "measures": [measure.measure_id for measure in measures],
+            "measures": [measure.measure_id for measure in channel_measures],
         }
     )
     return RealizedMeasureResult(
@@ -425,7 +543,7 @@ def compute_realized_measures(
         effective_counts=counts,
         window_start_ns=returns.interval_start_ns[:, :output_count],
         window_end_ns=returns.interval_end_ns[:, definition.window - 1 :],
-        measures=tuple(measures),
+        measures=tuple(channel_measures),
         return_result_id=returns.result_id,
         definition_id=definition.definition_id,
         result_id=result_id,
