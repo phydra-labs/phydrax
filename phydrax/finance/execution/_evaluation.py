@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from math import isfinite
+from typing import final
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -14,6 +15,7 @@ from jax import Array
 from jax.typing import ArrayLike
 
 from ..._strict import StrictModule
+from ...typing import checked
 from ._semantics import (
     execution_cash_inventory_pnl,
     ExecutionAccounting,
@@ -35,6 +37,7 @@ def _identifier(value: str, owner: str, /) -> str:
     return value
 
 
+@final
 class ExecutionPolicyEvaluationPlan(StrictModule):
     """A holdout-only replay tolerance and semantic evaluation identity."""
 
@@ -49,6 +52,7 @@ class ExecutionPolicyEvaluationPlan(StrictModule):
         self.evaluation_id = _identifier(evaluation_id, "evaluation_id")
 
 
+@final
 class ExecutionPolicyEvaluationResult(StrictModule):
     """Policy actions plus separately reconstructed cash, inventory, and PnL."""
 
@@ -152,8 +156,141 @@ def evaluate_execution_policy_holdout(
     )
 
 
+@final
+class ClosedLoopFillImpactModel(StrictModule):
+    """Synthetic closed-loop linear/temporary execution impact and fee model.
+
+    Explicitly synthetic and market-agnostic; models no exchange matching engine
+    or venue queue behavior.
+    """
+
+    temporary_impact: float = eqx.field(static=True)
+    permanent_impact: float = eqx.field(static=True)
+    fee_rate: float = eqx.field(static=True)
+    model_id: str = eqx.field(static=True)
+
+    def __init__(
+        self,
+        *,
+        temporary_impact: float = 1.0e-3,
+        permanent_impact: float = 2.0e-4,
+        fee_rate: float = 1.0e-4,
+        model_id: str = "synthetic-closed-loop-linear-impact",
+    ) -> None:
+        eta = float(temporary_impact)
+        gamma = float(permanent_impact)
+        fee = float(fee_rate)
+        for name, val in (
+            ("temporary_impact", eta),
+            ("permanent_impact", gamma),
+            ("fee_rate", fee),
+        ):
+            if not isfinite(val) or val < 0.0:
+                raise ValueError(f"{name} must be finite and nonnegative.")
+        self.temporary_impact = eta
+        self.permanent_impact = gamma
+        self.fee_rate = fee
+        self.model_id = _identifier(model_id, "model_id")
+
+
+@final
+class ClosedLoopExecutionEvaluationResult(StrictModule):
+    """Holdout closed-loop policy evaluation under a synthetic fill/impact model."""
+
+    policy_evaluation: SignaturePolicyEvaluation
+    executed_quantities: Array
+    execution_prices: Array
+    impact_adjusted_terminal_prices: Array
+    cash: Array
+    inventory: Array
+    gross_pnl: Array
+    impact_cost: Array
+    fee_cost: Array
+    net_pnl: Array
+    action_valid: Array
+    successful: Array
+    evaluation_id: str = eqx.field(static=True)
+    model_id: str = eqx.field(static=True)
+    use_claim: str = eqx.field(static=True)
+    live_trading: bool = eqx.field(static=True)
+    trade_emission: bool = eqx.field(static=True)
+
+
+@checked
+def evaluate_closed_loop_signature_policy(
+    policy: CausalSignaturePolicy,
+    holdout_sample: SignaturePolicySampleSet,
+    initial_mark_prices: ArrayLike,
+    terminal_mark_prices: ArrayLike,
+    impact_model: ClosedLoopFillImpactModel,
+    plan: ExecutionPolicyEvaluationPlan,
+    /,
+) -> ClosedLoopExecutionEvaluationResult:
+    """Evaluate a causal signature policy on disjoint holdout paths under synthetic
+    fill and impact dynamics.
+    """
+    if holdout_sample.sample_role != "holdout":
+        raise ValueError("Closed-loop execution evaluation requires a holdout sample.")
+    initial_marks = jnp.asarray(initial_mark_prices, dtype=jnp.float64)
+    terminal_marks = jnp.asarray(terminal_mark_prices, dtype=jnp.float64)
+    expected = (holdout_sample.num_paths,)
+    if initial_marks.shape != expected or terminal_marks.shape != expected:
+        raise ValueError(f"mark price arrays must have shape {expected}.")
+    if not bool(jnp.all(jnp.isfinite(initial_marks) & (initial_marks > 0.0))):
+        raise ValueError("initial_mark_prices must be finite and positive.")
+    if not bool(jnp.all(jnp.isfinite(terminal_marks) & (terminal_marks > 0.0))):
+        raise ValueError("terminal_mark_prices must be finite and positive.")
+
+    policy_evaluation = evaluate_causal_signature_policy(policy, holdout_sample)
+    # Sum net executed signed quantity across action channels per path.
+    quantities = jnp.sum(policy_evaluation.actions.astype(jnp.float64), axis=-1)
+    eta = jnp.asarray(impact_model.temporary_impact, dtype=jnp.float64)
+    gamma = jnp.asarray(impact_model.permanent_impact, dtype=jnp.float64)
+    fee_rate = jnp.asarray(impact_model.fee_rate, dtype=jnp.float64)
+
+    half = jnp.asarray(0.5, dtype=jnp.float64)
+    execution_prices = initial_marks + (eta + half * gamma) * quantities
+    impacted_terminal = terminal_marks + gamma * quantities
+    fee_cost = fee_rate * jnp.abs(quantities) * initial_marks
+    cash = -quantities * execution_prices - fee_cost
+    inventory = quantities
+    gross_pnl = quantities * (terminal_marks - initial_marks)
+    impact_cost = (eta + half * gamma) * (quantities**2)
+    # Mark terminal inventory at unaffected terminal_marks so permanent impact
+    # cannot create self-pumped paper profit when gamma > 2 * eta.
+    net_pnl = cash + inventory * terminal_marks
+    action_valid = policy_evaluation.valid
+    successful = (
+        jnp.all(action_valid)
+        & jnp.all(jnp.isfinite(net_pnl))
+        & jnp.all(execution_prices > 0.0)
+    )
+    return ClosedLoopExecutionEvaluationResult(
+        policy_evaluation=policy_evaluation,
+        executed_quantities=quantities,
+        execution_prices=execution_prices,
+        impact_adjusted_terminal_prices=impacted_terminal,
+        cash=cash,
+        inventory=inventory,
+        gross_pnl=gross_pnl,
+        impact_cost=impact_cost,
+        fee_cost=fee_cost,
+        net_pnl=net_pnl,
+        action_valid=action_valid,
+        successful=successful,
+        evaluation_id=plan.evaluation_id,
+        model_id=impact_model.model_id,
+        use_claim="synthetic-closed-loop-candidate-evaluation-only",
+        live_trading=False,
+        trade_emission=False,
+    )
+
+
 __all__ = [
+    "ClosedLoopExecutionEvaluationResult",
+    "ClosedLoopFillImpactModel",
     "ExecutionPolicyEvaluationPlan",
     "ExecutionPolicyEvaluationResult",
+    "evaluate_closed_loop_signature_policy",
     "evaluate_execution_policy_holdout",
 ]
