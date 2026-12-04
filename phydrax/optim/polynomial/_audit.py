@@ -235,18 +235,35 @@ def _dual_bound_evidence(
     expected = (program.num_constraints,)
     if dual.shape != expected:
         raise ValueError(f"Convex cone dual must have shape {expected}.")
-    transpose_action = ein.contract("ji,j->i", program.constraint_matrix, dual)
+    dtype = dual.dtype
+    one = jnp.asarray(1.0, dtype=dtype)
+    nan = jnp.asarray(jnp.nan, dtype=dtype)
+    dual_finite = jnp.all(jnp.isfinite(dual))
+    safe_dual = jnp.where(dual_finite, dual, jnp.zeros_like(dual))
+    transpose_action = ein.contract("ji,j->i", program.constraint_matrix, safe_dual)
     stationarity = program.linear + transpose_action
     stationarity_scale = jnp.maximum(
-        1.0,
+        one,
         jnp.maximum(_max_abs(program.linear), _max_abs(transpose_action)),
     )
-    stationarity_residual = _max_abs(stationarity) / stationarity_scale
-    dual_scale = jnp.maximum(1.0, _max_abs(dual))
-    cone_residual = program.cone.dual_residual(dual) / dual_scale
-    lower_bound = -ein.contract("i,i->", program.constraint_rhs, dual)
+    stationarity_residual = jnp.where(
+        dual_finite,
+        _max_abs(stationarity) / stationarity_scale,
+        nan,
+    )
+    dual_scale = jnp.maximum(one, _max_abs(safe_dual))
+    cone_residual = jnp.where(
+        dual_finite,
+        program.cone.dual_residual(safe_dual) / dual_scale,
+        nan,
+    )
+    lower_bound = jnp.where(
+        dual_finite,
+        -ein.contract("i,i->", program.constraint_rhs, safe_dual),
+        nan,
+    )
     finite = (
-        jnp.all(jnp.isfinite(dual))
+        dual_finite
         & jnp.isfinite(lower_bound)
         & jnp.isfinite(stationarity_residual)
         & jnp.isfinite(cone_residual)
@@ -274,23 +291,39 @@ def _psd_evidence(
     /,
 ) -> PolynomialPSDEvidence:
     template = prepared.template
+    dtype = moments.dtype
+    one = jnp.asarray(1.0, dtype=dtype)
+    zero = jnp.asarray(0.0, dtype=dtype)
+    nan = jnp.asarray(jnp.nan, dtype=dtype)
+    moments_finite = jnp.all(jnp.isfinite(moments))
+    safe_moments = jnp.where(moments_finite, moments, jnp.zeros_like(moments))
     moment_matrix = template.moment_basis.matrix(moments)
-    moment_spectrum = HermitianSpectrum(moment_matrix, tolerance=tolerance.rank)
+    safe_moment_matrix = template.moment_basis.matrix(safe_moments)
+    moment_spectrum = HermitianSpectrum(safe_moment_matrix, tolerance=tolerance.rank)
     localizing_matrices: list[Array] = []
     localizing_minima: list[Array] = []
     localizing_residuals: list[Array] = []
+    localizing_valid = jnp.asarray(True, dtype=jnp.bool_)
     if prepared.problem.inequalities is not None:
         for equation, basis in enumerate(template.localizing_bases):
             _, coefficients = _equation_terms(prepared.problem.inequalities, equation)
             matrix = basis.matrix(moments, coefficients)
-            spectrum = HermitianSpectrum(matrix, tolerance=tolerance.rank)
-            scale = jnp.maximum(1.0, jnp.max(jnp.abs(spectrum.eigenvalues)))
+            matrix_finite = moments_finite & jnp.all(jnp.isfinite(matrix))
+            safe_matrix = jnp.where(matrix_finite, matrix, jnp.zeros_like(matrix))
+            spectrum = HermitianSpectrum(safe_matrix, tolerance=tolerance.rank)
+            scale = jnp.maximum(one, jnp.max(jnp.abs(spectrum.eigenvalues)))
             localizing_matrices.append(matrix)
-            localizing_minima.append(spectrum.minimum_eigenvalue)
-            localizing_residuals.append(
-                jnp.maximum(-spectrum.minimum_eigenvalue, 0.0) / scale
+            localizing_minima.append(
+                jnp.where(matrix_finite, spectrum.minimum_eigenvalue, nan)
             )
-    dtype = moments.dtype
+            localizing_residuals.append(
+                jnp.where(
+                    matrix_finite,
+                    jnp.maximum(-spectrum.minimum_eigenvalue, zero) / scale,
+                    nan,
+                )
+            )
+            localizing_valid = localizing_valid & matrix_finite & spectrum.valid
     minima = (
         jnp.stack(localizing_minima)
         if localizing_minima
@@ -301,8 +334,13 @@ def _psd_evidence(
         if localizing_residuals
         else jnp.empty((0,), dtype=dtype)
     )
-    moment_scale = jnp.maximum(1.0, jnp.max(jnp.abs(moment_spectrum.eigenvalues)))
-    moment_residual = jnp.maximum(-moment_spectrum.minimum_eigenvalue, 0.0) / moment_scale
+    moment_scale = jnp.maximum(one, jnp.max(jnp.abs(moment_spectrum.eigenvalues)))
+    moment_min_eig = jnp.where(moments_finite, moment_spectrum.minimum_eigenvalue, nan)
+    moment_residual = jnp.where(
+        moments_finite,
+        jnp.maximum(-moment_spectrum.minimum_eigenvalue, zero) / moment_scale,
+        nan,
+    )
     constraint_matrix = prepared.program.constraint_matrix
     if isinstance(constraint_matrix, AbstractSparseLinearOperator):
         entry_count = prepared.program.num_constraints * prepared.program.num_variables
@@ -317,17 +355,21 @@ def _psd_evidence(
         dense_constraint_matrix = jnp.asarray(constraint_matrix)
     zero_matrix = dense_constraint_matrix[template.zero_slice]
     zero_rhs = prepared.program.constraint_rhs[template.zero_slice]
-    zero_values = ein.contract("ij,j->i", zero_matrix, moments) - zero_rhs
-    zero_scale = jnp.maximum(1.0, _max_abs(zero_rhs))
-    zero_residual = _max_abs(zero_values) / zero_scale
+    zero_values = ein.contract("ij,j->i", zero_matrix, safe_moments) - zero_rhs
+    zero_scale = jnp.maximum(one, _max_abs(zero_rhs))
+    zero_residual = jnp.where(moments_finite, _max_abs(zero_values) / zero_scale, nan)
     finite = (
-        jnp.all(jnp.isfinite(moment_matrix))
+        moments_finite
+        & jnp.all(jnp.isfinite(moment_matrix))
         & jnp.all(jnp.isfinite(minima))
         & jnp.isfinite(zero_residual)
         & moment_spectrum.valid
+        & localizing_valid
     )
     localizing_accepted = (
-        jnp.all(residuals <= tolerance.psd) if residuals.shape[0] else jnp.asarray(True)
+        jnp.all(residuals <= tolerance.psd)
+        if residuals.shape[0]
+        else jnp.asarray(True, dtype=jnp.bool_)
     )
     accepted = (
         finite
@@ -338,7 +380,7 @@ def _psd_evidence(
     return PolynomialPSDEvidence(
         moment_matrix,
         tuple(localizing_matrices),
-        moment_spectrum.minimum_eigenvalue,
+        moment_min_eig,
         minima,
         moment_residual,
         residuals,
@@ -357,29 +399,52 @@ def _flatness_evidence(
     /,
 ) -> PolynomialFlatnessEvidence:
     order = prepared.plan.order
-    full = HermitianSpectrum(psd.moment_matrix, tolerance=tolerance.rank)
+    moment_finite = jnp.all(jnp.isfinite(psd.moment_matrix)) & jnp.all(
+        jnp.isfinite(moments)
+    )
+    safe_moment = jnp.where(
+        moment_finite, psd.moment_matrix, jnp.zeros_like(psd.moment_matrix)
+    )
+    full = HermitianSpectrum(safe_moment, tolerance=tolerance.rank)
+    full_eigs = jnp.where(
+        moment_finite, full.eigenvalues, jnp.full_like(full.eigenvalues, jnp.nan)
+    )
+    full_rank = jnp.where(
+        moment_finite, full.numerical_rank, jnp.zeros_like(full.numerical_rank)
+    )
     if order == 0:
         empty = jnp.empty((0,), dtype=moments.dtype)
         return PolynomialFlatnessEvidence(
-            full.numerical_rank,
+            full_rank,
             jnp.asarray(-1, dtype=jnp.int32),
-            full.eigenvalues,
+            full_eigs,
             empty,
-            jnp.asarray(False),
-            jnp.asarray(False),
+            jnp.asarray(False, dtype=jnp.bool_),
+            jnp.asarray(False, dtype=jnp.bool_),
             tolerance.rank,
         )
     truncated_basis = DenseMomentBasis(prepared.problem.variable_count, order - 1)
-    truncated_moments = moments[: truncated_basis.moment_count]
+    safe_moments = jnp.where(moment_finite, moments, jnp.zeros_like(moments))
+    truncated_moments = safe_moments[: truncated_basis.moment_count]
     truncated_matrix = truncated_basis.matrix(truncated_moments)
     truncated = HermitianSpectrum(truncated_matrix, tolerance=tolerance.rank)
-    available = full.valid & truncated.valid & psd.accepted
-    flat = available & (full.numerical_rank == truncated.numerical_rank)
-    return PolynomialFlatnessEvidence(
-        full.numerical_rank,
-        truncated.numerical_rank,
-        full.eigenvalues,
+    trunc_eigs = jnp.where(
+        moment_finite,
         truncated.eigenvalues,
+        jnp.full_like(truncated.eigenvalues, jnp.nan),
+    )
+    trunc_rank = jnp.where(
+        moment_finite,
+        truncated.numerical_rank,
+        jnp.zeros_like(truncated.numerical_rank),
+    )
+    available = moment_finite & full.valid & truncated.valid & psd.accepted
+    flat = available & (full_rank == trunc_rank)
+    return PolynomialFlatnessEvidence(
+        full_rank,
+        trunc_rank,
+        full_eigs,
+        trunc_eigs,
         available,
         flat,
         tolerance.rank,

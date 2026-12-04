@@ -14,8 +14,9 @@ Phydrax finance is a mathematical substrate, not a data service, venue gateway, 
 - **Portfolio** owns ledgers, objectives, constraints, compilation, and optimization.
 - **Risk and exposure** own sensitivities, scenarios, risk measures, legal netting/collateral resolution, and separately identified XVA components.
 - **Execution** owns order-flow semantics, impact, market-making and control policies. Its models do not establish venue access or achievable fills.
-- **Arbitrage** owns static-arbitrage diagnostics and candidate martingale-transport computations.
-- **Qualification and interchange** own exact support evidence, archives, deterministic records/tables, and the narrow FpML boundary.
+- **Arbitrage** owns static-arbitrage diagnostics, multi-marginal martingale transport candidates, Lasserre Moment–SOS bounds, and discrete Hodge-flow graph arbitrage witnesses.
+- **Deployment** owns thin static-ABI compilation (`stablehlo`, `iree`, `tensorrt`) with mandatory parity certificates and latency-budgeted multi-stage pipeline execution (`live_trading=False`, `trade_emission=False`).
+- **Qualification and interchange** own exact support evidence, DP reusable holdouts, archives, deterministic records/tables, and the narrow FpML boundary.
 
 ## P, Q, and stress are not interchangeable
 
@@ -42,7 +43,14 @@ A route follows its own definition → resolved input → plan → prepared stat
 
 ## Correctness-first benchmark suites
 
-`benchmarks/finance_native.py` provides synthetic `valuation`, `econometrics`, `portfolio`, `exposure`, `execution`, and `advanced` suites. Each report has four separate phases: preparation, first solve, replay, and repeated timing. Correctness is checked against `benchmarks/finance_reference.json`, replay is checked independently, and either failure produces a nonzero exit. Timing samples are descriptive only and never affect `passed`.
+`benchmarks/finance_native.py` provides synthetic `valuation`, `econometrics`, `portfolio`, `exposure`, `execution`, and `advanced` suites. Four additional synthetic institutional-scale benchmarks validate the frontier quant stack with strict phase separation (preparation, first solve, warm solve, replay, working-set bytes) and `live_trading=False`:
+
+- `benchmarks/finance_differentiable_portfolio.py`: 2,000-asset sparse factor + PowerCone compilation and 400-asset Clarabel solve, differentiable KKT decision-focused optimization, CPCV/PBO/DSR/e-process validation, and DP reusable holdout + RIE covariance cleaning.
+- `benchmarks/finance_options_desk_pipeline.py`: joint index–volatility Signature-Vol cubature calibration, 3-expiry incremental factor-graph quote updates, IFT calibrated-quote Greeks, Lasserre Moment–SOS bounds + Hodge graph arbitrage, chromatic sparse-JAXPR book Cross-Greeks + batched COS Fourier strip pricing, and compiled StableHLO/IREE deployment pipelines.
+- `benchmarks/finance_crb_crowding_retis.py`: causal impact deconfounding (AIPW + TMLE), multi-asset transient power-impact execution, multi-desk crowding Nash vs centralized risk book (CRB) Price of Anarchy, and RETIS rare-event tail probability + committor estimation.
+- `benchmarks/finance_high_dim_exotics.py`: Tchakaloff-recombined Wiener cubature + AAD Cross-Gamma, QTT/AMEn multi-asset PDE valuation, 5D primal–dual Bermudan bounds, and adaptive conformal coverage under synthetic regime shift.
+
+Correctness is checked independently, replay is verified deterministically, and either failure produces a nonzero exit. Timing samples are descriptive only and never affect `passed`.
 
 ## Candidate ceilings
 

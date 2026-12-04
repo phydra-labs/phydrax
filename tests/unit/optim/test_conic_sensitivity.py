@@ -1091,3 +1091,39 @@ def test_interior_point_witness_with_small_active_multiplier_is_regular() -> Non
     )
     assert bool(derivative.available)
     np.testing.assert_allclose(derivative.value, [0.0], atol=1e-5)
+
+
+def test_conic_primal_vjp_with_inactive_soc_at_zero_vector_tail_is_finite() -> None:
+    # min 1/2 ||x - c||^2 s.t. (t, x1, x2) in SOC(3), with unconstrained optimum at
+    # x* = (2.0, 0.0, 0.0) strictly inside the cone (v == 0, dual == 0, slack = (2, 0, 0)).
+    cone = phx.optim.SecondOrderCone(3)
+    center = jnp.asarray([2.0, 0.0, 0.0], dtype=jnp.float64)
+    problem = phx.optim.ConicProgram(
+        jnp.eye(3, dtype=jnp.float64),
+        -center,
+        -jnp.eye(3, dtype=jnp.float64),
+        jnp.zeros(3, dtype=jnp.float64),
+        cone,
+        problem_id="inactive-soc-zero-tail-vjp",
+    )
+    _, _, sensitivity = _prepare(
+        problem,
+        solution=(
+            center,
+            center,
+            jnp.zeros(3, dtype=jnp.float64),
+            jnp.zeros(3, dtype=jnp.float64),
+            jnp.zeros(3, dtype=jnp.float64),
+        ),
+    )
+    cotangent = jnp.asarray([0.6, -0.3, 0.9], dtype=jnp.float64)
+    adjoint = phx.optim.conic_primal_vjp(sensitivity, cotangent)
+    assert bool(adjoint.available)
+    assert int(adjoint.status) == int(_STATUS.REGULAR_FIXED_ACTIVE)
+    assert bool(jnp.all(jnp.isfinite(adjoint.value.linear)))
+    # Unconstrained x* = -q, so d(cot^T x*)/dq = -cot.
+    np.testing.assert_allclose(adjoint.value.linear, -cotangent, atol=1e-10)
+    direction = jnp.asarray([0.2, 0.4, -0.5], dtype=jnp.float64)
+    jvp = phx.optim.conic_primal_jvp(sensitivity, _tangent(problem, linear=-direction))
+    assert bool(jvp.available)
+    np.testing.assert_allclose(jvp.value, direction, atol=1e-10)

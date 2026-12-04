@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Any
+from typing import Any, final
 
 import jax
 import jax.numpy as jnp
@@ -129,40 +129,47 @@ def _polar_candidate(value: Array, /) -> tuple[Array, Array]:
 
 
 def _h_and_derivative(value: Array, rho: Array, /) -> tuple[Array, Array]:
+    """Return ``exp(-|rho|) * h(rho)`` and its derivative without overflow."""
     x, y, z = value
-    exp_rho = jnp.exp(rho)
-    exp_negative = jnp.exp(-rho)
+    abs_rho = jnp.abs(rho)
+    exp_pos = jnp.exp(rho - abs_rho)
+    exp_neg = jnp.exp(-rho - abs_rho)
+    exp_mid = jnp.exp(-abs_rho)
     function = (
-        ((rho - 1.0) * x + y) * exp_rho
-        - (x - rho * y) * exp_negative
-        - (rho * (rho - 1.0) + 1.0) * z
+        ((rho - 1.0) * x + y) * exp_pos
+        - (x - rho * y) * exp_neg
+        - (rho * (rho - 1.0) + 1.0) * z * exp_mid
     )
-    derivative = (
-        (rho * x + y) * exp_rho
-        + (x - (rho - 1.0) * y) * exp_negative
-        - (2.0 * rho - 1.0) * z
+    deriv_pos = (
+        x
+        + (2.0 * x - (2.0 * rho - 1.0) * y) * exp_neg
+        + (rho * (rho - 3.0) + 2.0) * z * exp_mid
     )
+    deriv_neg = (
+        ((2.0 * rho - 1.0) * x + 2.0 * y) * exp_pos + y - rho * (rho + 1.0) * z * exp_mid
+    )
+    derivative = jnp.where(rho >= 0.0, deriv_pos, deriv_neg)
     return function, derivative
 
 
-def _pomega(rho: Array, /) -> Array:
-    denominator = rho * (rho - 1.0) + 1.0
-    value = jnp.exp(rho) / denominator
-    return jnp.where(
-        rho < 2.0,
-        jnp.minimum(value, jnp.exp(jnp.asarray(2.0, dtype=rho.dtype)) / 3.0),
-        value,
-    )
+def _inv_pomega(rho: Array, /) -> Array:
+    """Return ``1 / _pomega(rho)`` without overflow for large positive ``rho``."""
+    safe_limit = 0.5 * jnp.log(jnp.asarray(jnp.finfo(rho.dtype).max, dtype=rho.dtype))
+    clipped = jnp.maximum(rho, -safe_limit)
+    denominator = clipped * (clipped - 1.0) + 1.0
+    value = denominator * jnp.exp(-clipped)
+    floor = 3.0 * jnp.exp(jnp.asarray(-2.0, dtype=rho.dtype))
+    return jnp.where(rho < 2.0, jnp.maximum(value, floor), value)
 
 
-def _domega(rho: Array, /) -> Array:
-    denominator = rho * (rho - 1.0) + 1.0
-    value = -jnp.exp(-rho) / denominator
-    return jnp.where(
-        rho > -1.0,
-        jnp.maximum(value, -jnp.exp(jnp.asarray(1.0, dtype=rho.dtype)) / 3.0),
-        value,
-    )
+def _inv_domega(rho: Array, /) -> Array:
+    """Return ``1 / _domega(rho)`` without overflow for large negative ``rho``."""
+    safe_limit = 0.5 * jnp.log(jnp.asarray(jnp.finfo(rho.dtype).max, dtype=rho.dtype))
+    clipped = jnp.minimum(rho, safe_limit)
+    denominator = clipped * (clipped - 1.0) + 1.0
+    value = -denominator * jnp.exp(clipped)
+    ceiling = -3.0 * jnp.exp(jnp.asarray(-1.0, dtype=rho.dtype))
+    return jnp.where(rho > -1.0, jnp.minimum(value, ceiling), value)
 
 
 def _ppsi(value: Array, /) -> Array:
@@ -197,6 +204,7 @@ def _root_bracket(
 ) -> tuple[Array, Array]:
     x, y, z = value
     limit = _exp_limit(value.dtype)
+    max_rho = 0.25 * jnp.sqrt(jnp.asarray(jnp.finfo(value.dtype).max, dtype=value.dtype))
     epsilon = jnp.sqrt(jnp.finfo(value.dtype).eps)
     lower = -limit
     upper = limit
@@ -235,8 +243,9 @@ def _root_bracket(
         base = 1.0 - y / x
         lo = jnp.maximum(lo, base)
         tpu = jnp.maximum(epsilon, jnp.minimum(polar_radius, primal_radius + z))
-        candidate = jnp.maximum(lo, base + tpu / x / _pomega(lo))
-        return lo, jnp.minimum(hi, candidate)
+        candidate = jnp.maximum(lo, base + (tpu / x) * _inv_pomega(lo))
+        next_hi = jnp.where(base > hi, candidate, jnp.minimum(hi, candidate))
+        return lo, next_hi
 
     lower, upper = jax.lax.cond(x > 0.0, positive_x, lambda item: item, (lower, upper))
 
@@ -245,13 +254,14 @@ def _root_bracket(
         base = x / y
         hi = jnp.minimum(hi, base)
         tdl = -jnp.maximum(epsilon, jnp.minimum(primal_radius, polar_radius - z))
-        candidate = jnp.minimum(hi, base - tdl / y / _domega(hi))
-        return jnp.maximum(lo, candidate), hi
+        candidate = jnp.minimum(hi, base - (tdl / y) * _inv_domega(hi))
+        next_lo = jnp.where(base < lo, candidate, jnp.maximum(lo, candidate))
+        return next_lo, hi
 
     lower, upper = jax.lax.cond(y > 0.0, positive_y, lambda item: item, (lower, upper))
     return (
-        jnp.clip(lower, -limit, limit),
-        jnp.clip(upper, -limit, limit),
+        jnp.clip(lower, -max_rho, max_rho),
+        jnp.clip(upper, -max_rho, max_rho),
     )
 
 
@@ -265,30 +275,83 @@ def _boundary_projection(value: Array, rho: Array, /) -> tuple[Array, Array]:
     return candidate, valid
 
 
+def _primal_boundary_distance(candidate: Array, /) -> Array:
+    """Normal-normalized distance violation of ``candidate`` to ``K_exp``."""
+    x, y, z = candidate
+    safe_y = jnp.where(y > 0.0, y, 1.0)
+    ratio = jnp.where(y > 0.0, x / safe_y, 0.0)
+    shift = jnp.maximum(ratio, 0.0)
+    exp_r = jnp.exp(ratio - shift)
+    exp_0 = jnp.exp(-shift)
+    numerator = jnp.maximum(y * exp_r - z * exp_0, 0.0)
+    grad_norm = jnp.sqrt(
+        exp_r * exp_r * ((1.0 - ratio) * (1.0 - ratio) + 1.0) + exp_0 * exp_0
+    )
+    interior = jnp.maximum(numerator / grad_norm, jnp.maximum(-y, 0.0))
+    face = jnp.maximum(jnp.maximum(jnp.abs(y), jnp.maximum(x, 0.0)), jnp.maximum(-z, 0.0))
+    return jnp.where(y > 0.0, interior, face)
+
+
+def _dual_boundary_distance(dual: Array, /) -> Array:
+    """Normal-normalized distance violation of ``dual`` to ``K_exp*``."""
+    u, v, w = dual
+    safe_u = jnp.where(u < 0.0, u, -1.0)
+    ratio = jnp.where(u < 0.0, v / safe_u, 0.0)
+    shift = jnp.maximum(ratio, 1.0)
+    exp_r = jnp.exp(ratio - shift)
+    exp_1 = jnp.exp(1.0 - shift)
+    numerator = jnp.maximum((-u) * exp_r - w * exp_1, 0.0)
+    grad_norm = jnp.sqrt(
+        exp_r * exp_r * ((ratio - 1.0) * (ratio - 1.0) + 1.0) + exp_1 * exp_1
+    )
+    interior = jnp.maximum(numerator / grad_norm, jnp.maximum(-w, 0.0))
+    face = jnp.maximum(jnp.maximum(u, -v), jnp.maximum(-w, 0.0))
+    return jnp.where(u < 0.0, interior, face)
+
+
+def _moreau_kkt_residual(value: Array, candidate: Array, /) -> Array:
+    """Return max geometric primal, dual, and orthogonality Moreau residual."""
+    primal_violation = _primal_boundary_distance(candidate)
+    dual = candidate - value
+    dual_violation = _dual_boundary_distance(dual)
+    complementarity = jnp.abs(jnp.vdot(candidate, dual))
+    return jnp.maximum(jnp.maximum(primal_violation, dual_violation), complementarity)
+
+
 def _exp_root_projection(value: Array, /) -> tuple[Array, SafeguardedRootResult]:
     _, primal_distance = _primal_candidate(value)
     _, polar_distance = _polar_candidate(value)
     lower, upper = _root_bracket(value, primal_distance, polar_distance)
-    epsilon = 64.0 * jnp.finfo(value.dtype).eps
+    eps = jnp.asarray(jnp.finfo(value.dtype).eps, dtype=value.dtype)
+    epsilon = 64.0 * eps
     result = safeguarded_newton_bisection(
         lambda rho: _h_and_derivative(value, rho),
         lower,
         upper,
-        absolute_tolerance=jnp.asarray(epsilon, dtype=value.dtype),
-        relative_tolerance=jnp.asarray(epsilon, dtype=value.dtype),
+        absolute_tolerance=epsilon,
+        relative_tolerance=epsilon,
         maximum_steps=80,
     )
     candidate, candidate_valid = _boundary_projection(value, result.root)
     safe_y = jnp.where(candidate[1] > 0.0, candidate[1], 1.0)
     snapped_boundary = _scaled_exponential(candidate[1], candidate[0] / safe_y)
     candidate = candidate.at[2].set(snapped_boundary)
-    valid = result.converged & candidate_valid
+    kkt_residual = _moreau_kkt_residual(value, candidate)
+    kkt_scale = jnp.maximum(
+        jnp.maximum(jnp.max(jnp.abs(candidate)), jnp.max(jnp.abs(candidate - value))),
+        1.0,
+    )
+    kkt_tolerance = 1024.0 * eps * kkt_scale
+    kkt_valid = (
+        candidate_valid & jnp.isfinite(kkt_residual) & (kkt_residual <= kkt_tolerance)
+    )
+    valid = jnp.isfinite(result.root) & kkt_valid
     certificate = SafeguardedRootResult(
         result.root,
-        result.residual,
+        kkt_residual,
         result.bracket_width,
         result.iterations,
-        result.finite & candidate_valid,
+        jnp.isfinite(result.root) & candidate_valid & jnp.isfinite(kkt_residual),
         valid,
     )
     return jnp.where(valid, candidate, jnp.full_like(value, jnp.nan)), certificate
@@ -325,15 +388,17 @@ def _boundary_kkt_matrix(value: Array, projected: Array, /) -> tuple[Array, Arra
     x, y, _ = projected
     safe_y = jnp.where(y > 0.0, y, 1.0)
     ratio = x / safe_y
-    exponential = jnp.exp(ratio)
+    positive_shift = jnp.maximum(ratio, 0.0)
+    exp_scaled = jnp.exp(ratio - positive_shift)
+    neg_shift = jnp.exp(-positive_shift)
     gradient = jnp.asarray(
-        [exponential, exponential * (1.0 - ratio), -1.0], dtype=value.dtype
+        [exp_scaled, exp_scaled * (1.0 - ratio), -neg_shift], dtype=value.dtype
     )
     hessian = jnp.zeros((3, 3), dtype=value.dtype)
-    hessian = hessian.at[0, 0].set(exponential / safe_y)
-    hessian = hessian.at[0, 1].set(-ratio * exponential / safe_y)
+    hessian = hessian.at[0, 0].set(exp_scaled / safe_y)
+    hessian = hessian.at[0, 1].set(-ratio * exp_scaled / safe_y)
     hessian = hessian.at[1, 0].set(hessian[0, 1])
-    hessian = hessian.at[1, 1].set(ratio * ratio * exponential / safe_y)
+    hessian = hessian.at[1, 1].set(ratio * ratio * exp_scaled / safe_y)
     difference = value - projected
     multiplier = jnp.vdot(difference, gradient) / jnp.maximum(
         jnp.vdot(gradient, gradient), jnp.finfo(value.dtype).tiny
@@ -380,25 +445,25 @@ def _projection_jvp(value: Array, projected: Array, tangent: Array, /) -> Array:
     in_primal = _in_primal(value)
     in_polar = _in_dual(-value)
     face = (value[0] < 0.0) & (value[1] < 0.0)
-
-    def general(_operand: None) -> Array:
-        matrix, _ = _boundary_kkt_matrix(value, projected)
-        right = jnp.concatenate((tangent, jnp.zeros(1, dtype=value.dtype)))
-        return _kkt_solve(matrix, right)[:3]
-
+    is_general = ~in_primal & ~in_polar & ~face
+    safe_projected = jnp.where(
+        is_general, projected, jnp.asarray([0.0, 1.0, 1.0], dtype=value.dtype)
+    )
+    matrix, _ = _boundary_kkt_matrix(value, safe_projected)
+    safe_matrix = jnp.where(is_general, matrix, jnp.eye(4, dtype=value.dtype))
+    right = jnp.concatenate((tangent, jnp.zeros(1, dtype=value.dtype)))
+    general_action = _kkt_solve(safe_matrix, right)[:3]
     face_action = jnp.asarray(
         [tangent[0], 0.0, jnp.where(value[2] > 0.0, tangent[2], 0.0)]
     )
-    return jax.lax.cond(
+    return jnp.where(
         in_primal,
-        lambda _: tangent,
-        lambda _: jax.lax.cond(
+        tangent,
+        jnp.where(
             in_polar,
-            lambda __: jnp.zeros_like(tangent),
-            lambda __: jax.lax.cond(face, lambda ___: face_action, general, operand=None),
-            operand=None,
+            jnp.zeros_like(tangent),
+            jnp.where(face, face_action, general_action),
         ),
-        operand=None,
     )
 
 
@@ -433,19 +498,20 @@ def _project_exp_single_jvp(
     (tangent,) = tangents
     working = _working_value(value)
     working_tangent = tangent.astype(working.dtype)
-
-    def exterior(_: None) -> tuple[Array, Array]:
-        scale = _homogeneous_scale(working)
-        normalized = working / scale
-        projected = _projection_value(normalized)
-        derivative = _projection_jvp(normalized, projected, working_tangent)
-        return scale * projected, derivative
-
-    projected, derivative = jax.lax.cond(
-        _in_primal(working),
-        lambda _: (working, working_tangent),
-        exterior,
+    in_primal = _in_primal(working)
+    scale = _homogeneous_scale(working)
+    normalized = working / scale
+    projected_norm = jax.lax.cond(
+        in_primal,
+        lambda _: normalized,
+        lambda _: _projection_value(normalized),
         operand=None,
+    )
+    projected = jnp.where(in_primal, working, scale * projected_norm)
+    derivative = jnp.where(
+        in_primal,
+        working_tangent,
+        _projection_jvp(normalized, projected_norm, working_tangent),
     )
     return projected.astype(value.dtype), derivative.astype(tangent.dtype)
 
@@ -478,9 +544,20 @@ def _smoothness_margin(value: Array, /) -> Array:
     face_margin = jnp.minimum(
         jnp.minimum(-normalized[0], -normalized[1]), jnp.abs(normalized[2])
     )
+    is_general = ~strict_primal & ~strict_polar & ~face
     projected, root = _exp_root_projection(normalized)
-    kkt, _ = _boundary_kkt_matrix(normalized, projected)
-    minimum_singular = _minimum_singular_value(kkt)
+    safe_projected = jnp.where(
+        is_general & root.converged,
+        projected,
+        jnp.asarray([0.0, 1.0, 1.0], dtype=value.dtype),
+    )
+    kkt, _ = _boundary_kkt_matrix(normalized, safe_projected)
+    safe_kkt = jnp.where(
+        is_general & root.converged & jnp.all(jnp.isfinite(kkt)),
+        kkt,
+        jnp.eye(4, dtype=value.dtype),
+    )
+    minimum_singular = _minimum_singular_value(safe_kkt)
     general_margin = jnp.minimum(
         jnp.maximum(projected[1], 0.0),
         jnp.where(root.converged, minimum_singular, 0.0),
@@ -501,6 +578,7 @@ def _smoothness_margin(value: Array, /) -> Array:
     return scale * jnp.maximum(margin, 0.0)
 
 
+@final
 class ExponentialCone(AbstractConvexCone):
     """Three-dimensional exponential cone in canonical ``(x, y, z)`` order."""
 

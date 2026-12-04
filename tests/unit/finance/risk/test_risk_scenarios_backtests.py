@@ -10,21 +10,21 @@ import numpy as np
 import pytest
 
 from phydrax.finance.core import FinancialScenarioSet, PhysicalLaw, StressLaw
+from phydrax.finance.econometrics import (
+    BacktestDecisions,
+    evaluate_index_walk_forward,
+    evaluate_nested_backtest,
+    IndexWalkForwardPlan,
+    nested_backtest_splits,
+    NestedBacktestDecisions,
+    NestedBacktestPlan,
+)
 from phydrax.finance.market import QuoteKey, RiskFactorKey, RiskFactorLayout
 from phydrax.finance.risk import _scenarios as scenario_operations
 from phydrax.finance.risk._attribution import (
     brinson_attribution,
     explain_pnl,
     stress_test,
-)
-from phydrax.finance.risk._backtest import (
-    BacktestDecisions,
-    evaluate_nested_backtest,
-    evaluate_walk_forward,
-    nested_backtest_splits,
-    NestedBacktestDecisions,
-    NestedBacktestPlan,
-    WalkForwardPlan,
 )
 from phydrax.finance.risk._market import FactorRiskModel, market_factor_risk
 from phydrax.finance.risk._measures import cvar_atoms, kelly_risk, spectral_risk
@@ -175,12 +175,12 @@ def test_walk_forward_rejects_information_leakage_and_nested_splits_are_containe
     None
 ):
     returns = jnp.asarray(tuple((0.01 * index, -0.005 * index) for index in range(12)))
-    plan = WalkForwardPlan(4, 2, step=2, embargo=1)
+    plan = IndexWalkForwardPlan(4, 2, step=2, embargo=1)
     decisions = BacktestDecisions(
         jnp.tile(jnp.asarray((0.5, 0.5)), (3, 1)),
         jnp.asarray((3, 5, 7)),
     )
-    result = evaluate_walk_forward(returns, plan, decisions)
+    result = evaluate_index_walk_forward(returns, plan, decisions)
     np.testing.assert_array_equal(
         result.observation_indices, jnp.asarray((5, 6, 7, 8, 9, 10))
     )
@@ -188,13 +188,13 @@ def test_walk_forward_rejects_information_leakage_and_nested_splits_are_containe
 
     leaked = BacktestDecisions(decisions.weights, jnp.asarray((5, 5, 7)))
     with pytest.raises(ValueError, match="training window"):
-        evaluate_walk_forward(returns, plan, leaked)
+        evaluate_index_walk_forward(returns, plan, leaked)
 
     nested = nested_backtest_splits(
         30,
         NestedBacktestPlan(
-            WalkForwardPlan(12, 3, step=3),
-            WalkForwardPlan(5, 2, step=2),
+            IndexWalkForwardPlan(12, 3, step=3),
+            IndexWalkForwardPlan(5, 2, step=2),
         ),
     )
     for outer, inner_group in zip(nested.outer, nested.inner, strict=True):
@@ -205,8 +205,8 @@ def test_walk_forward_rejects_information_leakage_and_nested_splits_are_containe
 def test_nested_backtest_selects_only_from_inner_holdouts() -> None:
     returns = jnp.tile(jnp.asarray((0.02, -0.01)), (30, 1))
     plan = NestedBacktestPlan(
-        WalkForwardPlan(12, 3, step=3),
-        WalkForwardPlan(5, 2, step=2),
+        IndexWalkForwardPlan(12, 3, step=3),
+        IndexWalkForwardPlan(5, 2, step=2),
     )
     splits = nested_backtest_splits(30, plan)
     outer_count = len(splits.outer)

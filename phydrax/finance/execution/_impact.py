@@ -7,8 +7,11 @@
 from __future__ import annotations
 
 from math import isfinite
+from typing import final
 
 import equinox as eqx
+import jax
+import jax.core as jax_core
 import jax.numpy as jnp
 import numpy as np
 from jax import Array
@@ -17,47 +20,73 @@ from jax.typing import ArrayLike
 from ..._dtype_names import inexact_result_type
 from ..._strict import StrictModule
 from ...dynamics._grid import TimeGrid
+from ...linalg import HermitianSpectrum
 
 
-def _identifier(value: str, owner: str, /) -> str:
+def _validate_identifier(value: str, owner: str, /) -> str:
     if not isinstance(value, str) or not value:
         raise ValueError(f"{owner} must be a non-empty string.")
     return value
 
 
-def _finite(value: float, owner: str, /) -> float:
+def _validate_finite(value: float, owner: str, /) -> float:
     resolved = float(value)
     if not isfinite(resolved):
         raise ValueError(f"{owner} must be finite.")
     return resolved
 
 
-def _nonnegative(value: float, owner: str, /) -> float:
-    resolved = _finite(value, owner)
+def _validate_nonnegative(value: float, owner: str, /) -> float:
+    resolved = _validate_finite(value, owner)
     if resolved < 0.0:
         raise ValueError(f"{owner} must be nonnegative.")
     return resolved
 
 
-def _positive(value: float, owner: str, /) -> float:
-    resolved = _finite(value, owner)
+def _validate_positive(value: float, owner: str, /) -> float:
+    resolved = _validate_finite(value, owner)
     if resolved <= 0.0:
         raise ValueError(f"{owner} must be positive.")
     return resolved
 
 
-def _finite_vector(value: ArrayLike, owner: str, /) -> Array:
+def _validate_host_or_traced(array: Array, invalid: Array, message: str, /) -> Array:
+    if isinstance(invalid, jax_core.Tracer):
+        return eqx.error_if(array, invalid, message)
+    if bool(np.asarray(invalid)):
+        raise ValueError(message)
+    return array
+
+
+def _validate_finite_vector(value: ArrayLike, owner: str, /) -> Array:
     array = jnp.asarray(value)
     if array.ndim != 1 or array.size == 0:
         raise ValueError(f"{owner} must be a nonempty rank-one vector.")
     if jnp.issubdtype(array.dtype, jnp.complexfloating):
         raise TypeError(f"{owner} must be real-valued.")
     array = array.astype(inexact_result_type(array))
-    if not bool(jnp.all(jnp.isfinite(array))):
-        raise ValueError(f"{owner} must be finite.")
-    return array
+    return _validate_host_or_traced(
+        array,
+        ~jnp.all(jnp.isfinite(array)),
+        f"{owner} must be finite.",
+    )
 
 
+def _dynamic_finite_vector(value: ArrayLike, owner: str, /) -> Array:
+    array = jnp.asarray(value)
+    if array.ndim != 1 or array.size == 0:
+        raise ValueError(f"{owner} must be a nonempty rank-one vector.")
+    if jnp.issubdtype(array.dtype, jnp.complexfloating):
+        raise TypeError(f"{owner} must be real-valued.")
+    array = array.astype(inexact_result_type(array))
+    return eqx.error_if(
+        array,
+        ~jnp.all(jnp.isfinite(array)),
+        f"{owner} must be finite.",
+    )
+
+
+@final
 class AlmgrenChrissModel(StrictModule):
     """Linear permanent and quadratic temporary impact liquidation reference."""
 
@@ -76,13 +105,16 @@ class AlmgrenChrissModel(StrictModule):
         permanent_impact: float = 0.0,
         model_id: str,
     ) -> None:
-        self.volatility = _nonnegative(volatility, "volatility")
-        self.risk_aversion = _nonnegative(risk_aversion, "risk_aversion")
-        self.temporary_impact = _positive(temporary_impact, "temporary_impact")
-        self.permanent_impact = _nonnegative(permanent_impact, "permanent_impact")
-        self.model_id = _identifier(model_id, "model_id")
+        self.volatility = _validate_nonnegative(volatility, "volatility")
+        self.risk_aversion = _validate_nonnegative(risk_aversion, "risk_aversion")
+        self.temporary_impact = _validate_positive(temporary_impact, "temporary_impact")
+        self.permanent_impact = _validate_nonnegative(
+            permanent_impact, "permanent_impact"
+        )
+        self.model_id = _validate_identifier(model_id, "model_id")
 
 
+@final
 class AlmgrenChrissSchedule(StrictModule):
     """Analytic finite-grid inventory and rate schedule with cost decomposition."""
 
@@ -113,33 +145,42 @@ def solve_almgren_chriss_schedule(
     quantity = jnp.asarray(parent_quantity)
     if quantity.shape != () or jnp.issubdtype(quantity.dtype, jnp.complexfloating):
         raise ValueError("parent_quantity must be a real scalar.")
-    quantity = quantity.astype(inexact_result_type(quantity))
-    if not bool(jnp.isfinite(quantity)):
-        raise ValueError("parent_quantity must be finite.")
-    elapsed = time_grid.times - time_grid.times[0]
-    horizon = time_grid.times[-1] - time_grid.times[0]
+    dtype = inexact_result_type(quantity, time_grid.times)
+    quantity = quantity.astype(dtype)
+    quantity = eqx.error_if(
+        quantity,
+        ~jnp.isfinite(quantity),
+        "parent_quantity must be finite.",
+    )
+    elapsed = (time_grid.times - time_grid.times[0]).astype(dtype)
+    horizon = (time_grid.times[-1] - time_grid.times[0]).astype(dtype)
+    durations = time_grid.durations.astype(dtype)
+    one = jnp.asarray(1.0, dtype=dtype)
+    two = jnp.asarray(2.0, dtype=dtype)
+    half = jnp.asarray(0.5, dtype=dtype)
     kappa_squared = (
         model.risk_aversion * model.volatility * model.volatility / model.temporary_impact
     )
-    linear_inventory = quantity * (1.0 - elapsed / horizon)
+    linear_inventory = quantity * (one - elapsed / horizon)
     if kappa_squared <= 1.0e-14:
         inventory = linear_inventory
     else:
-        kappa = jnp.sqrt(kappa_squared)
-        scaled = kappa * horizon
-        inventory = quantity * jnp.sinh(kappa * (horizon - elapsed)) / jnp.sinh(scaled)
-    rates = (inventory[:-1] - inventory[1:]) / time_grid.durations
-    temporary_cost = model.temporary_impact * jnp.sum(rates * rates * time_grid.durations)
-    permanent_cost = 0.5 * model.permanent_impact * quantity * quantity
-    inventory_risk = (
-        model.risk_aversion
-        * model.volatility
-        * model.volatility
-        * jnp.sum(inventory[:-1] * inventory[:-1] * time_grid.durations)
+        kappa = jnp.sqrt(jnp.asarray(kappa_squared, dtype=dtype))
+        # Overflow-free identity for sinh(kappa * (T - t)) / sinh(kappa * T):
+        # exp(-kappa * t) * (-expm1(-2 * kappa * (T - t))) / (-expm1(-2 * kappa * T))
+        numerator = -jnp.expm1(-two * kappa * (horizon - elapsed))
+        denominator = -jnp.expm1(-two * kappa * horizon)
+        inventory = quantity * jnp.exp(-kappa * elapsed) * (numerator / denominator)
+    rates = (inventory[:-1] - inventory[1:]) / durations
+    temp_impact = jnp.asarray(model.temporary_impact, dtype=dtype)
+    perm_impact = jnp.asarray(model.permanent_impact, dtype=dtype)
+    risk_var = jnp.asarray(
+        model.risk_aversion * model.volatility * model.volatility, dtype=dtype
     )
-    conservation = jnp.abs(
-        quantity - jnp.sum(rates * time_grid.durations) - inventory[-1]
-    )
+    temporary_cost = temp_impact * jnp.sum(rates * rates * durations)
+    permanent_cost = half * perm_impact * quantity * quantity
+    inventory_risk = risk_var * jnp.sum(inventory[:-1] * inventory[:-1] * durations)
+    conservation = jnp.abs(quantity - jnp.sum(rates * durations) - inventory[-1])
     return AlmgrenChrissSchedule(
         time_grid=time_grid,
         inventory=inventory,
@@ -154,6 +195,7 @@ def solve_almgren_chriss_schedule(
     )
 
 
+@final
 class TransientPropagatorModel(StrictModule):
     """Causal sum-of-exponentials transient impact kernel."""
 
@@ -169,15 +211,18 @@ class TransientPropagatorModel(StrictModule):
         *,
         model_id: str,
     ) -> None:
-        weights_array = _finite_vector(weights, "weights")
-        rates = _finite_vector(decay_rates, "decay_rates")
+        weights_array = _validate_finite_vector(weights, "weights")
+        rates = _validate_finite_vector(decay_rates, "decay_rates")
         if weights_array.shape != rates.shape:
             raise ValueError("weights and decay_rates must have equal shape.")
-        if bool(jnp.any(rates <= 0.0)):
-            raise ValueError("decay_rates must be strictly positive.")
+        rates = _validate_host_or_traced(
+            rates,
+            jnp.any(rates <= jnp.asarray(0.0, dtype=rates.dtype)),
+            "decay_rates must be strictly positive.",
+        )
         self.weights = weights_array
         self.decay_rates = rates
-        self.model_id = _identifier(model_id, "model_id")
+        self.model_id = _validate_identifier(model_id, "model_id")
 
     @property
     def num_components(self) -> int:
@@ -185,14 +230,21 @@ class TransientPropagatorModel(StrictModule):
 
     def kernel(self, lag: ArrayLike, /) -> Array:
         lag_array = jnp.asarray(lag)
-        if bool(jnp.any(lag_array < 0.0)):
-            raise ValueError("Transient kernel lags must be nonnegative.")
+        if jnp.issubdtype(lag_array.dtype, jnp.complexfloating):
+            raise TypeError("Transient kernel lags must be real-valued.")
+        lag_array = lag_array.astype(inexact_result_type(lag_array))
+        lag_array = eqx.error_if(
+            lag_array,
+            jnp.any(lag_array < jnp.asarray(0.0, dtype=lag_array.dtype)),
+            "Transient kernel lags must be nonnegative.",
+        )
         return jnp.sum(
             self.weights * jnp.exp(-lag_array[..., None] * self.decay_rates),
             axis=-1,
         )
 
 
+@final
 class ImpactManipulationEvidence(StrictModule):
     """Finite-grid positive-semidefinite kernel evidence only."""
 
@@ -218,31 +270,37 @@ def diagnose_transient_manipulation(
         raise TypeError("model must be a TransientPropagatorModel.")
     if not isinstance(time_grid, TimeGrid):
         raise TypeError("time_grid must be a TimeGrid.")
-    threshold = _nonnegative(tolerance, "tolerance")
-    times = np.asarray(time_grid.times[:-1], dtype=np.float64)
-    lags = np.abs(times[:, None] - times[None, :])
-    kernel = np.sum(
-        np.asarray(model.weights)[None, None, :]
-        * np.exp(-lags[:, :, None] * np.asarray(model.decay_rates)[None, None, :]),
+    threshold_value = _validate_nonnegative(tolerance, "tolerance")
+    dtype = jnp.result_type(
+        model.weights.dtype, model.decay_rates.dtype, time_grid.times.dtype
+    )
+    times = time_grid.times[:-1].astype(dtype)
+    lags = jnp.abs(times[:, None] - times[None, :])
+    kernel = jnp.sum(
+        model.weights.astype(dtype)[None, None, :]
+        * jnp.exp(-lags[:, :, None] * model.decay_rates.astype(dtype)[None, None, :]),
         axis=-1,
     )
-    duration = np.asarray(time_grid.durations, dtype=np.float64)
+    duration = time_grid.durations.astype(dtype)
     weighted = duration[:, None] * kernel * duration[None, :]
-    symmetry = float(np.max(np.abs(weighted - weighted.T)))
-    finite = bool(np.all(np.isfinite(weighted)))
-    minimum = float(np.min(np.linalg.eigvalsh(0.5 * (weighted + weighted.T))))
-    passed = finite and symmetry <= threshold and minimum >= -threshold
+    symmetry = jnp.max(jnp.abs(weighted - weighted.T))
+    finite = jnp.all(jnp.isfinite(weighted))
+    symmetric = jnp.asarray(0.5, dtype=dtype) * (weighted + weighted.T)
+    minimum = HermitianSpectrum(symmetric).minimum_eigenvalue
+    threshold = jnp.asarray(threshold_value, dtype=dtype)
+    passed = finite & (symmetry <= threshold) & (minimum >= -threshold)
     return ImpactManipulationEvidence(
-        minimum_kernel_eigenvalue=jnp.asarray(minimum),
-        symmetry_residual=jnp.asarray(symmetry),
-        threshold=jnp.asarray(threshold),
-        finite=jnp.asarray(finite),
-        passed=jnp.asarray(passed),
+        minimum_kernel_eigenvalue=minimum,
+        symmetry_residual=symmetry,
+        threshold=threshold,
+        finite=finite,
+        passed=passed,
         model_id=model.model_id,
         scope="supplied-grid-symmetric-quadratic-cost-kernel-only",
     )
 
 
+@final
 class TransientImpactPath(StrictModule):
     """Causal component states and aggregate impact for supplied signed rates."""
 
@@ -265,15 +323,30 @@ def transient_impact_path(
         raise TypeError("model must be a TransientPropagatorModel.")
     if not isinstance(time_grid, TimeGrid):
         raise TypeError("time_grid must be a TimeGrid.")
-    rates = _finite_vector(trading_rates, "trading_rates")
+    rates = _dynamic_finite_vector(trading_rates, "trading_rates")
     if rates.shape != (time_grid.num_steps,):
         raise ValueError(f"trading_rates must have shape ({time_grid.num_steps},).")
-    states = [jnp.zeros_like(model.weights)]
-    for step in range(time_grid.num_steps):
-        decay = jnp.exp(-model.decay_rates * time_grid.durations[step])
-        signed_quantity = rates[step] * time_grid.durations[step]
-        states.append(decay * (states[-1] + model.weights * signed_quantity))
-    components = jnp.stack(states)
+    state_dtype = jnp.result_type(
+        model.weights.dtype,
+        model.decay_rates.dtype,
+        rates.dtype,
+        time_grid.durations.dtype,
+    )
+    weights = model.weights.astype(state_dtype)
+    decay_rates = model.decay_rates.astype(state_dtype)
+    durations = time_grid.durations.astype(state_dtype)
+    rates_cast = rates.astype(state_dtype)
+    initial_state = jnp.zeros_like(weights)
+
+    def _step(state: Array, step_data: tuple[Array, Array]) -> tuple[Array, Array]:
+        rate, duration = step_data
+        decay = jnp.exp(-decay_rates * duration)
+        signed_quantity = rate * duration
+        next_state = decay * (state + weights * signed_quantity)
+        return next_state, next_state
+
+    _, evolved = jax.lax.scan(_step, initial_state, (rates_cast, durations))
+    components = jnp.concatenate((initial_state[None, :], evolved), axis=0)
     return TransientImpactPath(
         time_grid=time_grid,
         component_states=components,
@@ -283,6 +356,7 @@ def transient_impact_path(
     )
 
 
+@final
 class ObizhaevaWangModel(StrictModule):
     """One-level block-book displacement reference without venue simulation."""
 
@@ -299,14 +373,15 @@ class ObizhaevaWangModel(StrictModule):
         maximum_trade_quantity: float,
         model_id: str,
     ) -> None:
-        self.depth = _positive(depth, "depth")
-        self.resilience = _positive(resilience, "resilience")
-        self.maximum_trade_quantity = _positive(
+        self.depth = _validate_positive(depth, "depth")
+        self.resilience = _validate_positive(resilience, "resilience")
+        self.maximum_trade_quantity = _validate_positive(
             maximum_trade_quantity, "maximum_trade_quantity"
         )
-        self.model_id = _identifier(model_id, "model_id")
+        self.model_id = _validate_identifier(model_id, "model_id")
 
 
+@final
 class ObizhaevaWangPath(StrictModule):
     """Pre/post-trade displacement and resilience recovery decomposition."""
 
@@ -331,34 +406,43 @@ def obizhaeva_wang_path(
         raise TypeError("model must be an ObizhaevaWangModel.")
     if not isinstance(time_grid, TimeGrid):
         raise TypeError("time_grid must be a TimeGrid.")
-    quantities = _finite_vector(signed_quantities, "signed_quantities")
+    quantities = _dynamic_finite_vector(signed_quantities, "signed_quantities")
     if quantities.shape != (time_grid.num_steps,):
         raise ValueError(f"signed_quantities must have shape ({time_grid.num_steps},).")
-    if bool(jnp.any(jnp.abs(quantities) > model.maximum_trade_quantity)):
-        raise ValueError(
-            "signed_quantities exceed the declared block-book consumption bound."
-        )
-    before: list[Array] = []
-    after: list[Array] = []
-    recovered: list[Array] = []
-    displacement = jnp.asarray(0.0, dtype=quantities.dtype)
-    total_cost = jnp.asarray(0.0, dtype=quantities.dtype)
-    for step in range(time_grid.num_steps):
-        before.append(displacement)
-        post = displacement + quantities[step] / model.depth
-        after.append(post)
-        total_cost = total_cost + quantities[step] * (
-            displacement + 0.5 * quantities[step] / model.depth
-        )
-        next_displacement = post * jnp.exp(-model.resilience * time_grid.durations[step])
-        recovered.append(post - next_displacement)
-        displacement = next_displacement
+    state_dtype = jnp.result_type(quantities.dtype, time_grid.durations.dtype)
+    max_qty = jnp.asarray(model.maximum_trade_quantity, dtype=quantities.dtype)
+    quantities = eqx.error_if(
+        quantities,
+        jnp.any(jnp.abs(quantities) > max_qty),
+        "signed_quantities exceed the declared block-book consumption bound.",
+    )
+    quantities_cast = quantities.astype(state_dtype)
+    durations = time_grid.durations.astype(state_dtype)
+    depth = jnp.asarray(model.depth, dtype=state_dtype)
+    resilience = jnp.asarray(model.resilience, dtype=state_dtype)
+    half = jnp.asarray(0.5, dtype=state_dtype)
+    zero = jnp.asarray(0.0, dtype=state_dtype)
+
+    def _step(
+        carry: tuple[Array, Array], step_data: tuple[Array, Array]
+    ) -> tuple[tuple[Array, Array], tuple[Array, Array, Array]]:
+        displacement, total_cost = carry
+        quantity, duration = step_data
+        post = displacement + quantity / depth
+        next_cost = total_cost + quantity * (displacement + half * quantity / depth)
+        next_displacement = post * jnp.exp(-resilience * duration)
+        recovered = post - next_displacement
+        return (next_displacement, next_cost), (displacement, post, recovered)
+
+    (_, total_cost), (before, after, recovered) = jax.lax.scan(
+        _step, (zero, zero), (quantities_cast, durations)
+    )
     return ObizhaevaWangPath(
         time_grid=time_grid,
         signed_quantities=quantities,
-        pre_trade_displacement=jnp.stack(before),
-        post_trade_displacement=jnp.stack(after),
-        recovered_displacement=jnp.stack(recovered),
+        pre_trade_displacement=before,
+        post_trade_displacement=after,
+        recovered_displacement=recovered,
         execution_cost=total_cost,
         model_id=model.model_id,
     )

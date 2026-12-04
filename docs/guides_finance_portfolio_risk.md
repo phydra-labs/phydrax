@@ -14,30 +14,14 @@ audited in original canonical coordinates. Optional SCIP MILP results retain
 provider-reported globality separately from the portfolio's independent primal
 replay.
 
-Realized performance is not an optimizer echo. `replay_self_financing` uses `PortfolioReplayMarket` and `ReplayCostInputs` to return a separate `RealizedPortfolioResult`.
+`PowerImpactTerm` (exact `PowerCone` concave impact) and `WassersteinDROObjective` compose directly with `compile_portfolio_problem(..., lowering="sparse")` and `solve_portfolio_problem`. End-to-end decision-focused gradients are available through `DifferentiablePortfolioLayer`, while discrete top-$k$ cardinality, capacitated lot assignment, and rebalancing flows compose `phydrax.combinatorial`.
 
-## Risk measures and scenarios
+Realized performance is not an optimizer echo. `replay_self_financing` is pure-JAX (`jax.jit`/`jax.grad`) and uses `PortfolioReplayMarket` and `ReplayCostInputs` to return a separate `RealizedPortfolioResult`.
 
-Historical and Gaussian VaR/ES are explicit functions (`historical_var_es`, `gaussian_var_es`, `value_at_risk`, `expected_shortfall`). `cvar_atoms`, `entropic_value_at_risk`, `spectral_risk`, `drawdown_risk`, and `kelly_risk` retain their distinct definitions and assumptions.
+## Risk measures, conformal coverage, counterfactual stress, and rare events
 
-Scenario work starts from a `FinancialScenarioSet` that owns the complete
-`FinancialLaw`, not detached law and factor-layout identifiers.
-`evaluate_scenarios`, `reweight_scenarios`, `entropy_tilt_scenarios`, and
-`reduce_scenarios` return new evidence-bearing records while preserving that exact
-law. A stress law is not silently treated as P or Q. `market_factor_risk`,
-`explain_factor_pnl`, `explain_pnl`, `brinson_attribution`, and `stress_test`
-separate exposure, realized P&L explanation, attribution, and stress results.
+Historical and Gaussian VaR/ES are explicit functions (`historical_var_es`, `gaussian_var_es`, `value_at_risk`, `expected_shortfall`). `cvar_atoms`, `entropic_value_at_risk`, `spectral_risk`, `drawdown_risk`, and `kelly_risk` are pure-JAX differentiable and retain their distinct definitions and assumptions.
 
-`reduce_scenarios` keeps weighted farthest-first representative selection and
-streams nearest-mass assignment in representative order. Strictly smaller
-squared distance is required to replace an assignment, so an exact tie keeps
-the first representative, including for duplicate scenario paths. Assignment
-uses O(N D + N + R D) host workspace for N active flattened D-coordinate paths
-and R representatives, with no N-by-R-by-D difference tensor. Inactive capacity
-slots retain assignment -1; mass-transfer order, weighted distortion, law,
-semantic/source IDs, and the caller-supplied reduced `numeric_id` are unchanged.
-No new public route or persistence representation is introduced. Host allocation
-scaling and independent dense assignment evidence are recorded by
-`python -m benchmarks.memory_host_exact` (or `--smoke`).
+Scenario work starts from a `FinancialScenarioSet` that owns the complete `FinancialLaw`, not detached law and factor-layout identifiers. `evaluate_scenarios`, `reweight_scenarios`, `entropy_tilt_scenarios`, `reduce_scenarios`, `reduce_scenarios_wasserstein`, `tilt_scenarios_maxent`, and `sample_conditional_scenarios` return new evidence-bearing records while preserving that exact law. A stress law is not silently treated as P or Q. `evaluate_counterfactual_stress` requires a `StressLaw` and refuses non-identifiable graphs with an explicit `HedgeWitness`. `calibrate_financial_conformal` and `update_adaptive_conformal` provide distribution-free and online adaptive coverage, while `sample_financial_rare_events` adapts `phydrax.stochastic.path_sampling` (`TPS`, `TIS`, `RETIS`) and committor analysis for candidate rare-event risk studies. `market_factor_risk`, `explain_factor_pnl`, `explain_pnl`, `brinson_attribution`, and `stress_test` separate exposure, realized P&L explanation, attribution, and stress results.
 
-`walk_forward_splits`, `nested_backtest_splits`, and `validate_no_lookahead` establish chronological evaluation boundaries; `evaluate_walk_forward` and `evaluate_nested_backtest` report their own decisions and results. Backtests do not establish future performance, data rights, or a compliant production process. Qualification covers only the exact `portfolio_support` tuple and measured scale.
+Chronological walk-forward splits, Combinatorial Purged Cross-Validation (CPCV), PBO, DSR, Hansen SPA, White Reality Check, Model Confidence Sets, and nested backtests live canonically in `phydrax.finance.econometrics` (`walk_forward_splits`, `evaluate_index_walk_forward`, `evaluate_walk_forward`, `evaluate_nested_backtest`, `prepare_cpcv`, `evaluate_cpcv`). Backtests do not establish future performance, data rights, or a compliant production process. Qualification covers only the exact `portfolio_support` tuple and measured scale.

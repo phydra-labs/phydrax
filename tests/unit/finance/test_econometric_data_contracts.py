@@ -168,7 +168,7 @@ def test_walk_forward_purges_complete_label_overlap_and_embargoes_by_time() -> N
     dataset = PreparedFeatureLabelDataset(
         features=jnp.arange(24.0).reshape(12, 2),
         labels=jnp.arange(12.0),
-        row_valid=jnp.ones((12,), dtype="bool"),
+        row_valid=jnp.ones((12,), dtype=jnp.bool_),
         decision_times_ns=decision,
         feature_start_times_ns=decision - 20,
         feature_available_times_ns=decision,
@@ -190,7 +190,7 @@ def test_walk_forward_purges_complete_label_overlap_and_embargoes_by_time() -> N
         test_span_ns=20,
         step_ns=20,
         purge_ns=0,
-        embargo_ns=10,
+        embargo_ns=30,
         minimum_training_rows=2,
         fold_capacity=1,
     )
@@ -200,9 +200,11 @@ def test_walk_forward_purges_complete_label_overlap_and_embargoes_by_time() -> N
 
     assert fold.valid
     assert jnp.all(dataset.label_end_times_ns[fold.train_mask] <= 60)
-    assert jnp.all(dataset.decision_times_ns[fold.train_mask] < 50)
+    assert jnp.all(dataset.decision_times_ns[fold.train_mask] < 30)
     assert fold.purged_mask[4]
-    assert fold.embargoed_mask[5]
+    assert fold.purged_mask[5]
+    assert fold.embargoed_mask[3]
+    assert not jnp.any(fold.purged_mask & fold.embargoed_mask)
     assert jnp.array_equal(
         dataset.decision_times_ns[fold.validation_mask], jnp.asarray([60, 70])
     )

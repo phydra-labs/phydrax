@@ -441,3 +441,98 @@ def test_advanced_cone_topology_validation_and_identity() -> None:
     assert not capabilities.matrix_free
     assert not capabilities.implicit_differentiation
     assert not capabilities.algorithmic_differentiation
+
+
+def test_exponential_cone_large_rho_dual_projection_and_derivatives() -> None:
+    cone = phx.optim.ExponentialCone()
+    value = jnp.asarray([0.01357535, -0.00095805, 0.1498032], dtype=jnp.float64)
+    projected_dual = cone.project_dual(value)
+    projected_polar = cone.project(-value)
+
+    assert bool(jnp.all(jnp.isfinite(projected_dual)))
+    assert bool(jnp.all(jnp.isfinite(projected_polar)))
+    np.testing.assert_allclose(projected_dual - projected_polar, value, atol=1e-13)
+    assert abs(float(jnp.vdot(projected_dual, projected_polar))) < 1e-15
+    assert bool(cone.contains(projected_polar, tolerance=1e-12))
+    assert bool(cone.contains_dual(projected_dual, tolerance=1e-9))
+
+    direction = jnp.asarray([0.3, -0.2, 0.5], dtype=jnp.float64)
+    cotangent = jnp.asarray([0.7, -0.4, 0.2], dtype=jnp.float64)
+    _, tangent = jax.jvp(cone.project_dual, (value,), (direction,))
+    _, vjp_fn = jax.vjp(cone.project_dual, value)
+    (adjoint,) = vjp_fn(cotangent)
+    assert bool(jnp.all(jnp.isfinite(tangent)))
+    assert bool(jnp.all(jnp.isfinite(adjoint)))
+    np.testing.assert_allclose(
+        jnp.vdot(cotangent, tangent), jnp.vdot(adjoint, direction), atol=1e-12
+    )
+    step = 1e-6
+    fd = (
+        cone.project_dual(value + step * direction)
+        - cone.project_dual(value - step * direction)
+    ) / (2.0 * step)
+    np.testing.assert_allclose(tangent, fd, atol=1e-6, rtol=1e-5)
+
+    for ratio in (-14.2, -30.0, -100.0, -500.0, 20.0, 50.0, 200.0):
+        point = jnp.asarray(
+            [ratio * 1e-3, 1e-3, -1.0]
+            if ratio < 0.0
+            else [1.0, (1.0 - ratio) * 1e-3, 1.0],
+            dtype=jnp.float64,
+        )
+        primal = cone.project(point)
+        dual = cone.project_dual(-point)
+        assert bool(jnp.all(jnp.isfinite(primal)))
+        assert bool(jnp.all(jnp.isfinite(dual)))
+        np.testing.assert_allclose(primal - dual, point, atol=1e-12)
+        assert abs(float(jnp.vdot(primal, dual))) < 1e-12
+
+
+def test_soc_and_rsoc_vjp_at_zero_vector_tail_produce_exact_finite_derivatives() -> None:
+    soc = phx.optim.SecondOrderCone(3)
+    rsoc = phx.optim.RotatedSecondOrderCone(3)
+    cotangent = jnp.asarray([0.7, -0.4, 0.2], dtype=jnp.float64)
+
+    for point, expected in (
+        (jnp.asarray([1.0, 0.0, 0.0], dtype=jnp.float64), cotangent),
+        (
+            jnp.asarray([-1.0, 0.0, 0.0], dtype=jnp.float64),
+            jnp.zeros(3, dtype=jnp.float64),
+        ),
+    ):
+        for fn in (soc.project, soc.project_dual):
+            _, vjp_fn = jax.vjp(fn, point)
+            (grad,) = vjp_fn(cotangent)
+            assert bool(jnp.all(jnp.isfinite(grad)))
+            np.testing.assert_allclose(grad, expected, atol=1e-14)
+
+    for point, expected in (
+        (jnp.asarray([1.0, 1.0, 0.0], dtype=jnp.float64), cotangent),
+        (
+            jnp.asarray([-1.0, -1.0, 0.0], dtype=jnp.float64),
+            jnp.zeros(3, dtype=jnp.float64),
+        ),
+    ):
+        for fn in (rsoc.project, rsoc.project_dual):
+            _, vjp_fn = jax.vjp(fn, point)
+            (grad,) = vjp_fn(cotangent)
+            assert bool(jnp.all(jnp.isfinite(grad)))
+            np.testing.assert_allclose(grad, expected, atol=1e-14)
+
+
+def test_safeguarded_root_converges_for_steep_ulp_limited_roots() -> None:
+    dtype = jnp.float64
+    eps = jnp.asarray(64.0 * jnp.finfo(dtype).eps, dtype=dtype)
+    target = jnp.asarray(-15.123456789012345, dtype=dtype)
+    slope = jnp.asarray(1e6, dtype=dtype)
+    result = safeguarded_newton_bisection(
+        lambda x: (slope * (x - target), slope),
+        jnp.asarray(-20.0, dtype=dtype),
+        jnp.asarray(-10.0, dtype=dtype),
+        absolute_tolerance=eps,
+        relative_tolerance=eps,
+        maximum_steps=64,
+    )
+    assert bool(result.finite)
+    assert bool(result.converged)
+    np.testing.assert_allclose(result.root, target, rtol=1e-14, atol=1e-14)
