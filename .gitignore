@@ -211,6 +211,11 @@ benchmarks/*
 !benchmarks/linalg_mixed_precision.py
 # Matrix-free sheaf transport scaling benchmark driver.
 !benchmarks/sheaf_transport_scaling.py
+# Frontier quantitative-finance synthetic institutional benchmark drivers.
+!benchmarks/finance_differentiable_portfolio.py
+!benchmarks/finance_options_desk_pipeline.py
+!benchmarks/finance_crb_crowding_retis.py
+!benchmarks/finance_high_dim_exotics.py
 benchmarks/advanced_solvers/**/__pycache__/
 benchmarks/advanced_solvers/**/*.pyc
 !tests/fixtures/flexodeal_0698e3d/qp_data.backup.qp.csv

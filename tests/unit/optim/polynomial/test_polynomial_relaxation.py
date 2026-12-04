@@ -26,6 +26,7 @@ from phydrax.optim.polynomial import (
     PolynomialOptimizationProblem,
     PolynomialRelaxationResources,
     PolynomialRelaxationStatus,
+    PolynomialResultStatus,
     prepare_polynomial_relaxation,
     refresh_polynomial_relaxation,
 )
@@ -424,3 +425,37 @@ def test_numeric_refresh_reuses_topology_and_updates_only_coefficient_binding() 
     assert refreshed.numeric_version == 1
     assert refreshed.binding_id != prepared.binding_id
     np.testing.assert_allclose(refreshed.program.linear, [1.0, 0.0, 2.0])
+
+
+def test_audit_polynomial_relaxation_preserves_nonfinite_primal_and_dual_honestly() -> (
+    None
+):
+    problem = _unit_interval_problem((0.0, 0.0, 0.0))
+    prepared = prepare_polynomial_relaxation(problem, 1)
+    nan_moments = jnp.full(
+        (prepared.template.moment_basis.moment_count,), jnp.nan, dtype=jnp.float64
+    )
+    nan_dual = jnp.full((prepared.program.num_constraints,), jnp.nan, dtype=jnp.float64)
+    failed = _provider_result(
+        prepared,
+        nan_moments,
+        accepted=False,
+        cone_dual=nan_dual,
+    )
+
+    result = audit_polynomial_relaxation(prepared, failed)
+
+    assert result.status == PolynomialResultStatus.RELAXATION_REJECTED
+    assert not bool(result.provider_path_accepted)
+    assert not bool(result.dual.finite)
+    assert not bool(result.dual.accepted)
+    assert not bool(result.psd.finite)
+    assert not bool(result.psd.accepted)
+    assert not bool(result.lower_bound_available)
+    assert not bool(result.flatness.available)
+    assert not bool(result.flatness.flat)
+    assert bool(jnp.all(jnp.isnan(result.dual.dual)))
+    assert bool(jnp.all(jnp.isnan(result.moments)))
+    assert bool(jnp.isnan(result.lower_bound))
+    assert bool(jnp.isnan(result.dual.cone_residual))
+    assert bool(jnp.isnan(result.dual.stationarity_residual))

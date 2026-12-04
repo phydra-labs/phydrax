@@ -32,6 +32,6 @@ semantics. `simulate_exposure` consumes typed scenario factors together with a
 simultaneous-default rule, and close-out source. `ExposureProfile` carries fixed-shape
 pathwise values, masks, and identities.
 
-`compute_cva`, `compute_dva`, `compute_fva`, `compute_mva`, and `compute_kva` produce distinct typed results. `FundingPolicy`, `MarginFundingPolicy`, and `EconomicCapitalPolicy` are caller-supplied assumptions. `assemble_xva` sums only compatible components; economic KVA is not a regulatory-capital claim. `evaluate_exposure_bsde` is a separately identified route, not a replacement for legal-set resolution.
+`compute_cva`, `compute_dva`, `compute_fva`, `compute_mva`, and `compute_kva` produce distinct typed results. `FundingPolicy`, `MarginFundingPolicy`, and `EconomicCapitalPolicy` are caller-supplied assumptions. `assemble_xva` sums only compatible components; economic KVA is not a regulatory-capital claim. `evaluate_exposure_bsde` and `solve_nonlinear_xva_bsde` (composing jump and mean-field BSDE substrates for asymmetric funding spreads and wrong-way risk) are separately identified candidate routes, not replacements for legal-set resolution.
 
 XVA qualification uses `exposure_xva_support` and names netting, collateral, default model, wrong-way-risk treatment, backend, and precision. Results do not claim enforceability, accounting treatment, regulatory approval, or completeness beyond the supplied contracts and paths.

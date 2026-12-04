@@ -9,18 +9,16 @@ import json
 import time
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, TypedDict
 
-import coordax as cx
 import jax
 import jax.numpy as jnp
 import numpy as np
 
 import phydrax as phx
+import phydrax.axes as cx
 from phydrax import config as pxconfig
 
-
-pxconfig.configure(pxconfig.RuntimeConfig(enable_x64=True))
 
 _SUITES = ("valuation", "econometrics", "portfolio", "exposure", "execution", "advanced")
 
@@ -91,9 +89,12 @@ def _portfolio() -> Callable[[], jax.Array]:
         decision_time_ns=2,
     )
     compiled = phx.finance.portfolio.compile_portfolio_problem(problem)
+    program = compiled.program
+    if not isinstance(program, phx.optim.QuadraticProgram):
+        raise TypeError("Expected QuadraticProgram for native portfolio benchmark.")
 
     def solve() -> jax.Array:
-        native = phx.optim.solve_quadratic_program(compiled.program)
+        native = phx.optim.solve_quadratic_program(program)
         result = phx.finance.portfolio.portfolio_result_from_native(
             compiled,
             native,
@@ -168,12 +169,10 @@ def _execution() -> Callable[[], jax.Array]:
     return solve
 
 
-def _finite_target(
-    points: Sequence[float], weights: Sequence[float], provenance: str
-) -> Any:
+def _finite_target(points: jax.Array, weights: Sequence[float], provenance: str) -> Any:
     return phx.integration.discrete(
-        jnp.asarray(points),
-        cx.Field(jnp.asarray(weights), dims=("atom",)),
+        points,
+        cx.AxisArray(jnp.asarray(weights), dims=("atom",)),
         axes="atom",
         normalized=True,
         provenance=provenance,
@@ -207,9 +206,15 @@ _PREPARERS: Mapping[str, Callable[[], Callable[[], jax.Array]]] = {
 }
 
 
+class _ReferenceRecord(TypedDict):
+    expected: Sequence[float]
+    absolute_tolerance: float
+    replay_tolerance: float
+
+
 def _run_suite(
     name: str,
-    reference: Mapping[str, object],
+    reference: _ReferenceRecord,
     /,
     *,
     repeats: int,
@@ -232,9 +237,9 @@ def _run_suite(
         _synchronize(operation())
         samples.append(time.perf_counter() - started)
 
-    expected = np.asarray(reference["expected"], dtype="float64")
-    result_host = np.asarray(result, dtype="float64")
-    replay_host = np.asarray(replay, dtype="float64")
+    expected = np.asarray(reference["expected"], dtype=np.float64)
+    result_host = np.asarray(result, dtype=np.float64)
+    replay_host = np.asarray(replay, dtype=np.float64)
     if result_host.shape != expected.shape:
         raise ValueError(f"Reference shape for suite {name!r} is inconsistent.")
     tolerance = float(reference["absolute_tolerance"])
@@ -268,11 +273,11 @@ def _run_suite(
     }
 
 
-def _read_references(path: Path, /) -> Mapping[str, Mapping[str, object]]:
+def _read_references(path: Path, /) -> Mapping[str, _ReferenceRecord]:
     value = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(value, Mapping) or set(value) != set(_SUITES):
         raise ValueError("Finance benchmark reference suites are not canonical.")
-    result: dict[str, Mapping[str, object]] = {}
+    result: dict[str, _ReferenceRecord] = {}
     for name, record in value.items():
         if not isinstance(record, Mapping) or set(record) != {
             "expected",
@@ -280,7 +285,26 @@ def _read_references(path: Path, /) -> Mapping[str, Mapping[str, object]]:
             "replay_tolerance",
         }:
             raise ValueError(f"Finance benchmark reference {name!r} is invalid.")
-        result[str(name)] = record
+        expected = record["expected"]
+        abs_tol = record["absolute_tolerance"]
+        rep_tol = record["replay_tolerance"]
+        if (
+            not isinstance(expected, list)
+            or not all(
+                isinstance(item, (int, float)) and not isinstance(item, bool)
+                for item in expected
+            )
+            or isinstance(abs_tol, bool)
+            or not isinstance(abs_tol, (int, float))
+            or isinstance(rep_tol, bool)
+            or not isinstance(rep_tol, (int, float))
+        ):
+            raise ValueError(f"Finance benchmark reference {name!r} has invalid fields.")
+        result[str(name)] = {
+            "expected": expected,
+            "absolute_tolerance": float(abs_tol),
+            "replay_tolerance": float(rep_tol),
+        }
     return result
 
 
@@ -292,6 +316,7 @@ def run(
     reference_path: Path,
 ) -> dict[str, object]:
     """Run deterministic native finance workflows; timings never decide acceptance."""
+    pxconfig.configure(pxconfig.RuntimeConfig(enable_x64=True))
     if isinstance(repeats, bool) or not isinstance(repeats, int) or repeats < 1:
         raise ValueError("repeats must be a positive integer.")
     selected = tuple(suites)
@@ -307,6 +332,8 @@ def run(
     )
     return {
         "benchmark": "finance-native",
+        "provenance": "synthetic-cc0-authored",
+        "live_trading": False,
         "acceptance_basis": "correctness-and-replay-only",
         "suites": list(results),
         "passed": all(item["passed"] for item in results),
