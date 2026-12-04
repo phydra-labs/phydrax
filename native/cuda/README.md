@@ -46,10 +46,12 @@ env -u LD_LIBRARY_PATH -u CUDA_HOME -u CUDA_PATH -u CUDA_ROOT \
 /path/to/build-env/bin/cmake --build /path/to/build-tree -j2
 ```
 
-`PHX_CUDA_COMPONENTS` and the wheel builder's `--components` accept `graph_pipeline`
-and `ray_trace` in addition to the portable defaults. To build just these two on
-DGX Spark, select `--components graph_pipeline,ray_trace --architectures 121-real`.
-The graph component uses host-side CUDA APIs; the ray component ships device code.
+`PHX_CUDA_COMPONENTS` and the wheel builder's `--components` accept `graph_pipeline`,
+`ray_trace`, and `cusparse_precond` in addition to the portable defaults. To build
+just the graph and ray components on DGX Spark, select
+`--components graph_pipeline,ray_trace --architectures 121-real`.
+The `graph_pipeline` and `cusparse_precond` components use host-side CUDA/cuSPARSE
+APIs; the `ray_trace` component ships device code.
 An empty CMake selection configures only the common substrate. `collective`,
 `cudss_mgmn`, and `cudecomp` are explicit site components, not portable wheel defaults.
 A component's
@@ -68,8 +70,9 @@ and callers retain `shared_ptr` ownership across eviction.
 Development overrides `PHYDRAX_CUDA_CUDSS_LIBRARY`,
 `PHYDRAX_CUDA_AMGX_LIBRARY`, `PHYDRAX_CUDA_QUDA_LIBRARY`,
 `PHYDRAX_CUDA_CUTENSOR_LIBRARY`, `PHYDRAX_CUDA_CUTENSORNET_LIBRARY`,
-`PHYDRAX_CUDA_CUEST_LIBRARY`, `PHYDRAX_CUDA_GRAPH_PIPELINE_LIBRARY`, and
-`PHYDRAX_CUDA_RAY_TRACE_LIBRARY` may name built component libraries. Installed
+`PHYDRAX_CUDA_CUEST_LIBRARY`, `PHYDRAX_CUDA_GRAPH_PIPELINE_LIBRARY`,
+`PHYDRAX_CUDA_RAY_TRACE_LIBRARY`, and
+`PHYDRAX_CUDA_CUSPARSE_PRECOND_LIBRARY` may name built component libraries. Installed
 portable RUNPATHs are computed from owning wheel RECORDs and are relative to
 `$ORIGIN`; the Python loader additionally preloads the matching NVIDIA
 dependency closure by absolute path, protecting against other-major libraries

@@ -264,6 +264,8 @@ def prepare_link_libraries(
         families.add("cudss")
     if components & {"amgx", "quda"}:
         families.update(("cublas", "cusparse", "cusolver", "curand", "nvJitLink"))
+    if "cusparse_precond" in components:
+        families.add("cusparse")
     if "cutensor" in components:
         families.add("cutensor")
     result: dict[str, dict[str, Any]] = {}
@@ -379,7 +381,9 @@ def main() -> None:
     inventory["runtime_linkage"] = {
         "kind": runtime["kind"],
         "target_dll": runtime["target_dll"],
-        "owner": "display-driver" if runtime["kind"] == "driver-hybrid" else "nvidia-cuda-runtime",
+        "owner": "display-driver"
+        if runtime["kind"] == "driver-hybrid"
+        else "nvidia-cuda-runtime",
     }
     inventory["executables"] = {
         "nvcc": str(root / "bin" / "nvcc.exe"),

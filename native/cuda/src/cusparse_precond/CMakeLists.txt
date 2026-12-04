@@ -1,0 +1,11 @@
+phx_cuda_add_component(cusparse_precond
+  SOURCES solver.cpp
+  LINK_LIBRARIES CUDA::cusparse
+  HANDLERS
+    phydrax_cusparse_precond_analyze_f32 phydrax_cusparse_precond_analyze_f64
+    phydrax_cusparse_precond_analyze_c64 phydrax_cusparse_precond_analyze_c128
+    phydrax_cusparse_precond_factor_f32 phydrax_cusparse_precond_factor_f64
+    phydrax_cusparse_precond_factor_c64 phydrax_cusparse_precond_factor_c128
+    phydrax_cusparse_precond_solve_f32 phydrax_cusparse_precond_solve_f64
+    phydrax_cusparse_precond_solve_c64 phydrax_cusparse_precond_solve_c128
+    phydrax_cusparse_precond_release)

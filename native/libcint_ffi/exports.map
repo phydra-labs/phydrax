@@ -1,0 +1,4 @@
+{
+  global: phx_libcint_*; phydrax_cpu_libcint_*;
+  local: *;
+};

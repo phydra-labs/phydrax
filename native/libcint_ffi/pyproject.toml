@@ -1,0 +1,41 @@
+[build-system]
+requires = [
+  "scikit-build-core>=1.1.0,<2",
+  "cmake>=4.4.3,<5",
+  "ninja>=1.13.2,<2",
+  "jax==0.12.0",
+  "jaxlib==0.12.0",
+]
+build-backend = "scikit_build_core.build"
+
+[project]
+name = "phydrax-libcint"
+# Released in lockstep with phydrax, which pins and verifies this exact version.
+version = "0.2.2"
+description = "CPU molecular Gaussian integrals, ECP, and 1st/2nd nuclear derivatives via libcint for Phydrax (plain C ABI + CPU XLA FFI)."
+requires-python = ">=3.13,<3.14"
+authors = [{email = "leonard@phydra.ai", name = "Phydra Labs"}]
+license-files = ["LICENSE", "NOTICE"]
+
+[tool.scikit-build]
+minimum-version = "1.1"
+cmake.version = ">=4.4.3,<5"
+ninja.version = ">=1.13.2,<2"
+cmake.build-type = "Release"
+cmake.define.PHX_LIBCINT_BUILD_TESTS = "OFF"
+cmake.define.PHX_LIBCINT_ENABLE_XLA_FFI = "ON"
+# The shared library is loaded with ctypes and optionally registered with JAX
+# XLA FFI, not imported as a CPython extension, so one wheel serves every
+# supported Python 3 version of a platform.
+wheel.py-api = "py3"
+wheel.packages = ["python/phydrax_libcint"]
+sdist.include = [
+  "CMakeLists.txt",
+  "LICENSE",
+  "NOTICE",
+  "exports.map",
+  "include",
+  "src",
+  "tests",
+  "python",
+]
