@@ -588,7 +588,7 @@ def complete_dag_equivalence_class(
     *,
     maximum_extensions: int = 65_536,
 ) -> CausalCPDAG:
-    skeleton = _skeleton(graph.directed_edges, (), ())
+    skeleton = _skeleton(graph.directed_edges, (), (), graph.schema.names)
     v_structures = _v_structures(graph.schema.names, graph.directed_edges)
     directed: set[DirectedEdge] = set()
     for left, collider, right in v_structures:

@@ -7,7 +7,7 @@ from __future__ import annotations
 import math
 from collections.abc import Callable
 from numbers import Real
-from typing import Any
+from typing import Any, final
 
 import equinox as eqx
 import jax
@@ -300,12 +300,11 @@ def _projection_jvp(
     in_primal = _in_primal(value, exponent)
     in_polar = _in_dual(-value, exponent)
     zero_tail = value[2] == 0.0
-
-    def general(_: None) -> Array:
-        matrix = _boundary_kkt_matrix(value, projected, exponent)
-        right = jnp.concatenate((tangent, jnp.zeros(1, dtype=value.dtype)))
-        return _kkt_solve(matrix, right)[:3]
-
+    is_general = ~in_primal & ~in_polar & ~zero_tail
+    matrix = _boundary_kkt_matrix(value, projected, exponent)
+    safe_matrix = jnp.where(is_general, matrix, jnp.eye(4, dtype=value.dtype))
+    right = jnp.concatenate((tangent, jnp.zeros(1, dtype=value.dtype)))
+    general_action = _kkt_solve(safe_matrix, right)[:3]
     face_action = jnp.asarray(
         [
             jnp.where(value[0] > 0.0, tangent[0], 0.0),
@@ -313,21 +312,14 @@ def _projection_jvp(
             0.0,
         ]
     )
-    return jax.lax.cond(
+    return jnp.where(
         in_primal,
-        lambda _: tangent,
-        lambda _: jax.lax.cond(
+        tangent,
+        jnp.where(
             in_polar,
-            lambda __: jnp.zeros_like(tangent),
-            lambda __: jax.lax.cond(
-                zero_tail,
-                lambda ___: face_action,
-                general,
-                operand=None,
-            ),
-            operand=None,
+            jnp.zeros_like(tangent),
+            jnp.where(zero_tail, face_action, general_action),
         ),
-        operand=None,
     )
 
 
@@ -371,33 +363,41 @@ def _project_power_single_jvp(
     tangent, _ = tangents
     working = _working_value(value)
     working_tangent = tangent.astype(working.dtype)
-
-    def general(_: None) -> tuple[Array, Array]:
-        scale = _homogeneous_scale(working)
-        normalized = working / scale
-        projected = _projection_value(normalized, exponent)
-        derivative = _projection_jvp(
-            normalized,
-            projected,
-            working_tangent,
-            exponent,
-        )
-        return (
-            (scale * projected).astype(value.dtype),
-            derivative.astype(tangent.dtype),
-        )
-
-    return jax.lax.cond(
-        _in_primal(working, exponent),
-        lambda _: (value, tangent),
-        lambda _: jax.lax.cond(
-            _in_dual(-working, exponent),
-            lambda __: (jnp.zeros_like(value), jnp.zeros_like(tangent)),
-            general,
-            operand=None,
-        ),
+    in_primal = _in_primal(working, exponent)
+    in_polar = _in_dual(-working, exponent)
+    is_general = ~in_primal & ~in_polar
+    scale = _homogeneous_scale(working)
+    normalized = working / scale
+    projected_norm = jax.lax.cond(
+        is_general,
+        lambda _: _projection_value(normalized, exponent),
+        lambda _: normalized,
         operand=None,
     )
+    projected = jnp.where(
+        in_primal,
+        value,
+        jnp.where(
+            in_polar,
+            jnp.zeros_like(value),
+            (scale * projected_norm).astype(value.dtype),
+        ),
+    )
+    derivative = jnp.where(
+        in_primal,
+        tangent,
+        jnp.where(
+            in_polar,
+            jnp.zeros_like(tangent),
+            _projection_jvp(
+                normalized,
+                projected_norm,
+                working_tangent,
+                exponent,
+            ).astype(tangent.dtype),
+        ),
+    )
+    return projected, derivative
 
 
 def _project_power_dual_single(value: Array, exponent: float, /) -> Array:
@@ -448,6 +448,7 @@ def _smoothness_margin(value: Array, exponent: float, /) -> Array:
     return jnp.maximum(jnp.minimum(margin, exponent_margin), 0.0).astype(value.dtype)
 
 
+@final
 class PowerCone(AbstractConvexCone):
     """Standard three-dimensional power cone with a static exponent."""
 
