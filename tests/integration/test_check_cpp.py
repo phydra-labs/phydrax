@@ -48,7 +48,14 @@ def test_first_party_cpp_discovery_covers_native_and_excludes_third_party() -> N
     assert "native/meshcore/src/predicates.cpp" in files
     assert "native/meshcore/include/phydrax_meshcore.h" in files
     assert "native/meshcore/tests/test_predicates.cpp" in files
+    assert "native/compute/include/phx_compute_base.h" in files
+    assert "native/compute/src/base/base_capi.cpp" in files
+    assert "native/compute/tests/test_compute_base.cpp" in files
+    assert "native/libcint_ffi/include/phx_libcint.h" in files
+    assert "native/libcint_ffi/src/libcint_ffi.cpp" in files
+    assert "native/libcint_ffi/tests/test_libcint_ffi.cpp" in files
     assert "native/cuda/src/common/capi.cpp" in files
+    assert "native/cuda/src/cusparse_precond/solver.cpp" in files
     assert "native/cuda/include/phydrax_cuda.h" in files
     assert "tools/metal_ioreport_probe.cpp" in files
     assert "tests/_support/collective_lease_native.cpp" in files
@@ -164,10 +171,43 @@ def test_clang_tidy_flags_real_defect_and_passes_after_fix(tmp_path: Path) -> No
 
 def test_parse_lint_target_refuses_unknown_selector() -> None:
     assert check_cpp._parse_lint_target("meshcore") == "meshcore"
+    assert check_cpp._parse_lint_target("compute") == "compute"
+    assert check_cpp._parse_lint_target("libcint") == "libcint"
     assert check_cpp._parse_lint_target("standalone") == "standalone"
     assert check_cpp._parse_lint_target("all") == "all"
     with pytest.raises(SystemExit):
         check_cpp._parse_lint_target("invalid")
+
+
+def test_lint_diagnostics_fails_closed_for_missing_explicit_targets(
+    tmp_path: Path,
+) -> None:
+    _require_cpp_tool("clang_tidy", "clang-tidy")
+    root = _seed_cpp_repo(tmp_path)
+    with pytest.raises(SystemExit, match="native/compute/CMakeLists.txt"):
+        check_cpp.lint_diagnostics(
+            root,
+            target="compute",
+            build_dir=tmp_path / "build-meshcore",
+            compute_build_dir=tmp_path / "build-compute",
+            libcint_build_dir=tmp_path / "build-libcint",
+            cuda_build_dir=None,
+            paths=(),
+            jobs=1,
+            reconfigure=False,
+        )
+    with pytest.raises(SystemExit, match="native/libcint_ffi/CMakeLists.txt"):
+        check_cpp.lint_diagnostics(
+            root,
+            target="libcint",
+            build_dir=tmp_path / "build-meshcore",
+            compute_build_dir=tmp_path / "build-compute",
+            libcint_build_dir=tmp_path / "build-libcint",
+            cuda_build_dir=None,
+            paths=(),
+            jobs=1,
+            reconfigure=False,
+        )
 
 
 def test_first_party_cpp_tree_is_formatted_and_has_only_named_nolints() -> None:

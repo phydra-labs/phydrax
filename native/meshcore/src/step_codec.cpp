@@ -7,6 +7,8 @@
 #include <unordered_set>
 #include <utility>
 
+#include "phx_geom_base.h"
+
 namespace phx::mc::codec {
 namespace {
 
@@ -1649,7 +1651,7 @@ bool extract_number_value(const StepDocument& doc, const StepValue& val, double&
   return false;
 }
 
-bool extract_bool_enum(const StepDocument& doc, const StepValue& val, uint8_t& out) noexcept {
+bool extract_bool_enum(const StepDocument& doc, const StepValue& val, uint8_t& out) {
   if (val.kind != StepValueKind::kEnum || val.type_name_id == kInvalidIndex) {
     return false;
   }
@@ -1980,6 +1982,178 @@ bool extract_packed_topology(const StepDocument& doc, StepPackedTopology& out,
   }
 
   return true;
+}
+
+int32_t extract_step_cartesian_points(const StepDocument& doc, std::string_view entity_type_name,
+                                      StepBulkPoints& out) {
+  out = StepBulkPoints{};
+  const std::string_view target = entity_type_name.empty() ? "CARTESIAN_POINT" : entity_type_name;
+
+  enum class Mode : uint8_t { kSinglePoint, kPointList3D, kCoordinatesList };
+  Mode mode = Mode::kSinglePoint;
+  if (equals_upper_ascii(target, "CARTESIAN_POINT") || equals_upper_ascii(target, "DIRECTION")) {
+    mode = Mode::kSinglePoint;
+  } else if (equals_upper_ascii(target, "CARTESIAN_POINT_LIST_3D")) {
+    mode = Mode::kPointList3D;
+  } else if (equals_upper_ascii(target, "COORDINATES_LIST")) {
+    mode = Mode::kCoordinatesList;
+  } else {
+    return PHX_MC_INVALID_ARGUMENT;
+  }
+
+  const uint32_t tid = doc.find_type_id(target);
+  if (tid == kInvalidIndex) {
+    return PHX_MC_OK;
+  }
+
+  auto append_triple_list = [&](int64_t entity_id, const StepValue& list_val) -> bool {
+    if (list_val.kind != StepValueKind::kList) return false;
+    for (uint32_t i = 0; i < list_val.child_count; ++i) {
+      const StepValue& row = doc.values[list_val.child_offset + i];
+      if (row.kind != StepValueKind::kList || row.child_count != 3U) return false;
+      double c[3] = {0.0, 0.0, 0.0};
+      Span sp{};
+      for (uint32_t k = 0; k < 3U; ++k) {
+        if (!extract_number_value(doc, doc.values[row.child_offset + k], c[k], sp) ||
+            !std::isfinite(c[k])) {
+          return false;
+        }
+      }
+      out.entity_ids.push_back(entity_id);
+      out.coords.push_back(c[0]);
+      out.coords.push_back(c[1]);
+      out.coords.push_back(c[2]);
+      out.dims.push_back(3U);
+    }
+    return true;
+  };
+
+  for (const StepEntity& e : doc.entities) {
+    if (e.is_complex != 0U || e.part_count != 1U) continue;
+    const StepEntityPart& part = doc.parts[e.part_offset];
+    if (part.type_name_id != tid) continue;
+
+    if (mode == Mode::kSinglePoint) {
+      if (part.arg_count != 2U) return PHX_MC_INVALID_INPUT;
+      const StepValue& coords_val = doc.values[part.arg_offset + 1U];
+      if (coords_val.kind != StepValueKind::kList ||
+          (coords_val.child_count != 2U && coords_val.child_count != 3U)) {
+        return PHX_MC_INVALID_INPUT;
+      }
+      double c[3] = {0.0, 0.0, 0.0};
+      Span sp{};
+      for (uint32_t k = 0; k < coords_val.child_count; ++k) {
+        if (!extract_number_value(doc, doc.values[coords_val.child_offset + k], c[k], sp) ||
+            !std::isfinite(c[k])) {
+          return PHX_MC_INVALID_INPUT;
+        }
+      }
+      out.entity_ids.push_back(e.id);
+      out.coords.push_back(c[0]);
+      out.coords.push_back(c[1]);
+      out.coords.push_back(c[2]);
+      out.dims.push_back(static_cast<uint8_t>(coords_val.child_count));
+    } else if (mode == Mode::kPointList3D) {
+      if (part.arg_count != 2U) return PHX_MC_INVALID_INPUT;
+      if (!append_triple_list(e.id, doc.values[part.arg_offset + 1U])) {
+        return PHX_MC_INVALID_INPUT;
+      }
+    } else {
+      if (part.arg_count != 3U) return PHX_MC_INVALID_INPUT;
+      const StepValue* npts_val = &doc.values[part.arg_offset + 1U];
+      while (npts_val->kind == StepValueKind::kTyped) {
+        npts_val = &doc.values[npts_val->child_offset];
+      }
+      if (npts_val->kind != StepValueKind::kInt || npts_val->int_val < 0) {
+        return PHX_MC_INVALID_INPUT;
+      }
+      const StepValue& list_val = doc.values[part.arg_offset + 2U];
+      if (list_val.kind != StepValueKind::kList ||
+          static_cast<int64_t>(list_val.child_count) != npts_val->int_val) {
+        return PHX_MC_INVALID_INPUT;
+      }
+      if (!append_triple_list(e.id, list_val)) {
+        return PHX_MC_INVALID_INPUT;
+      }
+    }
+  }
+  return PHX_MC_OK;
+}
+
+int32_t extract_step_entity_int_lists(const StepDocument& doc, std::string_view entity_type_name,
+                                      int32_t arg_index, int32_t value_mode,
+                                      StepBulkIntLists& out) {
+  out = StepBulkIntLists{};
+  out.entity_offsets.push_back(0);
+  out.list_offsets.push_back(0);
+  if (entity_type_name.empty() || arg_index < 0 || (value_mode != 0 && value_mode != 1)) {
+    return PHX_MC_INVALID_ARGUMENT;
+  }
+  const uint32_t tid = doc.find_type_id(entity_type_name);
+  if (tid == kInvalidIndex) {
+    return PHX_MC_OK;
+  }
+
+  auto extract_scalar = [&](const StepValue& val, int64_t& dst) noexcept -> bool {
+    const StepValue* cur = &val;
+    if (value_mode == 0) {
+      while (cur->kind == StepValueKind::kTyped) {
+        cur = &doc.values[cur->child_offset];
+      }
+      if (cur->kind != StepValueKind::kInt) return false;
+      dst = cur->int_val;
+      return true;
+    }
+    if (cur->kind != StepValueKind::kRef) return false;
+    dst = cur->int_val;
+    return true;
+  };
+
+  for (const StepEntity& e : doc.entities) {
+    for (uint32_t p = 0; p < e.part_count; ++p) {
+      const StepEntityPart& part = doc.parts[e.part_offset + p];
+      if (part.type_name_id != tid) continue;
+      if (static_cast<uint32_t>(arg_index) >= part.arg_count) {
+        return PHX_MC_INVALID_INPUT;
+      }
+      out.entity_ids.push_back(e.id);
+      const StepValue& arg = doc.values[part.arg_offset + static_cast<uint32_t>(arg_index)];
+      if (arg.kind == StepValueKind::kNull) {
+        // Explicit null ($) yields zero inner lists for this entity.
+      } else if (arg.kind == StepValueKind::kList) {
+        if (arg.child_count > 0U) {
+          const StepValue& first = doc.values[arg.child_offset];
+          if (first.kind == StepValueKind::kList) {
+            for (uint32_t sub_i = 0; sub_i < arg.child_count; ++sub_i) {
+              const StepValue& sub = doc.values[arg.child_offset + sub_i];
+              if (sub.kind != StepValueKind::kList) return PHX_MC_INVALID_INPUT;
+              for (uint32_t k = 0; k < sub.child_count; ++k) {
+                int64_t v = 0;
+                if (!extract_scalar(doc.values[sub.child_offset + k], v)) {
+                  return PHX_MC_INVALID_INPUT;
+                }
+                out.values.push_back(v);
+              }
+              out.list_offsets.push_back(static_cast<int64_t>(out.values.size()));
+            }
+          } else {
+            for (uint32_t k = 0; k < arg.child_count; ++k) {
+              int64_t v = 0;
+              if (!extract_scalar(doc.values[arg.child_offset + k], v)) {
+                return PHX_MC_INVALID_INPUT;
+              }
+              out.values.push_back(v);
+            }
+            out.list_offsets.push_back(static_cast<int64_t>(out.values.size()));
+          }
+        }
+      } else {
+        return PHX_MC_INVALID_INPUT;
+      }
+      out.entity_offsets.push_back(static_cast<int64_t>(out.list_offsets.size()) - 1);
+    }
+  }
+  return PHX_MC_OK;
 }
 
 }  // namespace phx::mc::codec

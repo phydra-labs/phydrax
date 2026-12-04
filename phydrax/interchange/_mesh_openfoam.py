@@ -32,6 +32,7 @@ from jax.typing import ArrayLike
 
 from .._external_resource import content_source_identity
 from .._fingerprint import array_tree_fingerprint, canonical_fingerprint
+from .._meshcore import _codecs as _native_codecs
 from .._physical import SpatialCoordinateContract
 from .._publication import publish_resource_set
 from .._resource_set import (
@@ -478,9 +479,30 @@ def _read_binary_typed_list(
     return arr, close_pos + 1
 
 
+def _raise_of_native_error(
+    error_kind: _native_codecs.MeshIoErrorKind, message: str
+) -> None:
+    if error_kind is _native_codecs.MeshIoErrorKind.NONE:
+        return
+    if error_kind is _native_codecs.MeshIoErrorKind.INVALID_FORMAT:
+        raise ValueError(message or "Unsupported OpenFOAM format.")
+    if error_kind is _native_codecs.MeshIoErrorKind.LIMIT:
+        raise ResourceSetReadError("limit", message or "OpenFOAM count out of bounds.")
+    raise ResourceSetReadError("malformed", message or "Malformed OpenFOAM file.")
+
+
+def _of_format_from_code(format_kind: int) -> OpenFoamFormat:
+    return "binary" if format_kind == 1 else "ascii"
+
+
 def _parse_points(
     data: bytes, policy: OpenFoamInteropPolicy
 ) -> tuple[np.ndarray, OpenFoamFormat]:
+    native = _native_codecs.openfoam_parse_points(data, policy.maximum_vertices)
+    if native is not None:
+        _raise_of_native_error(native.error_kind, native.error_message)
+        return native.points, _of_format_from_code(native.format_kind)
+
     header, pos = _parse_foam_header(data)
     fmt = parse(header.get("format", "ascii"), OpenFoamFormat, "format")
     if fmt == "binary":
@@ -520,6 +542,13 @@ def _parse_points(
 def _parse_label_list(
     data: bytes, max_count: int, *, allow_empty: bool = False
 ) -> tuple[np.ndarray, OpenFoamFormat]:
+    native = _native_codecs.openfoam_parse_label_list(
+        data, max_count, allow_empty=allow_empty
+    )
+    if native is not None:
+        _raise_of_native_error(native.error_kind, native.error_message)
+        return native.labels, _of_format_from_code(native.format_kind)
+
     header, pos = _parse_foam_header(data)
     fmt = parse(header.get("format", "ascii"), OpenFoamFormat, "format")
     if fmt == "binary":
@@ -546,6 +575,16 @@ def _parse_label_list(
 def _parse_faces(
     data: bytes, policy: OpenFoamInteropPolicy
 ) -> tuple[list[np.ndarray], OpenFoamFormat]:
+    native = _native_codecs.openfoam_parse_faces(data, policy.maximum_faces)
+    if native is not None:
+        _raise_of_native_error(native.error_kind, native.error_message)
+        offsets = native.face_offsets.tolist()
+        verts = native.face_vertices
+        faces_native = [
+            verts[offsets[i] : offsets[i + 1]] for i in range(len(offsets) - 1)
+        ]
+        return faces_native, _of_format_from_code(native.format_kind)
+
     header, pos = _parse_foam_header(data)
     fmt = parse(header.get("format", "ascii"), OpenFoamFormat, "format")
     if fmt == "binary":
@@ -652,6 +691,21 @@ def _parse_named_dict_list(text: str) -> list[tuple[str, dict[str, str]]]:
 
 
 def _parse_boundary(data: bytes) -> list[OpenFoamBoundaryPatch]:
+    native = _native_codecs.openfoam_parse_boundary(data)
+    if native is not None:
+        _raise_of_native_error(native.error_kind, native.error_message)
+        return [
+            OpenFoamBoundaryPatch(
+                patch.name,
+                patch.patch_type,
+                patch.n_faces,
+                patch.start_face,
+                neighbour_patch=patch.neighbour_patch,
+                extra_entries=patch.extra_entries,
+            )
+            for patch in native.patches
+        ]
+
     _, pos = _parse_foam_header(data)
     text = _strip_ascii_comments(data[pos:].decode("utf-8", errors="strict"))
     entries = _parse_named_dict_list(text)
@@ -1104,15 +1158,37 @@ def _build_openfoam_organization(
     f_off = np.asarray(conn.face_vertex_offsets, dtype=np.int64)
     f_val = np.asarray(conn.face_vertex_values, dtype=np.int32)
     f_gids = np.asarray(conn.face_global_ids, dtype=np.int64)
-    key_to_fgid = {
-        _canonical_face_cycle_key(f_val[int(f_off[r]) : int(f_off[r + 1])]): int(
-            f_gids[r]
-        )
-        for r in range(conn.face_count)
-    }
-    of_face_to_fgid = np.asarray(
-        [key_to_fgid[_canonical_face_cycle_key(loop)] for loop in faces], dtype=np.int64
+    q_off = np.empty((len(faces) + 1,), dtype=np.int64)
+    q_off[0] = 0
+    q_pos = 0
+    for idx, loop in enumerate(faces):
+        q_pos += loop.size
+        q_off[idx + 1] = q_pos
+    q_verts = (
+        np.concatenate(faces).astype(np.int32, copy=False)
+        if q_pos > 0
+        else np.empty((0,), dtype=np.int32)
     )
+    native_match = _native_codecs.facet_lookup_match(
+        1, f_off, f_val, f_gids, q_off, q_verts, not_found_id=-1
+    )
+    if native_match is not None:
+        of_face_to_fgid = native_match[0]
+        if np.any(of_face_to_fgid < 0):
+            raise ResourceSetReadError(
+                "malformed", "OpenFOAM face could not be matched to mesh topology."
+            )
+    else:
+        key_to_fgid = {
+            _canonical_face_cycle_key(f_val[int(f_off[r]) : int(f_off[r + 1])]): int(
+                f_gids[r]
+            )
+            for r in range(conn.face_count)
+        }
+        of_face_to_fgid = np.asarray(
+            [key_to_fgid[_canonical_face_cycle_key(loop)] for loop in faces],
+            dtype=np.int64,
+        )
     patches_list = [
         MeshPatch(
             bp.name,
@@ -1298,6 +1374,9 @@ def _encode_of_points(points: np.ndarray, fmt: OpenFoamFormat) -> bytes:
             + np.ascontiguousarray(points, dtype="<f8").tobytes()
             + b")\n"
         )
+    native_body = _native_codecs.openfoam_encode_ascii_points(points)
+    if native_body is not None:
+        return hdr + native_body
     lines = [f"{n}", "("]
     for row in points:
         lines.append(f"({row[0]:.17g} {row[1]:.17g} {row[2]:.17g})")
@@ -1312,6 +1391,9 @@ def _encode_of_label_list(
     arr = np.ascontiguousarray(values, dtype="<i4")
     if fmt == "binary":
         return hdr + f"{arr.size}\n(".encode("ascii") + arr.tobytes() + b")\n"
+    native_body = _native_codecs.openfoam_encode_ascii_labels(arr)
+    if native_body is not None:
+        return hdr + native_body
     lines = [f"{arr.size}", "("]
     lines.extend(str(int(v)) for v in arr.tolist())
     lines.append(")\n")
@@ -1336,6 +1418,18 @@ def _encode_of_faces(faces: Sequence[np.ndarray], fmt: OpenFoamFormat) -> bytes:
             + verts.tobytes()
             + b")\n"
         )
+    if _native_codecs.mesh_io_available("phx_mc_of_encode_ascii_faces"):
+        counts_i64 = np.asarray([f.size for f in faces], dtype=np.int64)
+        off_i64 = np.zeros((counts_i64.size + 1,), dtype=np.int64)
+        np.cumsum(counts_i64, out=off_i64[1:])
+        verts_i32 = (
+            np.concatenate(faces).astype(np.int32, copy=False)
+            if faces
+            else np.empty((0,), dtype=np.int32)
+        )
+        native_body = _native_codecs.openfoam_encode_ascii_faces(off_i64, verts_i32)
+        if native_body is not None:
+            return hdr + native_body
     lines = [f"{len(faces)}", "("]
     for loop in faces:
         verts_s = " ".join(str(int(v)) for v in loop.tolist())
@@ -1462,6 +1556,51 @@ def _cell_signed_volume6(loops: Sequence[np.ndarray], points: np.ndarray) -> flo
     return vol6
 
 
+def _orient_cell_entries_outward(
+    cell_entries: list[tuple[int, list[np.ndarray]]], points: np.ndarray
+) -> list[tuple[int, list[np.ndarray]]]:
+    n_cells = len(cell_entries)
+    if n_cells == 0:
+        return cell_entries
+    if (
+        points.ndim == 2
+        and points.shape[1] == 3
+        and _native_codecs.mesh_io_available("phx_mc_polyhedra_signed_volumes6")
+    ):
+        cfo = np.empty((n_cells + 1,), dtype=np.int64)
+        cfo[0] = 0
+        flat_loops: list[np.ndarray] = []
+        for ci, (_, loops) in enumerate(cell_entries):
+            flat_loops.extend(loops)
+            cfo[ci + 1] = len(flat_loops)
+        fvo = np.empty((len(flat_loops) + 1,), dtype=np.int64)
+        fvo[0] = 0
+        pos = 0
+        for fi, lp in enumerate(flat_loops):
+            pos += lp.size
+            fvo[fi + 1] = pos
+        fv = (
+            np.concatenate(flat_loops).astype(np.int32, copy=False)
+            if pos > 0
+            else np.empty((0,), dtype=np.int32)
+        )
+        vols6 = _native_codecs.polyhedra_signed_volumes6(points, cfo, fvo, fv)
+        if vols6 is not None:
+            return [
+                (gid, [lp[::-1] for lp in loops] if vols6[ci] < 0.0 else loops)
+                for ci, (gid, loops) in enumerate(cell_entries)
+            ]
+    return [
+        (
+            gid,
+            [lp[::-1] for lp in loops]
+            if _cell_signed_volume6(loops, points) < 0.0
+            else loops,
+        )
+        for gid, loops in cell_entries
+    ]
+
+
 def _collect_outward_cell_loops(
     mesh: CellMesh, points: np.ndarray
 ) -> list[tuple[int, list[np.ndarray]]]:
@@ -1480,10 +1619,8 @@ def _collect_outward_cell_loops(
                 fi = int(cf_val[pos])
                 loop = f_val[int(f_off[fi]) : int(f_off[fi + 1])]
                 loops.append(loop if cf_sgn[pos] > 0.0 else loop[::-1])
-            if _cell_signed_volume6(loops, points) < 0.0:
-                loops = [lp[::-1] for lp in loops]
             cell_entries.append((int(c_gids[crow]), loops))
-        return cell_entries
+        return _orient_cell_entries_outward(cell_entries, points)
 
     for block in mesh.blocks:
         family = _QUALIFIED_3D_FAMILY.get(block.cell_kind, block.cell_kind)
@@ -1499,10 +1636,8 @@ def _collect_outward_cell_loops(
                 np.asarray([verts[row, loc] for loc in route], dtype=np.int32)
                 for route in routes
             ]
-            if _cell_signed_volume6(loops, points) < 0.0:
-                loops = [lp[::-1] for lp in loops]
             cell_entries.append((int(bgids[row]), loops))
-    return cell_entries
+    return _orient_cell_entries_outward(cell_entries, points)
 
 
 def _extract_outward_3d_faces(

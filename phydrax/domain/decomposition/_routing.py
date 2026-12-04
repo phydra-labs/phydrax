@@ -9,8 +9,13 @@ from typing import Any
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jax import Array
 
+from ..._compute._coloring import (
+    color_hypergraph_natural,
+    coloring_compute_available,
+)
 from ..._strict import StrictModule
 from ..._trainable import NonTrainableState
 from ...typing import checked
@@ -52,6 +57,38 @@ def _greedy_colors(
     conflicts: dict[str, set[str]],
     /,
 ) -> tuple[tuple[str, ...], ...]:
+    num_patches = len(patch_ids)
+    if num_patches == 0:
+        return ()
+    if coloring_compute_available():
+        index_by_id = {patch_id: idx for idx, patch_id in enumerate(patch_ids)}
+        item_edges: list[list[int]] = [[] for _ in range(num_patches)]
+        edge_count = 0
+        for idx, patch_id in enumerate(patch_ids):
+            for neighbor in conflicts[patch_id]:
+                nb_idx = index_by_id.get(neighbor)
+                if nb_idx is not None and nb_idx < idx:
+                    item_edges[nb_idx].append(edge_count)
+                    item_edges[idx].append(edge_count)
+                    edge_count += 1
+        offsets = np.empty((num_patches + 1,), dtype=np.int64)
+        offsets[0] = 0
+        flat_edges: list[int] = []
+        for idx, edges in enumerate(item_edges):
+            flat_edges.extend(edges)
+            offsets[idx + 1] = len(flat_edges)
+        colors, num_colors = color_hypergraph_natural(
+            num_patches,
+            edge_count,
+            offsets,
+            np.asarray(flat_edges, dtype=np.int32),
+            max_colors=-1,
+        )
+        groups: list[list[str]] = [[] for _ in range(num_colors)]
+        for patch_id, color in zip(patch_ids, colors.tolist(), strict=True):
+            groups[color].append(patch_id)
+        return tuple(tuple(group) for group in groups)
+
     assigned: dict[str, int] = {}
     for patch_id in patch_ids:
         unavailable = {

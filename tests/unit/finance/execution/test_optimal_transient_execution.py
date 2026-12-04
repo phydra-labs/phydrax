@@ -13,6 +13,7 @@ import numpy as np
 import pytest
 from jax import Array
 
+from phydrax.backends import clarabel_availability
 from phydrax.control.games._information import GaussianBelief
 from phydrax.control.stochastic._belief_lqg import CentralizedLQGStatus
 from phydrax.dynamics import DiscreteStepContext, TimeGrid
@@ -206,6 +207,23 @@ def test_obizhaeva_wang_exact_analytic_discrete_optimum() -> None:
         atol=1.0e-11,
     )
 
+
+def test_obizhaeva_wang_exact_analytic_discrete_optimum_clarabel_parity() -> None:
+    availability = clarabel_availability()
+    if not availability.available:
+        pytest.skip(availability.reason)
+    num_steps = 10
+    dt = 0.2
+    depth = 2.5
+    resilience = 1.4
+    initial_inventory = 12.0
+    grid = TimeGrid(
+        jnp.arange(num_steps + 1, dtype=jnp.float64) * dt,
+        time_id="ow-uniform",
+    )
+    exact_schedule, exact_cost = _analytic_obizhaeva_wang_schedule(
+        initial_inventory, num_steps, dt, depth, resilience
+    )
     scalar_prop = TransientPropagatorModel(
         jnp.asarray([1.0 / depth], dtype=jnp.float64),
         jnp.asarray([resilience], dtype=jnp.float64),
@@ -227,6 +245,9 @@ def test_obizhaeva_wang_exact_analytic_discrete_optimum() -> None:
         exact_schedule,
         rtol=0.0,
         atol=1.0e-7,
+    )
+    np.testing.assert_allclose(
+        float(scalar_result.total_expected_cost), exact_cost, rtol=0.0, atol=1.0e-9
     )
 
 
@@ -520,6 +541,9 @@ def test_multi_asset_cross_impact_bounds_hedging_and_target_tracking() -> None:
 
 
 def test_power_cone_three_halves_temporary_impact_beats_twap() -> None:
+    availability = clarabel_availability()
+    if not availability.available:
+        pytest.skip(availability.reason)
     num_steps = 8
     grid = TimeGrid(
         jnp.linspace(0.0, 2.0, num_steps + 1, dtype=jnp.float64),

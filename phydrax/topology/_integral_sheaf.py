@@ -357,17 +357,11 @@ def _compile_system(
 def _dense_apply(
     matrix: np.ndarray, vector: tuple[int, ...], work: _IntegerWork, /
 ) -> tuple[int, ...]:
-    rows, columns = matrix.shape
-    work.charge(rows * (1 + 2 * columns))
-    result: list[int] = []
-    for row in range(rows):
-        total = 0
-        for column, value in enumerate(vector):
-            if value:
-                term = work.product(int(matrix[row, column]), value)
-                total = work.integer(total + term)
-        result.append(total)
-    return tuple(result)
+    column = np.empty((len(vector), 1), dtype=object)
+    for index, value in enumerate(vector):
+        column[index, 0] = value
+    result = work.matmul(matrix, column)
+    return tuple(int(result[row, 0]) for row in range(matrix.shape[0]))
 
 
 def _generators(

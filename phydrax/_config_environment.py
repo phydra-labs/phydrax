@@ -38,6 +38,8 @@ INITIALIZATION_TIMEOUT_SECONDS: Final = "PHYDRAX_INITIALIZATION_TIMEOUT_SECONDS"
 LIBRARY_ENVIRONMENT: Final[Mapping[LibrarySetting, str]] = MappingProxyType(
     {
         "meshcore": "PHYDRAX_MESHCORE_LIBRARY",
+        "compute": "PHYDRAX_COMPUTE_LIBRARY",
+        "libcint": "PHYDRAX_LIBCINT_LIBRARY",
         "cuda_cudss": "PHYDRAX_CUDA_CUDSS_LIBRARY",
         "cuda_amgx": "PHYDRAX_CUDA_AMGX_LIBRARY",
         "cuda_quda": "PHYDRAX_CUDA_QUDA_LIBRARY",
@@ -49,6 +51,7 @@ LIBRARY_ENVIRONMENT: Final[Mapping[LibrarySetting, str]] = MappingProxyType(
         "cuda_cudss_mgmn": "PHYDRAX_CUDA_CUDSS_MGMN_LIBRARY",
         "cuda_graph_pipeline": "PHYDRAX_CUDA_GRAPH_PIPELINE_LIBRARY",
         "cuda_ray_trace": "PHYDRAX_CUDA_RAY_TRACE_LIBRARY",
+        "cuda_cusparse_precond": "PHYDRAX_CUDA_CUSPARSE_PRECOND_LIBRARY",
     }
 )
 _CLUSTER_SIZE_ENVIRONMENTS: Final = (

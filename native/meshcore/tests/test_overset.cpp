@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "check.hpp"
+#include "phx_mesh_wave2.h"
 #include "phydrax_meshcore.h"
 
 namespace {
@@ -607,6 +608,224 @@ void test_bystander_outside_cell_does_not_poison_closed_star() {
   PHX_CHECK(a.part_of_cell(r.donor_cell[0]) == 1);
 }
 
+void test_overset_2d_quad_and_triangle_parts() {
+  // Part 0: 4x4 background quad grid on [-2, 2]^2
+  // Part 1: inner collar ring [r=0.5..1.2] around square hole [-0.5, 0.5]^2 with 4 quads
+  //         inner boundary = wall (role 1), outer boundary = receptor (role 2)
+  std::vector<double> x;
+  std::vector<int32_t> cells;
+  std::vector<int64_t> cids;
+  std::vector<uint8_t> excl;
+  std::vector<int32_t> edges;
+  std::vector<uint8_t> eroles;
+  std::vector<int64_t> voff{0}, coff{0}, eoff{0};
+
+  // Part 0: 8x8 quads on [-2, 2]^2 (spacing 0.5 -> active donor ring outside [-1, 1]^2)
+  const int n = 8;
+  for (int j = 0; j <= n; ++j) {
+    for (int i = 0; i <= n; ++i) {
+      x.push_back(-2.0 + 4.0 * i / n);
+      x.push_back(-2.0 + 4.0 * j / n);
+    }
+  }
+  for (int j = 0; j < n; ++j) {
+    for (int i = 0; i < n; ++i) {
+      const int v0 = j * (n + 1) + i;
+      cells.insert(cells.end(), {v0, v0 + 1, v0 + n + 2, v0 + n + 1});
+      cids.push_back(static_cast<int64_t>(j * n + i));
+      excl.push_back(0);
+    }
+  }
+  voff.push_back(static_cast<int64_t>(x.size() / 2));
+  coff.push_back(static_cast<int64_t>(cells.size() / 4));
+  eoff.push_back(0);
+
+  // Part 1: 4 quads framing square hole [-0.5, 0.5]^2 to outer [-1.75, 1.75]^2
+  // (Part 0 cells inside [-1, 1]^2 are hole, cells in [-1.5, 1.5]^2 are fringe,
+  // and cells outside [-1.5, 1.5]^2 are active donors.)
+  const int32_t base = static_cast<int32_t>(voff.back());
+  const double inner[4][2] = {{-0.5, -0.5}, {0.5, -0.5}, {0.5, 0.5}, {-0.5, 0.5}};
+  const double outer[4][2] = {{-1.75, -1.75}, {1.75, -1.75}, {1.75, 1.75}, {-1.75, 1.75}};
+  for (int k = 0; k < 4; ++k) {
+    x.push_back(inner[k][0]);
+    x.push_back(inner[k][1]);
+  }
+  for (int k = 0; k < 4; ++k) {
+    x.push_back(outer[k][0]);
+    x.push_back(outer[k][1]);
+  }
+  for (int k = 0; k < 4; ++k) {
+    const int kn = (k + 1) % 4;
+    // CCW quad from inner edge to outer edge: outer[k], outer[kn], inner[kn], inner[k]
+    cells.insert(cells.end(), {base + 4 + k, base + 4 + kn, base + kn, base + k});
+    cids.push_back(k);
+    excl.push_back(0);
+    edges.insert(edges.end(), {base + k, base + kn});
+    eroles.push_back(1);  // wall
+    edges.insert(edges.end(), {base + 4 + k, base + 4 + kn});
+    eroles.push_back(2);  // receptor boundary
+  }
+  voff.push_back(static_cast<int64_t>(x.size() / 2));
+  coff.push_back(static_cast<int64_t>(cells.size() / 4));
+  eoff.push_back(static_cast<int64_t>(edges.size() / 2));
+
+  const int32_t prios[2] = {0, 1};
+  const int32_t ranks[2] = {0, 1};
+  const int64_t nv = voff.back();
+  const int64_t nc = coff.back();
+
+  std::vector<int8_t> vstat(static_cast<std::size_t>(nv), 0);
+  std::vector<int32_t> flayer(static_cast<std::size_t>(nv), 0);
+  std::vector<uint8_t> wcont(static_cast<std::size_t>(nv), 0);
+  std::vector<uint8_t> pconf(static_cast<std::size_t>(nv), 0);
+  std::vector<int8_t> cstat(static_cast<std::size_t>(nc), 0);
+  std::vector<uint8_t> amb(static_cast<std::size_t>(nc), 0);
+  std::vector<int32_t> dstat(static_cast<std::size_t>(nv), 0);
+  std::vector<int64_t> dcell(static_cast<std::size_t>(nv), -1);
+  std::vector<double> dref(static_cast<std::size_t>(nv * 2), 0.0);
+  std::vector<double> dres(static_cast<std::size_t>(nv), 0.0);
+  std::vector<double> dmeas(static_cast<std::size_t>(nv), 0.0);
+  std::vector<int32_t> cparts(static_cast<std::size_t>(nv), 0);
+  std::vector<double> stats(16, 0.0);
+
+  const phx_mc_overset_2d_parts parts{2,
+                                      voff.data(),
+                                      x.data(),
+                                      coff.data(),
+                                      cells.data(),
+                                      cids.data(),
+                                      excl.data(),
+                                      eoff.data(),
+                                      edges.data(),
+                                      eroles.data(),
+                                      prios,
+                                      ranks,
+                                      1,
+                                      0,
+                                      0,
+                                      1};
+  const phx_mc_overset_2d_result res{vstat.data(), flayer.data(), wcont.data(), pconf.data(),
+                                     cstat.data(), amb.data(),    dstat.data(), dcell.data(),
+                                     dref.data(),  dres.data(),   dmeas.data(), cparts.data(),
+                                     stats.data()};
+  PHX_CHECK(phx_mc_overset_assemble_2d(&parts, &res) == PHX_MC_OK);
+  // Center background vertex (0, 0) is inside the wall -> blanked (status 2)!
+  const int center_v = (n / 2) * (n + 1) + (n / 2);
+  PHX_CHECK(vstat[static_cast<std::size_t>(center_v)] == 2);
+  // Outer collar receptor vertices (base+4..base+7) must find certified donors in Part 0!
+  for (int k = 0; k < 4; ++k) {
+    const std::size_t v = static_cast<std::size_t>(base + 4 + k);
+    PHX_CHECK(vstat[v] == 1);
+    PHX_CHECK(dstat[v] == 0);
+    PHX_CHECK(dcell[v] >= 0 && dcell[v] < coff[1]);
+  }
+}
+
+void test_overset_polyhedral_parts() {
+  // Two overlapping polyhedral cube parts:
+  // Part 0: single cube [0, 2]^3 (6 quad faces, all outward)
+  // Part 1: single cube [0.5, 1.5]^3 (6 quad faces, face 0 marked receptor boundary role 2)
+  std::vector<double> x = {
+      // Part 0: [0, 2]^3
+      0,
+      0,
+      0,
+      2,
+      0,
+      0,
+      2,
+      2,
+      0,
+      0,
+      2,
+      0,
+      0,
+      0,
+      2,
+      2,
+      0,
+      2,
+      2,
+      2,
+      2,
+      0,
+      2,
+      2,
+      // Part 1: [0.5, 1.5]^3
+      0.5,
+      0.5,
+      0.5,
+      1.5,
+      0.5,
+      0.5,
+      1.5,
+      1.5,
+      0.5,
+      0.5,
+      1.5,
+      0.5,
+      0.5,
+      0.5,
+      1.5,
+      1.5,
+      0.5,
+      1.5,
+      1.5,
+      1.5,
+      1.5,
+      0.5,
+      1.5,
+      1.5,
+  };
+  const int64_t voff[3] = {0, 8, 16};
+  const int64_t coff[3] = {0, 1, 2};
+  const int64_t cids[2] = {0, 0};
+  const uint8_t excl[2] = {0, 0};
+  const int64_t cfoff[3] = {0, 6, 12};
+  const int32_t cfaces[12] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
+  const uint8_t corient[12] = {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+  const int64_t fvoff[13] = {0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48};
+  const int32_t fverts[48] = {
+      0, 3,  2,  1, 4,  5,  6,  7,  0, 1, 5,  4,  2,  3,  7,  6,  0, 4,  7,  3,  1, 2,  6,  5,
+      8, 11, 10, 9, 12, 13, 14, 15, 8, 9, 13, 12, 10, 11, 15, 14, 8, 12, 15, 11, 9, 10, 14, 13,
+  };
+  const int64_t ext_off[3] = {0, 0, 6};
+  const int32_t ext_idx[6] = {6, 7, 8, 9, 10, 11};
+  const uint8_t ext_roles[6] = {2, 2, 2, 2, 2, 2};
+  const int32_t prios[2] = {0, 1};
+  const int32_t ranks[2] = {0, 1};
+
+  std::vector<int8_t> vstat(16, 0);
+  std::vector<int32_t> flayer(16, 0);
+  std::vector<uint8_t> wcont(16, 0);
+  std::vector<uint8_t> pconf(16, 0);
+  std::vector<int8_t> cstat(2, 0);
+  std::vector<uint8_t> amb(2, 0);
+  std::vector<int32_t> dstat(16, 0);
+  std::vector<int64_t> dcell(16, -1);
+  std::vector<double> dref(48, 0.0);
+  std::vector<double> dres(16, 0.0);
+  std::vector<double> dmeas(16, 0.0);
+  std::vector<int32_t> cparts(16, 0);
+  std::vector<double> stats(16, 0.0);
+
+  const phx_mc_overset_poly_parts parts{
+      2,      voff,    x.data(), coff,      cids,  excl,  cfoff, cfaces, corient, 12, fvoff,
+      fverts, ext_off, ext_idx,  ext_roles, prios, ranks, 1,     0,      0,       1};
+  const phx_mc_overset_poly_result res{vstat.data(), flayer.data(), wcont.data(), pconf.data(),
+                                       cstat.data(), amb.data(),    dstat.data(), dcell.data(),
+                                       dref.data(),  dres.data(),   dmeas.data(), cparts.data(),
+                                       stats.data()};
+  PHX_CHECK(phx_mc_overset_assemble_polyhedral(&parts, &res) == PHX_MC_OK);
+  // All 8 vertices of Part 1 are receptor boundary vertices contained in Part 0 cell 0!
+  for (int v = 8; v < 16; ++v) {
+    PHX_CHECK(vstat[static_cast<std::size_t>(v)] == 1);
+    PHX_CHECK(dstat[static_cast<std::size_t>(v)] == 0);
+    PHX_CHECK(dcell[static_cast<std::size_t>(v)] == 0);
+    PHX_CHECK(std::fabs(dmeas[static_cast<std::size_t>(v)] - 8.0) < 1e-12);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -617,5 +836,7 @@ int main() {
   test_orphans_are_reported();
   test_invalid_arguments();
   test_bystander_outside_cell_does_not_poison_closed_star();
+  test_overset_2d_quad_and_triangle_parts();
+  test_overset_polyhedral_parts();
   return phx::mc::test::finish("test_overset");
 }

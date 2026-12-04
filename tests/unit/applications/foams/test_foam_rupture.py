@@ -189,6 +189,21 @@ def test_burst_at_exact_threshold_is_deterministic() -> None:
 def test_failed_candidate_validation_rolls_back_rim_and_surface() -> None:
     topology, state, thickness, pair_slots = _problem()
     evidence = _film_evidence(thickness, pair_slots)
+    # Collapse one surviving outer-shell edge so candidate validation rejects the
+    # post-burst surface as geometrically degenerate and must roll back cleanly.
+    labels = topology.host_face_labels()
+    outer_faces = np.flatnonzero(np.any(labels == 0, axis=1))
+    outer_tri = topology.host_faces()[int(outer_faces[0])]
+    positions = np.asarray(state.positions, dtype=np.float64).copy()
+    positions[int(outer_tri[1])] = positions[int(outer_tri[0])]
+    degenerate_state = MultiRegionSurfaceState(
+        topology,
+        jnp.asarray(positions, dtype=jnp.float64),
+        sheet_fields=state.sheet_fields,
+        region_fields=state.region_fields,
+        sheet_field_names=state.sheet_field_names,
+        region_field_names=state.region_field_names,
+    )
     restrictive = SurfaceEventPolicy(
         validation=MultiRegionSurfaceValidationPolicy(profile="manifold_two_region")
     )
@@ -196,7 +211,7 @@ def test_failed_candidate_validation_rolls_back_rim_and_surface() -> None:
     result = apply_foam_rupture(
         FoamRupturePlan(1.0e-7),
         topology,
-        state,
+        degenerate_state,
         thickness,
         FilmStepStatus.ACCEPTED,
         evidence,
@@ -207,6 +222,6 @@ def test_failed_candidate_validation_rolls_back_rim_and_surface() -> None:
 
     assert int(result.evidence.status) == FoamRuptureStatus.TRANSACTION_ROLLED_BACK
     assert result.topology is topology
-    assert result.state is state
+    assert result.state is degenerate_state
     assert float(result.unresolved_rim_content) == 7.0e-9
     assert float(result.evidence.unresolved_rim_added) == 0.0

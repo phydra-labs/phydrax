@@ -54,6 +54,11 @@ from ..._admissibility import (
     SwitchDeclaration,
     ValidityReport,
 )
+from ..._compute._coloring import (
+    color_hypergraph_natural,
+    coloring_compute_available,
+    hex_checkerboard_parity,
+)
 from ..._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from ..._numerics._checkpointed_scan import checkpointed_scan, CheckpointedScanMode
 from ..._strict import StrictModule
@@ -271,6 +276,33 @@ def _greedy_element_color_partitions(
         np.add.at(counts, elements.reshape((-1,)), 1.0)
         return (), overflow, counts
 
+    if coloring_compute_available():
+        elem_c = np.ascontiguousarray(elements, dtype=np.int32)
+        arity = elem_c.shape[1]
+        offsets = np.arange(0, elem_count * arity + 1, arity, dtype=np.int64)
+        colors, num_colors = color_hypergraph_natural(
+            elem_count,
+            vertex_count,
+            offsets,
+            elem_c.reshape((-1,)),
+            max_colors=max_color_partitions,
+        )
+        buckets_native: list[list[int]] = [[] for _ in range(num_colors)]
+        overflow_native: list[int] = []
+        for elem_idx, color in enumerate(colors.tolist()):
+            if color >= 0:
+                buckets_native[color].append(elem_idx)
+            else:
+                overflow_native.append(elem_idx)
+        partitions = tuple(
+            np.asarray(bucket, dtype=np.int32) for bucket in buckets_native if bucket
+        )
+        overflow = np.asarray(overflow_native, dtype=np.int32)
+        overflow_counts = np.zeros((vertex_count,), dtype=np.float64)
+        if overflow.size > 0:
+            np.add.at(overflow_counts, elements[overflow].reshape((-1,)), 1.0)
+        return partitions, overflow, overflow_counts
+
     vertex_colors: list[set[int]] = [set() for _ in range(vertex_count)]
     buckets: list[list[int]] = [[] for _ in range(max_color_partitions)]
     overflow_list: list[int] = []
@@ -298,6 +330,8 @@ def _greedy_element_color_partitions(
 
 def _infer_hex_checkerboard_parity(hexahedra: np.ndarray, /) -> np.ndarray:
     """Two-color face-adjacent hexahedra so 5-tet face diagonals conform."""
+    if coloring_compute_available():
+        return hex_checkerboard_parity(np.asarray(hexahedra, dtype=np.int32))
     hex_count = hexahedra.shape[0]
     local_faces = (
         (0, 1, 2, 3),

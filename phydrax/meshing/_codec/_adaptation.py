@@ -35,8 +35,6 @@ def mixed_adaptation_policy_recipe(policy: Any, /) -> MixedAdaptationPolicyArchi
         value is not None
         for value in (
             policy.device_policy,
-            policy.provider,
-            policy.provider_options,
             policy.distribution,
             policy.partition_policy,
         )

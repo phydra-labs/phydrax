@@ -2,6 +2,8 @@
 *.csv
 *.txt
 !native/meshcore/**/CMakeLists.txt
+!native/compute/**/CMakeLists.txt
+!native/libcint_ffi/**/CMakeLists.txt
 !native/cuda/**/CMakeLists.txt
 !native/metal/**/CMakeLists.txt
 !native/cuest_runtime/**/CMakeLists.txt
@@ -33,6 +35,7 @@ scratch.py
 *.tfevents*
 dist/
 build/
+.build/
 site/
 _gitignore/
 benchmarks/*
@@ -45,6 +48,7 @@ benchmarks/*
 # DGX Spark ARM companion and single-GB10 scientific qualification.
 !benchmarks/spark_qualification.json
 !benchmarks/spark_wave_pipeline_qualification.json
+!benchmarks/spark_native_acceleration_qualification.json
 # Single-B300 CUDA artifacts, scientific qualification, and recovery evidence.
 !benchmarks/b300_qualification.json
 # Explicit CUDA-library drivers and observed A40 qualification evidence.
@@ -216,6 +220,11 @@ benchmarks/*
 !benchmarks/finance_options_desk_pipeline.py
 !benchmarks/finance_crb_crowding_retis.py
 !benchmarks/finance_high_dim_exotics.py
+# Native C++ compute, TDA, NUFFT, and ML tree scaling benchmark drivers.
+!benchmarks/sparse_cpu_scaling.py
+!benchmarks/topology_persistence_scaling.py
+!benchmarks/nufft_scaling.py
+!benchmarks/ml_tree_scaling.py
 benchmarks/advanced_solvers/**/__pycache__/
 benchmarks/advanced_solvers/**/*.pyc
 !tests/fixtures/flexodeal_0698e3d/qp_data.backup.qp.csv

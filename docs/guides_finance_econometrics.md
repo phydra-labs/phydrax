@@ -15,6 +15,7 @@ Feature/label construction uses `FeatureDefinition`, `LabelDefinition`, `Feature
 - `fit_koopman_slow_modes` (VAMP/EDMD/kinetic models), `fit_weak_sindy_financial_dynamics`, `estimate_hayashi_yoshida_covariance`, `estimate_realized_kernel`, and `estimate_nonuniform_cross_spectrum` address nonlinear slow manifolds and asynchronous sampling.
 - `prepare_covariance`, `fit_covariance`, `fit_factor_model`, `clean_covariance_rmt`, `clean_covariance_rie` (Ledoit–Wolf nonlinear RIE shrinkage), `fit_precision_graph` (`GraphicalLasso`), `RiemannianCovarianceTracker` (`BuresWassersteinSPDManifold` / `GrassmannManifold`), `evaluate_correlation_vineyard`, `evaluate_zigzag_regimes`, `DiscreteContagionGraph`, and `fit_market_process_tensor` (candidate MPO non-Markovian memory) provide geometric, topological, and graphical estimation.
 - `discover_financial_causal_graph`, `falsify_causal_factor_graph`, `evaluate_regime_transportability`, and `estimate_competing_risks_survival` expose causal discovery and transportability under `PhysicalLaw`.
+  Competing-risk survival preserves integer event times, so nanosecond timestamps are not merged into ties by floating-point rounding.
 - `StreamingSignatureEncoder`, `CrossSectionalRankTransform`, `DifferentiableTreeAdapter`, and `IrregularSSMForecastAdapter` provide pure-JAX differentiable representation adapters.
 - `prepare_point_process`, `fit_hawkes`, and `score_market_point_process` retain point-process support and stability diagnostics.
 

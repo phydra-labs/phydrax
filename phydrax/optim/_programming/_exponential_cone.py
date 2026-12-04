@@ -29,7 +29,8 @@ from ._cones import AbstractConvexCone
 
 
 def _exp_limit(dtype: DTypeLike) -> Array:
-    return 0.25 * jnp.log(jnp.asarray(jnp.finfo(dtype).max, dtype=dtype))
+    # Exponentials in the root and ray are rescaled to avoid overflow.
+    return jnp.log(jnp.asarray(jnp.finfo(dtype).max, dtype=dtype))
 
 
 def _log_scaled_exponential(scale: Array, exponent: Array, /) -> Array:
@@ -265,14 +266,15 @@ def _root_bracket(
     )
 
 
-def _boundary_projection(value: Array, rho: Array, /) -> tuple[Array, Array]:
-    x, y, _ = value
-    linear = (rho - 1.0) * x + y
-    denominator = rho * (rho - 1.0) + 1.0
-    scale = linear / denominator
-    candidate = jnp.asarray([rho * scale, scale, _scaled_exponential(scale, rho)])
-    valid = (linear > 0.0) & jnp.all(jnp.isfinite(candidate))
-    return candidate, valid
+def _boundary_projection(value: Array, rho: Array, /) -> Array:
+    # Project orthogonally onto the boundary ray for this slope. Recovering the
+    # ray scale from the x/y stationarity equations subtracts nearly equal
+    # terms for large positive rho, corrupting the projected z coordinate.
+    shift = jnp.maximum(rho, 0.0)
+    reciprocal = jnp.exp(-shift)
+    direction = jnp.asarray([rho * reciprocal, reciprocal, jnp.exp(rho - shift)])
+    scale = jnp.maximum(jnp.vdot(value, direction), 0.0) / jnp.vdot(direction, direction)
+    return scale * direction
 
 
 def _primal_boundary_distance(candidate: Array, /) -> Array:
@@ -332,10 +334,8 @@ def _exp_root_projection(value: Array, /) -> tuple[Array, SafeguardedRootResult]
         relative_tolerance=epsilon,
         maximum_steps=80,
     )
-    candidate, candidate_valid = _boundary_projection(value, result.root)
-    safe_y = jnp.where(candidate[1] > 0.0, candidate[1], 1.0)
-    snapped_boundary = _scaled_exponential(candidate[1], candidate[0] / safe_y)
-    candidate = candidate.at[2].set(snapped_boundary)
+    candidate = _boundary_projection(value, result.root)
+    candidate_valid = jnp.all(jnp.isfinite(candidate))
     kkt_residual = _moreau_kkt_residual(value, candidate)
     kkt_scale = jnp.maximum(
         jnp.maximum(jnp.max(jnp.abs(candidate)), jnp.max(jnp.abs(candidate - value))),

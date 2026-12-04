@@ -23,7 +23,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from enum import IntEnum, StrEnum
 from math import prod
-from typing import Any, final
+from typing import Any, assert_never, final
 
 import equinox as eqx
 import jax
@@ -33,6 +33,14 @@ from jax import Array
 from jax.typing import ArrayLike
 
 from ..._fingerprint import array_tree_fingerprint, canonical_fingerprint
+from ..._meshcore import (
+    amr_balance_2to1,
+    AMR_STENCIL_CORNER,
+    AMR_STENCIL_EDGE,
+    AMR_STENCIL_FACE,
+    meshcore_available,
+    morton_encode_u64,
+)
 from ..._strict import StrictModule
 from ..._trainable import NonTrainableState
 from ...typing import checked, ConvertibleToArray
@@ -240,9 +248,12 @@ def _point_keys(plan: ForestPlan, points: np.ndarray, /) -> np.ndarray:
     if depth == 0:
         return roots
     local = rows & ((1 << depth) - 1)
-    morton = np.asarray(
-        morton_encode_integer(jnp.asarray(local, dtype=jnp.uint64), depth)
-    ).astype(np.int64)
+    if meshcore_available():
+        morton = morton_encode_u64(local.astype(np.uint64), depth).astype(np.int64)
+    else:
+        morton = np.asarray(
+            morton_encode_integer(jnp.asarray(local, dtype=jnp.uint64), depth)
+        ).astype(np.int64)
     return (roots << (plan.dimension * depth)) | morton
 
 
@@ -266,13 +277,14 @@ def _path_ids(plan: ForestPlan, levels: np.ndarray, coordinates: np.ndarray, /) 
         tuple((rows >> levels_[:, None]).T), plan.root_shape
     ).astype(np.int64)
     local = rows & ((np.int64(1) << levels_[:, None]) - 1)
-    morton = (
-        np.zeros(levels_.shape, dtype=np.int64)
-        if depth == 0
-        else np.asarray(
+    if depth == 0:
+        morton = np.zeros(levels_.shape, dtype=np.int64)
+    elif meshcore_available():
+        morton = morton_encode_u64(local.astype(np.uint64), depth).astype(np.int64)
+    else:
+        morton = np.asarray(
             morton_encode_integer(jnp.asarray(local, dtype=jnp.uint64), depth)
         ).astype(np.int64)
-    )
     return (
         (roots << (dimension * depth + 1))
         | (np.int64(1) << (dimension * levels_))
@@ -370,6 +382,26 @@ def _close_balance(
     /,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, int]:
     """Ripple-refine coarse leaves until the forest is 2:1 balanced."""
+    if meshcore_available():
+        match plan.balance:
+            case AMRBalanceStencil.FACE:
+                stencil = AMR_STENCIL_FACE
+            case AMRBalanceStencil.EDGE:
+                stencil = AMR_STENCIL_EDGE
+            case AMRBalanceStencil.CORNER:
+                stencil = AMR_STENCIL_CORNER
+            case other:
+                assert_never(other)
+        return amr_balance_2to1(
+            plan.dimension,
+            plan.maximum_level,
+            stencil,
+            plan.root_shape,
+            plan.periodic_axes,
+            levels,
+            coordinates,
+            max_leaves_limit=0,
+        )
     levels_, coordinates_, keys = _canonical_order(plan, levels, coordinates)
     refinements = 0
     while True:

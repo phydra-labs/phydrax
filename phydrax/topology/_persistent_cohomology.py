@@ -10,6 +10,8 @@ import numpy as np
 from jax import Array
 from jax.typing import ArrayLike
 
+from .._compute._runtime import ComputeStatus
+from .._compute._tda import tda_compute_available, tda_fp_inverse, tda_fp_matmul
 from .._fingerprint import canonical_fingerprint
 from .._strict import StrictModule
 from .._trainable import NonTrainableState
@@ -85,6 +87,12 @@ def _finite_field_matmul(
     modulus: int,
     /,
 ) -> np.ndarray:
+    if tda_compute_available():
+        return tda_fp_matmul(
+            np.asarray(left, dtype=np.int64),
+            np.asarray(right, dtype=np.int64),
+            modulus,
+        )
     result = np.zeros((left.shape[0], right.shape[1]), dtype=np.int64)
     for row in range(left.shape[0]):
         for column in range(right.shape[1]):
@@ -105,6 +113,15 @@ def _finite_field_inverse(
     size = matrix.shape[0]
     if matrix.shape != (size, size):
         raise RuntimeError("Terminal cocycle pairing matrix must be square.")
+    if tda_compute_available():
+        status, inverse = tda_fp_inverse(
+            np.asarray(matrix, dtype=np.int64), field.modulus
+        )
+        if status is ComputeStatus.DEGENERATE_INPUT:
+            raise RuntimeError(
+                "Terminal cocycles do not pair nondegenerately with essential cycles."
+            )
+        return inverse
     augmented = [
         [
             *(int(matrix[row, column]) % field.modulus for column in range(size)),

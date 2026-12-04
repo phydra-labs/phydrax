@@ -77,17 +77,19 @@ _ParallelChunkCallback = ctypes.CFUNCTYPE(_I32, _P, _I64, _I64, _I64)
 
 
 _SIGNATURES: dict[str, tuple[Any, tuple[Any, ...]]] = {}
+_SIGNATURES_LOCK = threading.Lock()
 
 
 def register_signatures(signatures: Mapping[str, tuple[Any, tuple[Any, ...]]], /) -> None:
     """Register native C ABI entry-point signatures into the central loader."""
-    for name, signature in signatures.items():
-        existing = _SIGNATURES.get(name)
-        if existing is not None and existing != signature:
-            raise ValueError(
-                f"Conflicting meshcore C ABI signature registration for {name!r}."
-            )
-        _SIGNATURES[name] = signature
+    with _SIGNATURES_LOCK:
+        for name, signature in signatures.items():
+            existing = _SIGNATURES.get(name)
+            if existing is not None and existing != signature:
+                raise ValueError(
+                    f"Conflicting meshcore C ABI signature registration for {name!r}."
+                )
+            _SIGNATURES[name] = signature
 
 
 def _library_location(configured: str, /) -> Path | str:
@@ -141,7 +143,7 @@ class MeshcoreLibrary:
         /,
     ) -> None:
         self._library = library
-        self._functions = functions
+        self._functions: dict[str, Callable[..., object]] = dict(functions)
         self.path = path
         self.version = version
         self.build_hash = build_hash
@@ -222,7 +224,9 @@ def _bind(library: ctypes.CDLL, path: Path, /) -> MeshcoreLibrary | str:
 
     functions = {}
     missing = []
-    for name, (restype, argtypes) in _SIGNATURES.items():
+    with _SIGNATURES_LOCK:
+        registered = tuple(_SIGNATURES.items())
+    for name, (restype, argtypes) in registered:
         # ctypes reports an unresolved symbol only as AttributeError.
         try:
             function = library[name]
@@ -324,6 +328,14 @@ def _load_library() -> MeshcoreLibrary:
                 "phydrax._meshcore.load_meshcore must return a MeshcoreLibrary."
             )
     return load_meshcore()
+
+
+def _resolve_symbol(name: str, /) -> Any:
+    """Return a required entry point, or None when meshcore is unavailable."""
+    try:
+        return _load_library()[name]
+    except MeshcoreUnavailableError:
+        return None
 
 
 def meshcore_identity() -> str:

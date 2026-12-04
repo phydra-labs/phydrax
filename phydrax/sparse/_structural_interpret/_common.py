@@ -1,13 +1,21 @@
 """Types, constants, and utilities for dependency tracking."""
 
+from __future__ import annotations
+
 import itertools
 import math
 from collections.abc import Callable, Sequence
+from typing import overload, TypeVar
 
 import jax.numpy as jnp
 import numpy as np
 from jax._src.core import Jaxpr, JaxprEqn, Literal, Var
 from jax.core import ShapedArray
+
+from ..._compute._structural import NativeDependencyStore
+
+
+_DefaultT = TypeVar("_DefaultT")
 
 
 IndexSet = set[int]
@@ -36,6 +44,89 @@ def _identity_index_sets(n: int) -> list[IndexSet]:
 
 StateIndices = dict[Var, list[IndexSet]]
 """Maps each variable to its per-element dependency index sets."""
+
+
+class _NativeStateIndices(dict[Var, list[IndexSet]]):
+    """StateIndices backed by a C++ NativeDependencyStore with strict XOR ownership."""
+
+    __slots__ = ("_handles", "store")
+
+    def __init__(self, store: NativeDependencyStore) -> None:
+        super().__init__()
+        self.store: NativeDependencyStore = store
+        self._handles: dict[Var, int] = {}
+
+    def set_native(self, var: Var, array_id: int) -> None:
+        if super().__contains__(var):
+            super().__delitem__(var)
+        self._handles[var] = array_id
+
+    def get_native(self, atom: Atom) -> int:
+        if isinstance(atom, Literal):
+            return self.store.empty(_atom_numel(atom))
+        handle = self._handles.get(atom)
+        if handle is not None:
+            return handle
+        if super().__contains__(atom):
+            sets = super().__getitem__(atom)
+            handle = self.store.from_sets(sets)
+            super().__delitem__(atom)
+            self._handles[atom] = handle
+            return handle
+        return self.store.empty(1)
+
+    def __setitem__(self, key: Var, value: list[IndexSet]) -> None:
+        self._handles.pop(key, None)
+        super().__setitem__(key, value)
+
+    def __getitem__(self, key: Var) -> list[IndexSet]:
+        handle = self._handles.pop(key, None)
+        if handle is not None:
+            sets = self.store.to_sets(handle)
+            super().__setitem__(key, sets)
+            return sets
+        return super().__getitem__(key)
+
+    @overload
+    def get(self, key: object, default: None = None, /) -> list[IndexSet] | None: ...
+
+    @overload
+    def get(self, key: object, default: _DefaultT, /) -> list[IndexSet] | _DefaultT: ...
+
+    def get(self, key: object, default: object = None, /) -> object:
+        if isinstance(key, Var):
+            handle = self._handles.pop(key, None)
+            if handle is not None:
+                sets = self.store.to_sets(handle)
+                super().__setitem__(key, sets)
+                return sets
+            return super().get(key, default)
+        return default
+
+    def __contains__(self, key: object) -> bool:
+        return key in self._handles or super().__contains__(key)
+
+
+def _native_store(state_indices: StateIndices) -> NativeDependencyStore | None:
+    """Return the active NativeDependencyStore when ``state_indices`` is native-backed."""
+    if isinstance(state_indices, _NativeStateIndices):
+        return state_indices.store
+    return None
+
+
+def _native_get_id(state_indices: StateIndices, atom: Atom) -> int:
+    """Return the native array handle ID for ``atom`` in a native-backed state map."""
+    if not isinstance(state_indices, _NativeStateIndices):
+        raise TypeError("Expected _NativeStateIndices for native dependency lookup.")
+    return state_indices.get_native(atom)
+
+
+def _native_set_id(state_indices: StateIndices, var: Var, array_id: int) -> None:
+    """Bind ``var`` to an immutable native array handle in a native-backed state map."""
+    if not isinstance(state_indices, _NativeStateIndices):
+        raise TypeError("Expected _NativeStateIndices for native dependency binding.")
+    state_indices.set_native(var, array_id)
+
 
 StateConsts = dict[Var, np.ndarray]
 """Maps variables to their concrete numpy array values (for static index tracking)."""
@@ -359,6 +450,16 @@ def _clear_where_zero(
     in_shape = _atom_shape(eqn.invars[invar_idx])
     flat = _broadcast_to_output(val, in_shape, out_shape)
 
+    store = _native_store(state_indices)
+    if store is not None:
+        zero_mask = np.asarray(flat == 0, dtype=np.bool_)
+        if np.any(zero_mask):
+            out_id = _native_get_id(state_indices, eqn.outvars[0])
+            _native_set_id(
+                state_indices, eqn.outvars[0], store.clear_mask(out_id, zero_mask)
+            )
+        return
+
     out_indices = state_indices[eqn.outvars[0]]
     for i in range(len(out_indices)):
         if flat[i] == 0:
@@ -400,7 +501,13 @@ def _check_no_index_sets(
     This function validates that assumption
     and raises an informative error when it is violated.
     """
-    if any(_index_sets(state_indices, atom)):
+    store = _native_store(state_indices)
+    has_deps = (
+        store.any_nonempty(_native_get_id(state_indices, atom))
+        if store is not None
+        else any(_index_sets(state_indices, atom))
+    )
+    if has_deps:
         msg = (
             f"'{primitive_name}' handler assumes an auxiliary input "
             "has no dependency on the function's inputs, "

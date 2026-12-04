@@ -392,18 +392,21 @@ def _id_ordered_csr(
     order = np.argsort(ids, kind="stable")
     inverse = np.empty_like(order)
     inverse[order] = np.arange(order.size, dtype=np.int64)
-    rows: list[np.ndarray] = []
-    edge_rows: list[np.ndarray] = []
     new_offsets = np.zeros((order.size + 1,), dtype=np.int64)
-    for new_row, old_row in enumerate(order):
-        start, stop = int(offsets[old_row]), int(offsets[old_row + 1])
-        mapped = inverse[neighbors[start:stop]]
-        local_order = np.argsort(mapped, kind="stable")
-        rows.append(mapped[local_order].astype(np.int32, copy=False))
-        edge_rows.append(edges[start:stop][local_order])
-        new_offsets[new_row + 1] = new_offsets[new_row] + stop - start
-    new_neighbors = np.concatenate(rows) if rows else np.zeros((0,), dtype=np.int32)
-    new_edges = np.concatenate(edge_rows) if edge_rows else np.zeros((0,), dtype=np.int64)
+    if neighbors.size == 0:
+        return (
+            new_offsets,
+            np.zeros((0,), dtype=np.int32),
+            np.zeros((0,), dtype=np.int64),
+            order,
+        )
+    old_rows = np.repeat(np.arange(order.size, dtype=np.int64), np.diff(offsets))
+    new_rows = inverse[old_rows]
+    mapped = inverse[neighbors]
+    edge_order = np.lexsort((mapped, new_rows))
+    new_neighbors = mapped[edge_order].astype(np.int32, copy=False)
+    new_edges = edges[edge_order]
+    np.cumsum(np.bincount(new_rows, minlength=order.size), out=new_offsets[1:])
     return new_offsets, new_neighbors, new_edges, order
 
 

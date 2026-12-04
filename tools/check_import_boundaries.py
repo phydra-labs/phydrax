@@ -555,8 +555,14 @@ _CPP_PUBLIC_HEADER_REQUIREMENTS: Final = (
     ("include/phx_meshcore.h", "phx_cadcore.h"),
     ("include/phydrax_meshcore.h", "phx_meshcore.h"),
 )
-_CMAKE_SET_BLOCK: Final = re.compile(
-    r"\bset\s*\(\s*([A-Za-z0-9_]+)\b([^)]*)\)", re.MULTILINE
+_CMAKE_LAYER_COMMAND: Final = re.compile(
+    r"^[ \t]*(?:set\s*\(\s*(?P<set>\w+)\b"
+    r"|list\s*\(\s*APPEND\s+(?P<append>\w+)\b|(?P<include>include)\s*\()"
+    r"(?P<body>[^)]*)\)",
+    re.IGNORECASE | re.MULTILINE,
+)
+_CMAKE_LOCAL_FRAGMENT: Final = re.compile(
+    r'\s*"\$\{CMAKE_CURRENT_SOURCE_DIR\}/([^"$]+\.cmake)"\s*'
 )
 _CPP_COMMENT: Final = re.compile(r"//[^\n]*|/\*.*?\*/", re.DOTALL)
 _CPP_INCLUDE: Final = re.compile(r'^\s*#\s*include\s*(?:"([^"]+)"|<([^>]+)>)')
@@ -767,28 +773,62 @@ def _strip_cmake_comments(text: str, /) -> str:
     return "\n".join(line.split("#", 1)[0] for line in text.splitlines())
 
 
-def _parse_cmake_layer_lists(
-    cmake_text: str, /
-) -> tuple[dict[str, tuple[str, ...]], list[str]]:
-    stripped = _strip_cmake_comments(cmake_text)
-    declared: dict[str, tuple[str, ...]] = {}
-    errors: list[str] = []
-    for match in _CMAKE_SET_BLOCK.finditer(stripped):
-        name = match.group(1)
-        if name not in _CPP_LAYER_LIST_NAMES:
-            continue
+def _collect_cmake_layer_lists(
+    meshcore_root: Path,
+    relative: str,
+    declared: dict[str, list[str]],
+    errors: list[str],
+    active: frozenset[str],
+    /,
+) -> None:
+    location = f"cad-meshing-cpp-boundary:native/meshcore/{relative}"
+    if relative in active:
+        errors.append(f"{location}:1:cyclic-cmake-include")
+        return
+    path = meshcore_root / relative
+    if not path.is_file():
+        errors.append(f"{location}:1:missing-cmake-fragment")
+        return
+
+    stripped = _strip_cmake_comments(path.read_text())
+    for match in _CMAKE_LAYER_COMMAND.finditer(stripped):
         line = stripped.count("\n", 0, match.start()) + 1
-        if name in declared:
-            errors.append(
-                f"cad-meshing-cpp-boundary:native/meshcore/CMakeLists.txt:{line}:duplicate-list:{name}"
+        body = match.group("body")
+        if match.group("include"):
+            fragment = _CMAKE_LOCAL_FRAGMENT.fullmatch(body)
+            if fragment is None:
+                errors.append(f"{location}:{line}:unsupported-cmake-include")
+                continue
+            included = posixpath.normpath(fragment.group(1))
+            if included == ".." or included.startswith(("/", "../")):
+                errors.append(f"{location}:{line}:external-cmake-include")
+                continue
+            _collect_cmake_layer_lists(
+                meshcore_root, included, declared, errors, active | {relative}
             )
             continue
-        items = tuple(
+
+        name = match.group("set") or match.group("append")
+        if name not in _CPP_LAYER_LIST_NAMES:
+            continue
+        if match.group("set") and name in declared:
+            errors.append(f"{location}:{line}:duplicate-list:{name}")
+            continue
+        declared.setdefault(name, []).extend(
             posixpath.normpath(token.strip('"'))
-            for token in match.group(2).split()
+            for token in body.split()
             if token.strip('"')
         )
-        declared[name] = items
+
+
+def _parse_cmake_layer_lists(
+    meshcore_root: Path, /
+) -> tuple[dict[str, list[str]], list[str]]:
+    declared: dict[str, list[str]] = {}
+    errors: list[str] = []
+    _collect_cmake_layer_lists(
+        meshcore_root, "CMakeLists.txt", declared, errors, frozenset()
+    )
 
     for name in _CPP_LAYER_LIST_NAMES:
         if not declared.get(name):
@@ -868,7 +908,7 @@ def _check_cpp_layer_includes(
 
 def _check_cpp_public_headers(
     meshcore_root: Path,
-    declared: Mapping[str, tuple[str, ...]],
+    declared: Mapping[str, Sequence[str]],
     all_declared_headers: frozenset[str],
     /,
 ) -> list[str]:
@@ -920,7 +960,7 @@ def cad_meshing_cpp_boundary_errors(root: Path, /) -> tuple[str, ...]:
         return (
             "cad-meshing-cpp-boundary:native/meshcore/CMakeLists.txt:1:missing-cmake-lists",
         )
-    declared, errors = _parse_cmake_layer_lists(cmake_path.read_text())
+    declared, errors = _parse_cmake_layer_lists(meshcore_root)
     l0_headers = frozenset(declared.get("PHX_GEOM_BASE_HEADERS", ()))
     l1_headers = frozenset(declared.get("PHX_CADCORE_HEADERS", ()))
     l2_headers = frozenset(declared.get("PHX_MESHCORE_HEADERS", ()))

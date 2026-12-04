@@ -37,6 +37,6 @@ Checks: >
   -performance-avoid-endl,
   -performance-enum-size
 WarningsAsErrors: '*'
-HeaderFilterRegex: '(native/(meshcore|cuda)/(include|src|tests)|tools|tests/_support)/.*\.(h|hpp|cuh)$'
+HeaderFilterRegex: '(native/(meshcore|cuda|compute|libcint_ffi)/(include|src|tests)|tools|tests/_support)/.*\.(h|hpp|cuh)$'
 FormatStyle: file
 ...

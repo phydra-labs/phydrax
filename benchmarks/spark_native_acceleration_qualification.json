@@ -1,0 +1,528 @@
+{
+  "base_commit": "4b782e0f106905781838861ff778830f75529a33",
+  "benchmarks": {
+    "nufft": {
+      "configuration": {
+        "dimensions": [
+          1,
+          2
+        ],
+        "dtype": "float64",
+        "max_direct_work": 2000000,
+        "repeats": 3,
+        "route_amortization_notes": {
+          "direct": "Amortizes integer mode lattice preparation in PreparedNonuniformFourier across executions.",
+          "finufft": "Constructs a fresh finufft.Plan and sets nonuniform points inside the host callback on every execution; plan setup is not amortized across calls.",
+          "gridded": "Amortizes gridding kernel, oversampled FFT grid, and deconvolution weights in PreparedNonuniformFourier across executions."
+        },
+        "seed": 0,
+        "sizes": [
+          8,
+          16
+        ],
+        "tolerance": 1e-08,
+        "warmup": 1
+      },
+      "records": [
+        {
+          "cold_ms": 24.986629,
+          "compile_ms": 6.38544,
+          "compiler": {
+            "argument_bytes": 192,
+            "bytes_accessed": null,
+            "estimated_device_memory_bytes": 320,
+            "flops": null,
+            "generated_code_bytes": 0,
+            "output_bytes": 128,
+            "source": "xla-nufft-type1-1d-finufft",
+            "temporary_bytes": 0,
+            "unavailable_reason": "XLA cost or memory analysis unavailable for compiled executable.; Opaque custom-call arithmetic and traffic are absent from XLA cost totals"
+          },
+          "logical_output_bytes": 128,
+          "logical_prepared_bytes": 64,
+          "lowering_ms": 1.62188,
+          "mode_shape": [
+            8
+          ],
+          "num_points": 8,
+          "preparation_ms": 75.81066799999999,
+          "provider": "cufinufft",
+          "relative_l2": 6.617004566480907e-09,
+          "type": 1,
+          "warm": {
+            "count": 3,
+            "max_ms": 1.4203250175341964,
+            "mean_ms": 1.2978216788421075,
+            "median_ms": 1.2538419978227466,
+            "min_ms": 1.2192980211693794,
+            "samples_ms": [
+              1.2538419978227466,
+              1.2192980211693794,
+              1.4203250175341964
+            ],
+            "std_ms": 0.08776340381498651
+          }
+        },
+        {
+          "cold_ms": 2.809354,
+          "compile_ms": 6.219181,
+          "compiler": {
+            "argument_bytes": 192,
+            "bytes_accessed": null,
+            "estimated_device_memory_bytes": 320,
+            "flops": null,
+            "generated_code_bytes": 0,
+            "output_bytes": 128,
+            "source": "xla-nufft-type2-1d-finufft",
+            "temporary_bytes": 0,
+            "unavailable_reason": "XLA cost or memory analysis unavailable for compiled executable.; Opaque custom-call arithmetic and traffic are absent from XLA cost totals"
+          },
+          "logical_output_bytes": 128,
+          "logical_prepared_bytes": 64,
+          "lowering_ms": 1.7136580000000001,
+          "mode_shape": [
+            8
+          ],
+          "num_points": 8,
+          "preparation_ms": 75.375095,
+          "provider": "cufinufft",
+          "relative_l2": 4.743873490353466e-09,
+          "type": 2,
+          "warm": {
+            "count": 3,
+            "max_ms": 1.2990919931326061,
+            "mean_ms": 1.2315066608910759,
+            "median_ms": 1.2054579856339842,
+            "min_ms": 1.1899700039066374,
+            "samples_ms": [
+              1.2990919931326061,
+              1.2054579856339842,
+              1.1899700039066374
+            ],
+            "std_ms": 0.04820651577774644
+          }
+        },
+        {
+          "cold_ms": 1.504599,
+          "compile_ms": 6.022602,
+          "compiler": {
+            "argument_bytes": 384,
+            "bytes_accessed": null,
+            "estimated_device_memory_bytes": 640,
+            "flops": null,
+            "generated_code_bytes": 0,
+            "output_bytes": 256,
+            "source": "xla-nufft-type1-1d-finufft",
+            "temporary_bytes": 0,
+            "unavailable_reason": "XLA cost or memory analysis unavailable for compiled executable.; Opaque custom-call arithmetic and traffic are absent from XLA cost totals"
+          },
+          "logical_output_bytes": 256,
+          "logical_prepared_bytes": 128,
+          "lowering_ms": 1.385588,
+          "mode_shape": [
+            16
+          ],
+          "num_points": 16,
+          "preparation_ms": 131.180949,
+          "provider": "cufinufft",
+          "relative_l2": 1.186253556199335e-08,
+          "type": 1,
+          "warm": {
+            "count": 3,
+            "max_ms": 1.1005759879481047,
+            "mean_ms": 1.0472153274652858,
+            "median_ms": 1.071184000466019,
+            "min_ms": 0.9698859939817339,
+            "samples_ms": [
+              1.1005759879481047,
+              1.071184000466019,
+              0.9698859939817339
+            ],
+            "std_ms": 0.055981196812230696
+          }
+        },
+        {
+          "cold_ms": 1.576743,
+          "compile_ms": 5.959657,
+          "compiler": {
+            "argument_bytes": 384,
+            "bytes_accessed": null,
+            "estimated_device_memory_bytes": 640,
+            "flops": null,
+            "generated_code_bytes": 0,
+            "output_bytes": 256,
+            "source": "xla-nufft-type2-1d-finufft",
+            "temporary_bytes": 0,
+            "unavailable_reason": "XLA cost or memory analysis unavailable for compiled executable.; Opaque custom-call arithmetic and traffic are absent from XLA cost totals"
+          },
+          "logical_output_bytes": 256,
+          "logical_prepared_bytes": 128,
+          "lowering_ms": 1.4598460000000002,
+          "mode_shape": [
+            16
+          ],
+          "num_points": 16,
+          "preparation_ms": 71.814047,
+          "provider": "cufinufft",
+          "relative_l2": 1.1595636177681347e-08,
+          "type": 2,
+          "warm": {
+            "count": 3,
+            "max_ms": 1.3321640144567937,
+            "mean_ms": 1.1068966705352068,
+            "median_ms": 1.027855003485456,
+            "min_ms": 0.9606709936633706,
+            "samples_ms": [
+              1.3321640144567937,
+              0.9606709936633706,
+              1.027855003485456
+            ],
+            "std_ms": 0.1616322058915619
+          }
+        },
+        {
+          "cold_ms": 22.055383000000003,
+          "compile_ms": 6.6634590000000005,
+          "compiler": {
+            "argument_bytes": 256,
+            "bytes_accessed": null,
+            "estimated_device_memory_bytes": 512,
+            "flops": null,
+            "generated_code_bytes": 0,
+            "output_bytes": 256,
+            "source": "xla-nufft-type1-2d-finufft",
+            "temporary_bytes": 0,
+            "unavailable_reason": "XLA cost or memory analysis unavailable for compiled executable.; Opaque custom-call arithmetic and traffic are absent from XLA cost totals"
+          },
+          "logical_output_bytes": 256,
+          "logical_prepared_bytes": 64,
+          "lowering_ms": 1.626312,
+          "mode_shape": [
+            4,
+            4
+          ],
+          "num_points": 8,
+          "preparation_ms": 74.925275,
+          "provider": "cufinufft",
+          "relative_l2": 2.560057385953399e-09,
+          "type": 1,
+          "warm": {
+            "count": 3,
+            "max_ms": 1.6068559780251235,
+            "mean_ms": 1.4030873232210677,
+            "median_ms": 1.3078269839752465,
+            "min_ms": 1.2945790076628327,
+            "samples_ms": [
+              1.3078269839752465,
+              1.6068559780251235,
+              1.2945790076628327
+            ],
+            "std_ms": 0.14418766875056604
+          }
+        },
+        {
+          "cold_ms": 3.323169,
+          "compile_ms": 6.553569,
+          "compiler": {
+            "argument_bytes": 384,
+            "bytes_accessed": null,
+            "estimated_device_memory_bytes": 512,
+            "flops": null,
+            "generated_code_bytes": 0,
+            "output_bytes": 128,
+            "source": "xla-nufft-type2-2d-finufft",
+            "temporary_bytes": 0,
+            "unavailable_reason": "XLA cost or memory analysis unavailable for compiled executable.; Opaque custom-call arithmetic and traffic are absent from XLA cost totals"
+          },
+          "logical_output_bytes": 128,
+          "logical_prepared_bytes": 64,
+          "lowering_ms": 1.569687,
+          "mode_shape": [
+            4,
+            4
+          ],
+          "num_points": 8,
+          "preparation_ms": 74.216383,
+          "provider": "cufinufft",
+          "relative_l2": 2.885475692785928e-09,
+          "type": 2,
+          "warm": {
+            "count": 3,
+            "max_ms": 1.9011319964192808,
+            "mean_ms": 1.6168823349289596,
+            "median_ms": 1.4814620080869645,
+            "min_ms": 1.4680530002806336,
+            "samples_ms": [
+              1.4680530002806336,
+              1.9011319964192808,
+              1.4814620080869645
+            ],
+            "std_ms": 0.20106939584068845
+          }
+        },
+        {
+          "cold_ms": 2.104399,
+          "compile_ms": 6.033386,
+          "compiler": {
+            "argument_bytes": 512,
+            "bytes_accessed": null,
+            "estimated_device_memory_bytes": 768,
+            "flops": null,
+            "generated_code_bytes": 0,
+            "output_bytes": 256,
+            "source": "xla-nufft-type1-2d-finufft",
+            "temporary_bytes": 0,
+            "unavailable_reason": "XLA cost or memory analysis unavailable for compiled executable.; Opaque custom-call arithmetic and traffic are absent from XLA cost totals"
+          },
+          "logical_output_bytes": 256,
+          "logical_prepared_bytes": 64,
+          "lowering_ms": 3.201663,
+          "mode_shape": [
+            4,
+            4
+          ],
+          "num_points": 16,
+          "preparation_ms": 98.82721099999999,
+          "provider": "cufinufft",
+          "relative_l2": 3.915739215745839e-09,
+          "type": 1,
+          "warm": {
+            "count": 3,
+            "max_ms": 1.6033040010370314,
+            "mean_ms": 1.288200670387596,
+            "median_ms": 1.2385309964884073,
+            "min_ms": 1.022767013637349,
+            "samples_ms": [
+              1.6033040010370314,
+              1.022767013637349,
+              1.2385309964884073
+            ],
+            "std_ms": 0.23959146592163025
+          }
+        },
+        {
+          "cold_ms": 1.827723,
+          "compile_ms": 6.263277,
+          "compiler": {
+            "argument_bytes": 512,
+            "bytes_accessed": null,
+            "estimated_device_memory_bytes": 768,
+            "flops": null,
+            "generated_code_bytes": 0,
+            "output_bytes": 256,
+            "source": "xla-nufft-type2-2d-finufft",
+            "temporary_bytes": 0,
+            "unavailable_reason": "XLA cost or memory analysis unavailable for compiled executable.; Opaque custom-call arithmetic and traffic are absent from XLA cost totals"
+          },
+          "logical_output_bytes": 256,
+          "logical_prepared_bytes": 64,
+          "lowering_ms": 1.532823,
+          "mode_shape": [
+            4,
+            4
+          ],
+          "num_points": 16,
+          "preparation_ms": 71.886682,
+          "provider": "cufinufft",
+          "relative_l2": 3.016326286052694e-09,
+          "type": 2,
+          "warm": {
+            "count": 3,
+            "max_ms": 1.6368890064768493,
+            "mean_ms": 1.3188143299582105,
+            "median_ms": 1.3190589961595833,
+            "min_ms": 1.0004949872381985,
+            "samples_ms": [
+              1.6368890064768493,
+              1.0004949872381985,
+              1.3190589961595833
+            ],
+            "std_ms": 0.2598068280175916
+          }
+        }
+      ]
+    },
+    "sparse_triangular": {
+      "build_hash": "a4ddd784249679a7d2ed91f678278008e25fa1da8af957cdc4aed579f1895e92",
+      "cases": [
+        {
+          "code_bytes": 0,
+          "cold_ms": 24.63557102601044,
+          "compile_ms": 204.71649197861552,
+          "logical_token_bytes": 1404,
+          "lowering_ms": 23.01401097793132,
+          "max_abs_residual": 1.1102230246251565e-16,
+          "n": 32,
+          "nnz": 63,
+          "nrhs": 1,
+          "output_bytes": 288,
+          "preparation_ms": 1445.398240990471,
+          "temp_bytes": 2848,
+          "warm_median_ms": 0.39707799442112446,
+          "warm_samples_ms": [
+            0.5073999927844852,
+            0.5400079826358706,
+            0.39707799442112446,
+            0.268579984549433,
+            0.3801500133704394,
+            0.3716530045494437,
+            0.5216879944782704
+          ]
+        },
+        {
+          "code_bytes": 0,
+          "cold_ms": 1.2836189998779446,
+          "compile_ms": 147.69025702844374,
+          "logical_token_bytes": 1404,
+          "lowering_ms": 17.69505100673996,
+          "max_abs_residual": 4.440892098500626e-16,
+          "n": 32,
+          "nnz": 63,
+          "nrhs": 8,
+          "output_bytes": 2080,
+          "preparation_ms": 27.160985016962513,
+          "temp_bytes": 2848,
+          "warm_median_ms": 0.2955400268547237,
+          "warm_samples_ms": [
+            0.6258009816519916,
+            0.396709016058594,
+            0.28635701164603233,
+            0.2955400268547237,
+            0.4186629957985133,
+            0.2756039903033525,
+            0.2546270261518657
+          ]
+        },
+        {
+          "code_bytes": 0,
+          "cold_ms": 2.036702004261315,
+          "compile_ms": 274.184134992538,
+          "logical_token_bytes": 5628,
+          "lowering_ms": 25.459183001657948,
+          "max_abs_residual": 4.440892098500626e-16,
+          "n": 128,
+          "nnz": 255,
+          "nrhs": 8,
+          "output_bytes": 8224,
+          "preparation_ms": 1411.0623050073627,
+          "temp_bytes": 5152,
+          "warm_median_ms": 0.8662210020702332,
+          "warm_samples_ms": [
+            0.8662210020702332,
+            0.8681410108692944,
+            1.1188799981027842,
+            1.1125770106445998,
+            0.7526350091211498,
+            0.8521729905623943,
+            0.6350020121317357
+          ]
+        },
+        {
+          "code_bytes": 0,
+          "cold_ms": 2.800265996484086,
+          "compile_ms": 222.44904999388382,
+          "logical_token_bytes": 5628,
+          "lowering_ms": 19.00500600459054,
+          "max_abs_residual": 4.440892098500626e-16,
+          "n": 128,
+          "nnz": 255,
+          "nrhs": 67,
+          "output_bytes": 68640,
+          "preparation_ms": 22.72731700213626,
+          "temp_bytes": 5152,
+          "warm_median_ms": 0.8469890162814409,
+          "warm_samples_ms": [
+            0.89239701628685,
+            1.4468860172200948,
+            1.3230910117272288,
+            0.8469890162814409,
+            0.7205230067484081,
+            0.7230830087792128,
+            0.7194509962573647
+          ]
+        }
+      ]
+    }
+  },
+  "companion": {
+    "architectures": [
+      "121-real"
+    ],
+    "audit_passed": true,
+    "build_hash": "a4ddd784249679a7d2ed91f678278008e25fa1da8af957cdc4aed579f1895e92",
+    "host_only_component": true,
+    "library_sha256": "dff5021247adfd19675112dc428bb27e189d16571eaf76bf80d2c11187f0f831",
+    "nvidia_dso_dependencies": [
+      "libcudart.so.13",
+      "libcusparse.so.12"
+    ],
+    "wheel": "phydrax_cuda13-0.2.2-py3-none-manylinux_2_39_aarch64.whl",
+    "wheel_sha256": "fb570ed3c2131f6152684e37fc13cc304c2daeb3d25cb5e56a1b59d15ba22f11"
+  },
+  "configuration": {
+    "JAX_PLATFORMS": "cuda,cpu",
+    "OMP_NUM_THREADS": 1,
+    "OPENBLAS_NUM_THREADS": 1,
+    "XLA_CLIENT_MEM_FRACTION": "0.035",
+    "XLA_PYTHON_CLIENT_PREALLOCATE": "false",
+    "pytest_workers": 0
+  },
+  "cufinufft": {
+    "package_versions": {
+      "cufinufft": "2.6.0",
+      "cupy-cuda13x": "14.2.0"
+    },
+    "sass": [
+      "sm_121"
+    ],
+    "upstream_commit": "dba30cc661af060250d1720f79e7828f0489976a",
+    "wheel": "cufinufft-2.6.0-py3-none-linux_aarch64.whl",
+    "wheel_sha256": "36b483334487e087f26aef0d316328a9153baa72d06dc91a977505babd4793d5"
+  },
+  "hardware": {
+    "compute_capability": "12.1",
+    "device_count": 1,
+    "driver": "580.159.03",
+    "gpu": "NVIDIA GB10",
+    "jax_platform": "cuda 13050",
+    "model": "DGX Spark"
+  },
+  "limits": [
+    "Single NVIDIA GB10 only; no multi-device, topology-change, distributed, or other-architecture claim.",
+    "cuSPARSE supplies device kernels; the companion itself is a host FFI shared library.",
+    "cuFINUFFT Type-1/2 execute through a JAX host callback and CuPy transfers. Type-3 runs on CPU and is not GPU-qualified.",
+    "Timings are small, bounded smoke measurements, not production scaling. XLA compiler bytes exclude vendor workspaces."
+  ],
+  "qualification": {
+    "failed": 0,
+    "gpu_pytest_selection": "test_gpu_ or test_live_cufinufft or solve_sparse_triangular or sparse_public_vmap or (lowered_real_sparse_factor and ilu-gmres and float32) or (lowered_complex128_sparse_factor and ic-pcg)",
+    "nufft_max_relative_l2": {
+      "complex128": 4.240636193145577e-13,
+      "complex64": 4.8960523680712546e-06
+    },
+    "passed": 108,
+    "passed_by_owner": {
+      "tests.unit.backends.test_nufft_provider": 24,
+      "tests.unit.linalg.test_cusparse_precond_contracts": 79,
+      "tests.unit.linalg.test_lowered_sparse_factor_preconditioners": 5
+    },
+    "skipped": 0
+  },
+  "runtime": {
+    "cufinufft": "2.6.0",
+    "cupy-cuda13x": "14.2.0",
+    "finufft": "2.6.0",
+    "jax": "0.12.0",
+    "jax-cuda13-plugin": "0.12.0",
+    "jaxlib": "0.12.0",
+    "kernel": "6.17.0-1026-nvidia",
+    "machine": "aarch64",
+    "nvidia-cuda-nvcc": "13.5.37",
+    "nvidia-cuda-runtime": "13.5.37",
+    "nvidia-cufft": "12.5.0.14",
+    "nvidia-cusparse": "12.9.4.2",
+    "phydrax-cuda13": "0.2.2",
+    "python": "3.13.14"
+  },
+  "source_build_fingerprint": "28606379ff4d613a2d5750d718f101f94c0092b08c9a9b8ef8e788af36d57560"
+}

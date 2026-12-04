@@ -233,6 +233,40 @@ PHX_MC_API int32_t phx_mc_step_export_ast(const phx_mc_step_doc* doc, int64_t en
 /* Packed topology counts: [points, directions, vectors, vertices, edges,
  * faces, face_bounds, shells, shell_faces, solids]. */
 PHX_MC_API int32_t phx_mc_step_packed_counts(const phx_mc_step_doc* doc, int64_t counts[10]);
+
+/* Bulk-extract Cartesian 2D/3D coordinates directly from a parsed STEP document
+ * without AST hydration.
+ * When entity_type_name is NULL or empty, extracts all simple CARTESIAN_POINT
+ * entities. Also supports "CARTESIAN_POINT", "DIRECTION",
+ * "CARTESIAN_POINT_LIST_3D", and "COORDINATES_LIST" (flattening each list's
+ * 3D triples while tagging every emitted point with its owning entity #id in
+ * out_entity_ids). out_entity_ids and out_dims are optional (may be NULL).
+ * Two-call protocol: point_capacity == 0 && out_coords == NULL writes required
+ * count into *out_count and returns PHX_MC_OK. */
+PHX_MC_API int32_t phx_mc_step_extract_cartesian_points(const phx_mc_step_doc* doc,
+                                                        const char* entity_type_name,
+                                                        int64_t point_capacity,
+                                                        int64_t* out_entity_ids, double* out_coords,
+                                                        uint8_t* out_dims, int64_t* out_count);
+
+/* Bulk-extract 1D or 2D integer (value_mode == 0, unwrapping typed values) or
+ * #ref (value_mode == 1) lists from argument arg_index of every STEP entity
+ * part whose uppercase type name matches entity_type_name (simple or complex).
+ * Emits a 2-level CSR structure:
+ *   out_entity_ids[entity_count]         : owning entity #id
+ *   out_entity_offsets[entity_count + 1] : CSR offsets into inner lists
+ *   out_list_offsets[list_count + 1]     : CSR offsets into out_values
+ *   out_values[value_count]              : contiguous integer / ref values
+ * A 1D list emits 1 inner list; a 2D list emits 1 inner list per sublist;
+ * $ (null) or () emits 0 inner lists.
+ * Two-call protocol: all capacities == 0 and output buffers == NULL writes
+ * required counts and returns PHX_MC_OK. */
+PHX_MC_API int32_t phx_mc_step_extract_entity_int_lists(
+    const phx_mc_step_doc* doc, const char* entity_type_name, int32_t arg_index, int32_t value_mode,
+    int64_t entity_capacity, int64_t list_capacity, int64_t value_capacity, int64_t* out_entity_ids,
+    int64_t* out_entity_offsets, int64_t* out_list_offsets, int64_t* out_values,
+    int64_t* out_entity_count, int64_t* out_list_count, int64_t* out_value_count);
+
 PHX_MC_API void phx_mc_step_free(phx_mc_step_doc* doc);
 
 typedef struct phx_mc_iges_doc phx_mc_iges_doc;
@@ -291,6 +325,23 @@ PHX_MC_API int32_t phx_mc_iges_export_ast(const phx_mc_iges_doc* doc, int64_t en
                                           phx_mc_iges_entry_row* entries, int64_t param_capacity,
                                           phx_mc_iges_param_row* params, int64_t arena_capacity,
                                           char* arena);
+
+/* Bulk-extract binary64 real parameters directly from a parsed IGES 5.3
+ * document without AST hydration.
+ * Filters by de_pointer (> 0: O(1) single-DE lookup) and/or entity_type
+ * (> 0: exact IGES entity type match; 0: any type).
+ * For each matching entry, extracts parameters [start_param, start_param +
+ * param_count) (or [start_param, entry.param_count) when param_count == 0).
+ * Real and integer parameters convert to binary64; empty parameters default to
+ * 0.0 per IGES 5.3 §2.2.4; string parameters or out-of-range explicit slices
+ * fail closed with PHX_MC_INVALID_INPUT. out_de_pointers may be NULL.
+ * Two-call protocol: capacities == 0 and output buffers == NULL writes
+ * *out_entry_count and *out_value_count and returns PHX_MC_OK. */
+PHX_MC_API int32_t phx_mc_iges_extract_param_reals(
+    const phx_mc_iges_doc* doc, int32_t entity_type, int32_t de_pointer, int32_t start_param,
+    int32_t param_count, int64_t entry_capacity, int64_t value_capacity, int32_t* out_de_pointers,
+    int64_t* out_offsets, double* out_values, int64_t* out_entry_count, int64_t* out_value_count);
+
 PHX_MC_API void phx_mc_iges_free(phx_mc_iges_doc* doc);
 
 /* ------------------------------------------------ B-Rep Session & Solver */
@@ -359,6 +410,22 @@ PHX_MC_API int32_t phx_mc_brep_session_boolean(const phx_mc_brep_session* a,
                                                phx_mc_brep_session** out_session,
                                                int32_t* out_boolean_status, int64_t stats[4],
                                                int64_t* face_lineage_count);
+
+typedef struct phx_mc_brep_face_lineage_row {
+  int32_t result_face;
+  int32_t source_operand; /* 0 = operand A, 1 = operand B */
+  int32_t source_face;
+} phx_mc_brep_face_lineage_row;
+
+/* Export full (result_face, source_operand, source_face) lineage rows recorded
+ * on a session produced by phx_mc_brep_session_boolean.
+ * Two-call protocol: row_capacity == 0 && rows == NULL writes *out_count and
+ * returns PHX_MC_OK. */
+PHX_MC_API int32_t phx_mc_brep_session_boolean_lineage(const phx_mc_brep_session* session,
+                                                       int64_t row_capacity,
+                                                       phx_mc_brep_face_lineage_row* rows,
+                                                       int64_t* out_count);
+
 PHX_MC_API int32_t phx_mc_brep_session_total_volume(const phx_mc_brep_session* session,
                                                     double* total_volume);
 

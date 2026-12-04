@@ -10,6 +10,7 @@ from enum import StrEnum
 from math import isfinite
 
 import equinox as eqx
+import jax
 import jax.numpy as jnp
 import numpy as np
 from jax import Array
@@ -21,6 +22,9 @@ from ..._strict import StrictModule
 from ..._trainable import NonTrainableState
 from ...atomistic import AtomisticSystemPlan
 from ...typing import checked
+
+
+_MAX_BECKE_PAIRWISE_ELEMENTS = 4_194_304
 
 
 class AtomicRadialGridKind(StrEnum):
@@ -205,28 +209,48 @@ class PreparedMolecularDFTGrid(StrictModule, NonTrainableState):
         )
         centers = coordinate[active_indices]
         points = coordinate[self.owner_indices] + self.local_points
-        distances = jnp.sqrt(
-            jnp.sum((points[:, None, :] - centers[None, :, :]) ** 2, axis=2)
+        num_points = points.shape[0]
+        num_atoms = centers.shape[0]
+        zero = jnp.asarray(0.0, dtype=points.dtype)
+        one = jnp.asarray(1.0, dtype=points.dtype)
+        diagonal = jnp.eye(num_atoms, dtype=jnp.bool_)
+        point_displacement = points[:, None, :] - centers[None, :, :]
+        point_sq = jnp.sum(point_displacement**2, axis=2)
+        point_zero = point_sq == zero
+        distances = jnp.where(
+            point_zero, zero, jnp.sqrt(jnp.where(point_zero, one, point_sq))
         )
         center_displacement = centers[:, None, :] - centers[None, :, :]
-        center_distance = jnp.sqrt(jnp.sum(center_displacement**2, axis=2))
-        safe_distance = jnp.where(
-            jnp.eye(centers.shape[0], dtype=jnp.bool_), 1.0, center_distance
-        )
-        products = []
-        for atom in range(centers.shape[0]):
-            product = jnp.ones((points.shape[0],), dtype=points.dtype)
-            for other in range(centers.shape[0]):
-                if atom == other:
-                    continue
-                mu = (distances[:, atom] - distances[:, other]) / safe_distance[
-                    atom, other
-                ]
-                product = (
-                    product * 0.5 * (1.0 - self._switch(mu, self.plan.becke_iterations))
+        center_sq = jnp.sum(center_displacement**2, axis=2)
+        safe_distance = jnp.sqrt(jnp.where(diagonal, one, center_sq))
+        center_distance = jnp.where(diagonal, zero, safe_distance)
+        if num_points * num_atoms * num_atoms <= _MAX_BECKE_PAIRWISE_ELEMENTS:
+            mu = (distances[:, :, None] - distances[:, None, :]) / safe_distance[
+                None, :, :
+            ]
+            factors = jnp.where(
+                diagonal[None, :, :],
+                one,
+                0.5 * (1.0 - self._switch(mu, self.plan.becke_iterations)),
+            )
+            raw = jnp.prod(factors, axis=2)
+        else:
+
+            def atom_product(_carry: None, atom_index: Array) -> tuple[None, Array]:
+                mu = (distances[:, atom_index][:, None] - distances) / safe_distance[
+                    atom_index
+                ][None, :]
+                factors = jnp.where(
+                    diagonal[atom_index][None, :],
+                    one,
+                    0.5 * (1.0 - self._switch(mu, self.plan.becke_iterations)),
                 )
-            products.append(product)
-        raw = jnp.stack(tuple(products), axis=1)
+                return None, jnp.prod(factors, axis=1)
+
+            _, raw_transposed = jax.lax.scan(
+                atom_product, None, jnp.arange(num_atoms, dtype=jnp.int32)
+            )
+            raw = raw_transposed.T
         denominator = jnp.sum(raw, axis=1)
         partition = raw / denominator[:, None]
         owner_ordinals = jnp.searchsorted(active_indices, self.owner_indices)
@@ -234,9 +258,7 @@ class PreparedMolecularDFTGrid(StrictModule, NonTrainableState):
             :, 0
         ]
         weights = self.product_weights * owner_partition
-        off_diagonal = jnp.where(
-            jnp.eye(centers.shape[0], dtype=jnp.bool_), jnp.inf, center_distance
-        )
+        off_diagonal = jnp.where(diagonal, jnp.inf, center_distance)
         minimum_distance = jnp.min(off_diagonal, initial=jnp.inf)
         residual = jnp.max(jnp.abs(jnp.sum(partition, axis=1) - 1.0), initial=0.0)
         successful = (

@@ -17,6 +17,7 @@ import numpy as np
 from jax import Array
 from jax.typing import ArrayLike
 
+from ..._bvh import bvh_overlap_pair_blocks, prepare_bvh
 from ..._fingerprint import canonical_fingerprint
 from ..._strict import StrictModule
 from ..._trainable import NonTrainableState
@@ -1241,32 +1242,48 @@ def _bipartite_pairs(
         hit = np.sum(delta * delta, axis=-1) <= radius * radius
         left, right = np.nonzero(hit)
         return left.astype(np.int64), right.astype(np.int64)
-    all_min = np.minimum(left_min.min(axis=0), right_min.min(axis=0))
-    all_max = np.maximum(left_max.max(axis=0), right_max.max(axis=0))
-    axis = int(np.argmax(all_max - all_min))
-    order = np.argsort(right_min[:, axis], kind="stable")
-    sorted_lower = right_min[order, axis]
-    lefts: list[int] = []
-    rights: list[int] = []
-    for left in range(left_min.shape[0]):
-        stop = int(
-            np.searchsorted(sorted_lower, left_max[left, axis] + radius, side="right")
-        )
-        candidates = order[:stop]
-        candidates = candidates[
-            right_max[candidates, axis] + radius >= left_min[left, axis]
-        ]
+    left_bvh = prepare_bvh(left_min, left_max, dtype=np.float64)
+    right_bvh = (
+        left_bvh
+        if left_min.shape == right_min.shape
+        and np.array_equal(left_min, right_min)
+        and np.array_equal(left_max, right_max)
+        else prepare_bvh(right_min, right_max, dtype=np.float64)
+    )
+    pair_dtype = np.result_type(left_min.dtype, right_min.dtype)
+    rtol = (
+        2.0 * float(np.finfo(pair_dtype).eps)
+        if np.issubdtype(pair_dtype, np.floating)
+        else 0.0
+    )
+    radius_squared = radius * radius
+    left_blocks: list[np.ndarray] = []
+    right_blocks: list[np.ndarray] = []
+    for left_block, right_block in bvh_overlap_pair_blocks(
+        left_bvh,
+        right_bvh,
+        include_touching=True,
+        absolute_tolerance=float(radius),
+        relative_tolerance=rtol,
+    ):
         delta = np.maximum(
             0.0,
             np.maximum(
-                left_min[left] - right_max[candidates],
-                right_min[candidates] - left_max[left],
+                left_min[left_block] - right_max[right_block],
+                right_min[right_block] - left_max[left_block],
             ),
         )
-        hit = candidates[np.sum(delta * delta, axis=-1) <= radius * radius]
-        lefts.extend([left] * hit.size)
-        rights.extend(int(value) for value in hit)
-    return np.asarray(lefts, dtype=np.int64), np.asarray(rights, dtype=np.int64)
+        hit = np.sum(delta * delta, axis=-1) <= radius_squared
+        if np.any(hit):
+            left_blocks.append(left_block[hit])
+            right_blocks.append(right_block[hit])
+    if not left_blocks:
+        empty = np.zeros((0,), dtype=np.int64)
+        return empty, empty
+    left_all = np.concatenate(left_blocks).astype(np.int64, copy=False)
+    right_all = np.concatenate(right_blocks).astype(np.int64, copy=False)
+    order = np.lexsort((right_all, left_all))
+    return left_all[order], right_all[order]
 
 
 def _host_route_records(

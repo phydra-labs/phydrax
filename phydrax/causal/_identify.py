@@ -27,11 +27,12 @@ from ._core import (
     VariableScale,
 )
 from ._graph import (
+    _mixed_graph_view,
+    _separation,
     CausalADMG,
     CausalCPDAG,
     CausalDAG,
     CausalPAG,
-    d_separated,
     descendants,
     m_separated,
     SeparationStatus,
@@ -389,29 +390,35 @@ def enumerate_adjustment_sets(
     backdoor_directed = tuple(
         edge for edge in graph.directed_edges if edge[0] != treatment
     )
-    if isinstance(graph, CausalDAG):
-        backdoor: CausalDAG | CausalADMG = CausalDAG(
-            schema=graph.schema,
-            directed_edges=backdoor_directed,
-        )
-    else:
-        backdoor = CausalADMG(
-            schema=graph.schema,
-            directed_edges=backdoor_directed,
-            bidirected_edges=graph.bidirected_edges,
-        )
+    backdoor_view = _mixed_graph_view(
+        graph.schema.names,
+        backdoor_directed,
+        () if isinstance(graph, CausalDAG) else graph.bidirected_edges,
+        (),
+    )
+    candidate_bits = {name: 1 << pos for pos, name in enumerate(candidates)}
     valid: list[tuple[str, ...]] = []
+    valid_masks: list[int] = []
     for size in range(len(candidates) + 1):
         for candidate in itertools.combinations(candidates, size):
-            separated = (
-                d_separated(backdoor, (treatment,), (outcome,), candidate)
-                if isinstance(backdoor, CausalDAG)
-                else m_separated(backdoor, (treatment,), (outcome,), candidate)
-            )
-            if separated.separated and not any(
-                set(existing) <= set(candidate) for existing in valid
+            mask = 0
+            for name in candidate:
+                mask |= candidate_bits[name]
+            if any(
+                (existing_mask & mask) == existing_mask for existing_mask in valid_masks
             ):
+                continue
+            separated = _separation(
+                backdoor_view,
+                schema=graph.schema,
+                left=(treatment,),
+                right=(outcome,),
+                conditioned=candidate,
+                maximum_paths=100_000,
+            )
+            if separated.separated:
                 valid.append(candidate)
+                valid_masks.append(mask)
                 if len(valid) > maximum_sets:
                     raise ValueError("Adjustment-set enumeration exceeded maximum_sets.")
     return tuple(valid)
@@ -770,14 +777,11 @@ def evaluate_finite_distribution(
         axis = names.index(name)
         values = np.take(values, int(fixed_values[name]), axis=axis)
         names.pop(axis)
-    retained = [name for name in names if name in factor.random]
-    for name in tuple(names):
-        if name not in retained:
-            axis = names.index(name)
-            values = values.sum(axis=axis)
-            names.pop(axis)
-    if tuple(names) != tuple(retained):
-        raise ValueError("Finite conditional functional retained unexpected coordinates.")
+    retained_set = set(factor.random)
+    sum_axes = tuple(axis for axis, name in enumerate(names) if name not in retained_set)
+    if sum_axes:
+        values = values.sum(axis=sum_axes)
+    names = [name for name in names if name in retained_set]
     total = float(np.sum(values))
     if not np.isfinite(total) or total <= 0 or not np.all(np.isfinite(values)):
         return FiniteDistributionResult(
@@ -1176,18 +1180,7 @@ def _evaluate_expression(expression: Expression, law: FiniteObservedLaw) -> _Fac
         return _Factor(factor.variables, expression.outcomes, values)
     if isinstance(expression, MarginalizeExpression):
         factor = _evaluate_expression(expression.operand, law)
-        values = factor.values
-        variables = list(factor.variables)
-        for variable in sorted(
-            set(expression.variables) & set(variables),
-            key=variables.index,
-            reverse=True,
-        ):
-            axis = variables.index(variable)
-            values = values.sum(axis=axis)
-            variables.pop(axis)
-        random = tuple(node for node in factor.random if node in variables)
-        return _Factor(tuple(variables), random, values)
+        return _marginalize_factor(factor, set(expression.variables))
     if isinstance(expression, ProductExpression):
         factors = [_evaluate_expression(operand, law) for operand in expression.operands]
         union = tuple(
@@ -1251,15 +1244,15 @@ def _evaluate_expression(expression: Expression, law: FiniteObservedLaw) -> _Fac
 
 
 def _marginalize_factor(factor: _Factor, variables: set[str]) -> _Factor:
-    values = factor.values
-    names = list(factor.variables)
-    for variable in sorted(variables & set(names), key=names.index, reverse=True):
-        axis = names.index(variable)
-        values = values.sum(axis=axis)
-        names.pop(axis)
+    axes = tuple(axis for axis, name in enumerate(factor.variables) if name in variables)
+    if not axes:
+        return factor
+    values = factor.values.sum(axis=axes)
+    kept = tuple(name for name in factor.variables if name not in variables)
+    kept_set = set(kept)
     return _Factor(
-        tuple(names),
-        tuple(name for name in factor.random if name in names),
+        kept,
+        tuple(name for name in factor.random if name in kept_set),
         values,
     )
 
@@ -1269,10 +1262,10 @@ def _align_factor(
     union: tuple[str, ...],
     cardinality: dict[str, int],
 ) -> np.ndarray:
-    present = tuple(name for name in union if name in factor.variables)
-    permutation = tuple(factor.variables.index(name) for name in present)
+    factor_index = {name: pos for pos, name in enumerate(factor.variables)}
+    permutation = tuple(factor_index[name] for name in union if name in factor_index)
     values = np.transpose(factor.values, permutation) if permutation else factor.values
-    shape = tuple(cardinality[name] if name in factor.variables else 1 for name in union)
+    shape = tuple(cardinality[name] if name in factor_index else 1 for name in union)
     return np.reshape(values, shape)
 
 
@@ -1304,11 +1297,9 @@ def _evaluate_regime_mean(
     axis = names.index(treatment)
     values = np.take(values, treatment_value, axis=axis)
     names.pop(axis)
-    for variable in tuple(names):
-        if variable != outcome:
-            other_axis = names.index(variable)
-            values = values.sum(axis=other_axis)
-            names.pop(other_axis)
+    sum_axes = tuple(idx for idx, variable in enumerate(names) if variable != outcome)
+    if sum_axes:
+        values = values.sum(axis=sum_axes)
     total = float(np.sum(values))
     if not np.isfinite(total) or total <= 0:
         return None
@@ -1324,55 +1315,48 @@ def _evaluate_adjustment_mean(
     treatment_value: int,
 ) -> float | None:
     names = law.schema.names
-    probabilities = np.asarray(law.probabilities)
-    outcome_axis = names.index(expression.outcome)
-    treatment_axis = names.index(expression.treatment)
-    adjustment_axes = tuple(names.index(name) for name in expression.adjustment)
+    name_to_axis = {name: pos for pos, name in enumerate(names)}
+    probabilities = np.asarray(law.probabilities, dtype=np.float64)
+    outcome_axis = name_to_axis[expression.outcome]
+    treatment_axis = name_to_axis[expression.treatment]
+    adjustment_axes_set = {name_to_axis[name] for name in expression.adjustment}
+    if outcome_axis == treatment_axis or outcome_axis in adjustment_axes_set:
+        raise ValueError(
+            "Outcome must be distinct from treatment and adjustment variables."
+        )
     outcome_values = np.arange(probabilities.shape[outcome_axis], dtype=np.float64)
-    total = 0.0
-    adjustment_ranges = [range(probabilities.shape[axis]) for axis in adjustment_axes]
-    assignments = itertools.product(*adjustment_ranges) if adjustment_ranges else [()]
-    for assignment in assignments:
-        index: list[int | slice] = [slice(None)] * probabilities.ndim
-        index[treatment_axis] = treatment_value
-        for axis, value in zip(adjustment_axes, assignment, strict=True):
-            index[axis] = value
-        conditional_slice = probabilities[tuple(index)]
-        remaining_names = [
-            name
-            for position, name in enumerate(names)
-            if position != treatment_axis and position not in adjustment_axes
-        ]
-        conditional_outcome_axis = remaining_names.index(expression.outcome)
-        other_axes = tuple(
-            axis
-            for axis in range(conditional_slice.ndim)
-            if axis != conditional_outcome_axis
-        )
-        outcome_mass = (
-            conditional_slice.sum(axis=other_axes) if other_axes else conditional_slice
-        )
-        denominator = float(outcome_mass.sum())
-        marginal_index: list[int | slice] = [slice(None)] * probabilities.ndim
-        for axis, value in zip(adjustment_axes, assignment, strict=True):
-            marginal_index[axis] = value
-        marginal_slice = probabilities[tuple(marginal_index)]
-        remaining_marginal = [
-            name for position, name in enumerate(names) if position not in adjustment_axes
-        ]
-        axes_to_sum = tuple(range(len(remaining_marginal)))
-        p_adjustment = (
-            float(marginal_slice.sum(axis=axes_to_sum))
-            if axes_to_sum
-            else float(marginal_slice)
-        )
-        if p_adjustment > 0 and denominator <= 0:
-            return None
-        if p_adjustment > 0:
-            total += p_adjustment * float(
-                np.dot(outcome_values, outcome_mass / denominator)
-            )
-    return total
+    marginal_sum_axes = tuple(
+        axis for axis in range(probabilities.ndim) if axis not in adjustment_axes_set
+    )
+    p_adjustment = np.asarray(
+        probabilities.sum(axis=marginal_sum_axes) if marginal_sum_axes else probabilities,
+        dtype=np.float64,
+    )
+    treated = np.take(probabilities, treatment_value, axis=treatment_axis)
+    treated_orig_axes = [
+        axis for axis in range(probabilities.ndim) if axis != treatment_axis
+    ]
+    other_axes = tuple(
+        pos
+        for pos, orig_axis in enumerate(treated_orig_axes)
+        if orig_axis != outcome_axis and orig_axis not in adjustment_axes_set
+    )
+    joint_y_z = treated.sum(axis=other_axes) if other_axes else treated
+    joint_outcome_axis = sum(1 for axis in adjustment_axes_set if axis < outcome_axis)
+    denominator = np.asarray(joint_y_z.sum(axis=joint_outcome_axis), dtype=np.float64)
+    positive = p_adjustment > 0.0
+    if np.any(positive & (denominator <= 0.0)):
+        return None
+    expected_y_num = np.tensordot(
+        joint_y_z, outcome_values, axes=([joint_outcome_axis], [0])
+    )
+    conditional_mean = np.divide(
+        expected_y_num,
+        denominator,
+        out=np.zeros_like(expected_y_num, dtype=np.float64),
+        where=positive,
+    )
+    return float(np.sum(np.where(positive, p_adjustment * conditional_mean, 0.0)))
 
 
 def _finite_failure(

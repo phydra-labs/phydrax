@@ -710,6 +710,11 @@ def wake_impedance(
     else:
         impedance = -1j * transform.values
     phase_step = jnp.abs(jnp.asarray(angular)) * float(np.max(np.diff(delays)))
+    evidence = prepared.evidence
+    if evidence is None:
+        raise ValueError(
+            "Wake impedance requires a gridded Type-3 transform with grid evidence."
+        )
     return WakeImpedanceResult(
         jnp.asarray(frequency),
         impedance.astype(jnp.complex128),
@@ -717,8 +722,8 @@ def wake_impedance(
         transform.supported & (phase_step <= math.pi),
         plan.kind,
         _impedance_units(plan.kind),
-        prepared.evidence.requested_tolerance,
-        prepared.evidence,
+        evidence.requested_tolerance,
+        evidence,
         plan.plan_id,
     )
 
@@ -808,12 +813,17 @@ def wake_from_impedance(
         causality_convention="behind-positive",
         source="impedance-inversion",
     )
+    evidence = prepared.evidence
+    if evidence is None:
+        raise ValueError(
+            "Wake inversion requires a gridded Type-3 transform with grid evidence."
+        )
     return WakeInversionResult(
         plan,
         jnp.all(transform.supported),
         jnp.asarray(origin, dtype=jnp.float64),
-        prepared.evidence.requested_tolerance,
-        prepared.evidence,
+        evidence.requested_tolerance,
+        evidence,
     )
 
 

@@ -9,8 +9,10 @@ from typing import Any, Literal, TypeAlias
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jax import Array
 
+from ..._compute import _ml as _native_ml
 from ..._differentiation import (
     DerivativeRoute,
     DerivativeSurface,
@@ -392,66 +394,159 @@ def _agglomerate_one(
     mass = w
     active = w > 0.0
     roots = jnp.arange(n, dtype=jnp.int32)
+    tiny = jnp.finfo(w.dtype).tiny
+    sample_count = jnp.asarray(n, dtype=roots.dtype)
+    upper = jnp.triu(jnp.ones((n, n), dtype=jnp.bool_), 1)
 
-    def merge_step(
-        _: Array, state: tuple[Array, Array, Array, Array]
-    ) -> tuple[Array, Array, Array, Array]:
-        centers, mass, active, roots = state
-        difference = centers[:, None, :] - centers[None, :, :]
-        distance = jnp.real(jnp.sum(jnp.conj(difference) * difference, axis=-1))
-        if linkage == "ward":
-            distance = (
-                distance
-                * (mass[:, None] * mass[None, :])
-                / jnp.maximum(mass[:, None] + mass[None, :], jnp.finfo(w.dtype).tiny)
+    if linkage == "centroid":
+
+        def centroid_step(
+            _: Array, state: tuple[Array, Array, Array, Array]
+        ) -> tuple[Array, Array, Array, Array]:
+            cur_centers, cur_mass, cur_active, cur_roots = state
+            difference = cur_centers[:, None, :] - cur_centers[None, :, :]
+            distance = jnp.real(jnp.sum(jnp.conj(difference) * difference, axis=-1))
+            candidates = cur_active[:, None] & cur_active[None, :] & upper
+            should_merge = jnp.sum(cur_active) > cluster_count
+            # Row-major flattening makes the first equal-distance pair lexicographic by (left, right).
+            flat = jnp.argmin(
+                jnp.where(
+                    candidates, distance, jnp.asarray(jnp.inf, dtype=distance.dtype)
+                ).reshape((-1,))
+            ).astype(cur_roots.dtype)
+            left = flat // sample_count
+            right = flat % sample_count
+            total = cur_mass[left] + cur_mass[right]
+            merged = (
+                cur_mass[left] * cur_centers[left] + cur_mass[right] * cur_centers[right]
+            ) / jnp.maximum(total, tiny)
+            cur_centers = jax.lax.cond(
+                should_merge,
+                lambda c: c.at[left].set(merged),
+                lambda c: c,
+                cur_centers,
             )
-        candidates = (
-            active[:, None]
-            & active[None, :]
-            & jnp.triu(jnp.ones((n, n), dtype=jnp.bool_), 1)
-        )
-        should_merge = jnp.sum(active) > cluster_count
-        # Row-major flattening makes the first equal-distance pair lexicographic by (left, right).
-        flat = jnp.argmin(jnp.where(candidates, distance, jnp.inf).reshape((-1,))).astype(
-            roots.dtype
-        )
-        sample_count = jnp.asarray(n, dtype=roots.dtype)
-        left = flat // sample_count
-        right = flat % sample_count
-        total = mass[left] + mass[right]
-        merged = (
-            mass[left] * centers[left] + mass[right] * centers[right]
-        ) / jnp.maximum(total, jnp.finfo(w.dtype).tiny)
-        centers = jax.lax.cond(
-            should_merge, lambda c: c.at[left].set(merged), lambda c: c, centers
-        )
-        mass = jax.lax.cond(
-            should_merge,
-            lambda m: m.at[left].set(total).at[right].set(0.0),
-            lambda m: m,
-            mass,
-        )
-        active = jax.lax.cond(
-            should_merge, lambda a: a.at[right].set(False), lambda a: a, active
-        )
-        roots = jax.lax.cond(
-            should_merge, lambda r: jnp.where(r == right, left, r), lambda r: r, roots
-        )
-        return centers, mass, active, roots
+            cur_mass = jax.lax.cond(
+                should_merge,
+                lambda m: m.at[left].set(total).at[right].set(0.0),
+                lambda m: m,
+                cur_mass,
+            )
+            cur_active = jax.lax.cond(
+                should_merge,
+                lambda a: a.at[right].set(False),
+                lambda a: a,
+                cur_active,
+            )
+            cur_roots = jax.lax.cond(
+                should_merge,
+                lambda r: jnp.where(r == right, left, r),
+                lambda r: r,
+                cur_roots,
+            )
+            return cur_centers, cur_mass, cur_active, cur_roots
 
-    centers, mass, active, roots = jax.lax.fori_loop(
-        0, n, merge_step, (centers, mass, active, roots)
-    )
+        centers, mass, active, roots = jax.lax.fori_loop(
+            0, n, centroid_step, (centers, mass, active, roots)
+        )
+    else:
+        difference = x[:, None, :] - x[None, :, :]
+        sq_dist = jnp.maximum(
+            jnp.real(jnp.sum(jnp.conj(difference) * difference, axis=-1)),
+            jnp.asarray(0.0, dtype=w.dtype),
+        )
+        if linkage == "ward":
+            dist_mat = (
+                sq_dist
+                * (mass[:, None] * mass[None, :])
+                / jnp.maximum(mass[:, None] + mass[None, :], tiny)
+            )
+        else:
+            dist_mat = jnp.sqrt(sq_dist)
+        dist_zero = jnp.asarray(0.0, dtype=dist_mat.dtype)
+        dist_inf = jnp.asarray(jnp.inf, dtype=dist_mat.dtype)
+
+        def lw_step(
+            _: Array, state: tuple[Array, Array, Array, Array, Array]
+        ) -> tuple[Array, Array, Array, Array, Array]:
+            cur_centers, cur_mass, cur_active, cur_roots, cur_dist = state
+            candidates = cur_active[:, None] & cur_active[None, :] & upper
+            should_merge = jnp.sum(cur_active) > cluster_count
+            # Row-major flattening makes the first equal-distance pair lexicographic by (left, right).
+            flat = jnp.argmin(
+                jnp.where(candidates, cur_dist, dist_inf).reshape((-1,))
+            ).astype(cur_roots.dtype)
+            left = flat // sample_count
+            right = flat % sample_count
+            ma = cur_mass[left]
+            mb = cur_mass[right]
+            total = ma + mb
+            merged = (ma * cur_centers[left] + mb * cur_centers[right]) / jnp.maximum(
+                total, tiny
+            )
+            dak = cur_dist[left]
+            dbk = cur_dist[right]
+            dab = cur_dist[left, right]
+            if linkage == "ward":
+                nd = jnp.maximum(
+                    ((ma + cur_mass) * dak + (mb + cur_mass) * dbk - cur_mass * dab)
+                    / jnp.maximum(total + cur_mass, tiny),
+                    dist_zero,
+                )
+            elif linkage == "average":
+                nd = (ma * dak + mb * dbk) / jnp.maximum(total, tiny)
+            elif linkage == "complete":
+                nd = jnp.maximum(dak, dbk)
+            else:
+                nd = jnp.minimum(dak, dbk)
+            nd = nd.astype(cur_dist.dtype).at[left].set(dist_zero)
+            updated_dist = cur_dist.at[left, :].set(nd).at[:, left].set(nd)
+            cur_centers = jax.lax.cond(
+                should_merge,
+                lambda c: c.at[left].set(merged),
+                lambda c: c,
+                cur_centers,
+            )
+            cur_mass = jax.lax.cond(
+                should_merge,
+                lambda m: m.at[left].set(total).at[right].set(0.0),
+                lambda m: m,
+                cur_mass,
+            )
+            cur_active = jax.lax.cond(
+                should_merge,
+                lambda a: a.at[right].set(False),
+                lambda a: a,
+                cur_active,
+            )
+            cur_roots = jax.lax.cond(
+                should_merge,
+                lambda r: jnp.where(r == right, left, r),
+                lambda r: r,
+                cur_roots,
+            )
+            cur_dist = jax.lax.cond(
+                should_merge,
+                lambda _: updated_dist,
+                lambda d: d,
+                cur_dist,
+            )
+            return cur_centers, cur_mass, cur_active, cur_roots, cur_dist
+
+        centers, mass, active, roots, _ = jax.lax.fori_loop(
+            0, n, lw_step, (centers, mass, active, roots, dist_mat)
+        )
+
     indices = jnp.arange(n, dtype=roots.dtype)
-    active_indices = jnp.argsort(
-        jnp.where(active, indices, jnp.asarray(n, dtype=roots.dtype)), stable=True
-    )[:cluster_count].astype(roots.dtype)
+    active_indices = jnp.argsort(jnp.where(active, indices, sample_count), stable=True)[
+        :cluster_count
+    ].astype(roots.dtype)
     final_centers = centers[active_indices]
     final_mass = mass[active_indices]
     labels = jnp.argmax(roots[:, None] == active_indices[None, :], axis=-1).astype(
         jnp.int32
     )
-    labels = jnp.where(w > 0.0, labels, -1)
+    labels = jnp.where(w > 0.0, labels, jnp.asarray(-1, dtype=jnp.int32))
     return final_centers, final_mass, labels, jnp.sum(active)
 
 
@@ -484,11 +579,35 @@ class AgglomerativeClustering(AbstractRecipe):
         case_count = 1
         for size in batch.case_shape:
             case_count *= size
-        centers, mass, labels, final_count = jax.vmap(
-            lambda values, weights: _agglomerate_one(
-                values, weights, self.cluster_count, self.linkage
+        x_cases = x.reshape((case_count, n, p))
+        w_cases = w.reshape((case_count, n))
+        if (
+            case_count > 0
+            and n > 0
+            and p > 0
+            and not jnp.iscomplexobj(x_cases)
+            and not jnp.iscomplexobj(w_cases)
+            and _native_ml.ml_compute_available()
+            and _native_ml.is_concrete_cpu(x_cases, w_cases)
+        ):
+            native_out = _native_ml.agglomerative(
+                np.asarray(x_cases),
+                np.asarray(w_cases, dtype=np.float64),
+                cluster_count=self.cluster_count,
+                linkage=self.linkage,
+                weight_is_f32=w.dtype == jnp.float32,
             )
-        )(x.reshape((case_count, n, p)), w.reshape((case_count, n)))
+            center_dtype = jnp.result_type(x, w)
+            centers = jnp.asarray(native_out.centers, dtype=center_dtype)
+            mass = jnp.asarray(native_out.mass, dtype=w.dtype)
+            labels = jnp.asarray(native_out.labels, dtype=jnp.int32)
+            final_count = jnp.asarray(native_out.final_count, dtype=jnp.int32)
+        else:
+            centers, mass, labels, final_count = jax.vmap(
+                lambda values, weights: _agglomerate_one(
+                    values, weights, self.cluster_count, self.linkage
+                )
+            )(x_cases, w_cases)
         centers = centers.reshape(batch.case_shape + (self.cluster_count, p))
         mass = mass.reshape(batch.case_shape + (self.cluster_count,))
         labels = labels.reshape(batch.case_shape + (n,))

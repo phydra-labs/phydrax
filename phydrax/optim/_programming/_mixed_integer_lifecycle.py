@@ -157,11 +157,15 @@ def prepare_mixed_integer_template(
         if isinstance(plan.policy.method, ConicOuterApproximation):
             state = prepare_conic_outer_approximation(program, plan.policy.method)
         else:
+            from ._highs import HiGHSMixedInteger, prepare_highs_mixed_integer
             from ._scip import prepare_scip_mixed_integer, SCIPMixedInteger
 
-            if not isinstance(plan.policy.method, SCIPMixedInteger):
+            if isinstance(plan.policy.method, SCIPMixedInteger):
+                state = prepare_scip_mixed_integer(program, plan.policy.method)
+            elif isinstance(plan.policy.method, HiGHSMixedInteger):
+                state = prepare_highs_mixed_integer(program, plan.policy.method)
+            else:
                 raise TypeError("Unsupported mixed-integer method.")
-            state = prepare_scip_mixed_integer(program, plan.policy.method)
     return MixedIntegerProgramTemplate(
         plan,
         state,
@@ -250,11 +254,15 @@ def solve_prepared_mixed_integer_program(
         if isinstance(method, ConicOuterApproximation):
             result = solve_conic_outer_approximation(prepared, candidates)
         else:
+            from ._highs import HiGHSMixedInteger, solve_highs_mixed_integer
             from ._scip import SCIPMixedInteger, solve_scip_mixed_integer
 
-            if not isinstance(method, SCIPMixedInteger):
+            if isinstance(method, SCIPMixedInteger):
+                result = solve_scip_mixed_integer(prepared, candidates)
+            elif isinstance(method, HiGHSMixedInteger):
+                result = solve_highs_mixed_integer(prepared, candidates)
+            else:
                 raise TypeError("Unsupported mixed-integer method.")
-            result = solve_scip_mixed_integer(prepared, candidates)
     return MixedIntegerProgramExecution(prepared, result)
 
 

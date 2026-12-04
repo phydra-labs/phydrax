@@ -18,6 +18,9 @@ from ._common import (
     _empty_index_sets,
     _index_sets,
     _is_floating,
+    _native_get_id,
+    _native_set_id,
+    _native_store,
     _numel,
     _propagate_const_binary,
     _store_bounds,
@@ -95,6 +98,11 @@ def _propagate_const(eqn: JaxprEqn, state_consts: StateConsts) -> None:
 
 def _zero_derivative(eqn: JaxprEqn, state_indices: StateIndices) -> None:
     """Set empty index sets for zero-derivative outputs."""
+    store = _native_store(state_indices)
+    if store is not None:
+        for outvar in eqn.outvars:
+            _native_set_id(state_indices, outvar, store.empty(_atom_numel(outvar)))
+        return
     for outvar in eqn.outvars:
         state_indices[outvar] = _empty_index_sets(_atom_numel(outvar))
 
@@ -112,12 +120,28 @@ def _binary_elementwise(
     so the first input doesn't contribute to output dependencies.
     Likewise for ``is_der2_zero_globally`` and the second input.
     """
+    in1_shape = _atom_shape(eqn.invars[0])
+    in2_shape = _atom_shape(eqn.invars[1])
+    store = _native_store(state_indices)
+    if store is not None:
+        out_shape = _atom_shape(eqn.outvars[0])
+        id1 = _native_get_id(state_indices, eqn.invars[0])
+        id2 = _native_get_id(state_indices, eqn.invars[1])
+        out_id = store.elementwise_binary(
+            id1,
+            id2,
+            in1_shape,
+            in2_shape,
+            out_shape,
+            zero_d1=is_der1_zero_globally,
+            zero_d2=is_der2_zero_globally,
+        )
+        _native_set_id(state_indices, eqn.outvars[0], out_id)
+        return
+
     in1 = _index_sets(state_indices, eqn.invars[0])
     in2 = _index_sets(state_indices, eqn.invars[1])
     out_size = 0 if len(in1) == 0 or len(in2) == 0 else max(len(in1), len(in2))
-
-    in1_shape = _atom_shape(eqn.invars[0])
-    in2_shape = _atom_shape(eqn.invars[1])
 
     # Fast path: same shape or scalar.
     # Modular indexing handles both correctly:
@@ -282,8 +306,15 @@ def _prop_ternary_elementwise(eqn: JaxprEqn, state_indices: StateIndices) -> Non
         invars[1]: second input (b)
         invars[2]: third input (x)
     """
-    inputs = [_index_sets(state_indices, invar) for invar in eqn.invars]
     out_size = _atom_numel(eqn.outvars[0])
+    store = _native_store(state_indices)
+    if store is not None:
+        in_ids = [_native_get_id(state_indices, invar) for invar in eqn.invars]
+        _native_set_id(
+            state_indices, eqn.outvars[0], store.elementwise_nary(in_ids, out_size)
+        )
+        return
+    inputs = [_index_sets(state_indices, invar) for invar in eqn.invars]
     state_indices[eqn.outvars[0]] = _union_elementwise(inputs, out_size)
 
 
@@ -399,12 +430,26 @@ def _prop_integer_pow(
     https://docs.jax.dev/en/latest/_autosummary/jax.lax.integer_pow.html
     """
     y = eqn.params.get("y", 1)
-    in_indices = _index_sets(state_indices, eqn.invars[0])
-
-    if y == 0:
-        state_indices[eqn.outvars[0]] = _empty_index_sets(len(in_indices))
+    store = _native_store(state_indices)
+    if store is not None:
+        if y == 0:
+            _native_set_id(
+                state_indices,
+                eqn.outvars[0],
+                store.empty(_atom_numel(eqn.outvars[0])),
+            )
+        else:
+            _native_set_id(
+                state_indices,
+                eqn.outvars[0],
+                _native_get_id(state_indices, eqn.invars[0]),
+            )
     else:
-        state_indices[eqn.outvars[0]] = _copy_index_sets(in_indices)
+        in_indices = _index_sets(state_indices, eqn.invars[0])
+        if y == 0:
+            state_indices[eqn.outvars[0]] = _empty_index_sets(len(in_indices))
+        else:
+            state_indices[eqn.outvars[0]] = _copy_index_sets(in_indices)
 
     # Const propagation.
     if state_consts is not None:
@@ -481,6 +526,13 @@ def _prop_unary_elementwise(eqn: JaxprEqn, state_indices: StateIndices) -> None:
     Jaxpr:
         invars[0]: input array
     """
+    if _native_store(state_indices) is not None:
+        _native_set_id(
+            state_indices,
+            eqn.outvars[0],
+            _native_get_id(state_indices, eqn.invars[0]),
+        )
+        return
     state_indices[eqn.outvars[0]] = _copy_index_sets(
         _index_sets(state_indices, eqn.invars[0])
     )
@@ -514,7 +566,25 @@ def _prop_polynomial(eqn: JaxprEqn, state_indices: StateIndices) -> None:
         invars[1:]: coefficients (a₀, …, a_N), lowest degree first
     """
     out_shape = _atom_shape(eqn.outvars[0])
-    out_indices = _empty_index_sets(_numel(out_shape))
+    out_size = _numel(out_shape)
+    store = _native_store(state_indices)
+    if store is not None:
+        expanded_ids: list[int] = []
+        for invar in eqn.invars:
+            in_id = _native_get_id(state_indices, invar)
+            in_shape = _atom_shape(invar)
+            if in_shape == out_shape or _numel(in_shape) == 1:
+                expanded_ids.append(in_id)
+            else:
+                flat = _broadcast_flat_map(in_shape, out_shape).astype(np.int64)
+                expanded_ids.append(store.gather(in_id, flat))
+        _native_set_id(
+            state_indices,
+            eqn.outvars[0],
+            store.elementwise_nary(expanded_ids, out_size),
+        )
+        return
+    out_indices = _empty_index_sets(out_size)
     for invar in eqn.invars:
         in_indices = _index_sets(state_indices, invar)
         flat = _broadcast_flat_map(_atom_shape(invar), out_shape)
@@ -551,9 +621,16 @@ def _prop_convert_element_type(
 
     https://docs.jax.dev/en/latest/_autosummary/jax.lax.convert_element_type.html
     """
-    state_indices[eqn.outvars[0]] = _copy_index_sets(
-        _index_sets(state_indices, eqn.invars[0])
-    )
+    if _native_store(state_indices) is not None:
+        _native_set_id(
+            state_indices,
+            eqn.outvars[0],
+            _native_get_id(state_indices, eqn.invars[0]),
+        )
+    else:
+        state_indices[eqn.outvars[0]] = _copy_index_sets(
+            _index_sets(state_indices, eqn.invars[0])
+        )
 
     in_val = _atom_const_val(eqn.invars[0], state_consts)
     if in_val is not None:
@@ -674,10 +751,16 @@ def _prop_clamp(eqn: JaxprEqn, state_indices: StateIndices) -> None:
 
     https://docs.jax.dev/en/latest/_autosummary/jax.lax.clamp.html
     """
+    out_size = _atom_numel(eqn.outvars[0])
+    store = _native_store(state_indices)
+    if store is not None:
+        in_ids = [_native_get_id(state_indices, invar) for invar in eqn.invars[:3]]
+        _native_set_id(
+            state_indices, eqn.outvars[0], store.elementwise_nary(in_ids, out_size)
+        )
+        return
     lo = _index_sets(state_indices, eqn.invars[0])
     x = _index_sets(state_indices, eqn.invars[1])
     hi = _index_sets(state_indices, eqn.invars[2])
 
-    state_indices[eqn.outvars[0]] = _union_elementwise(
-        [lo, x, hi], _atom_numel(eqn.outvars[0])
-    )
+    state_indices[eqn.outvars[0]] = _union_elementwise([lo, x, hi], out_size)

@@ -5,14 +5,16 @@
 from __future__ import annotations
 
 import enum
+import heapq
 import itertools
 from collections import deque
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from typing import TypeAlias
 
 import equinox as eqx
 
 from .._fingerprint import canonical_fingerprint
+from .._host_table_cache import host_table_cache, logical_table_bytes
 from .._strict import StrictModule
 from .._trainable import NonTrainableState
 from ._core import CausalSchema, VariableObservability
@@ -170,30 +172,28 @@ class CausalMAG(StrictModule, NonTrainableState):
         undirected = _canonical_symmetric(schema, undirected_edges)
         _topological_order(schema.names, directed)
         _validate_single_mixed_edge(schema.names, directed, bidirected, undirected)
-        ancestors = _ancestor_map(schema.names, directed)
+        graph = _mixed_graph_view(schema.names, directed, bidirected, undirected)
+        ancestors = graph.ancestors
         for left, right in bidirected:
             if left in ancestors[right] or right in ancestors[left]:
                 raise ValueError(
                     "MAG bidirected endpoints cannot be ancestors of each other."
                 )
         undirected_nodes = {node for edge in undirected for node in edge}
-        for node in undirected_nodes:
-            if any(target == node for _, target in directed):
-                raise ValueError(
-                    "A MAG node incident to an undirected edge cannot have parents."
-                )
-            if any(node in edge for edge in bidirected):
-                raise ValueError(
-                    "A MAG node incident to an undirected edge cannot have spouses."
-                )
+        if undirected_nodes:
+            directed_targets = {target for _, target in directed}
+            bidirected_nodes = {node for edge in bidirected for node in edge}
+            for node in undirected_nodes:
+                if node in directed_targets:
+                    raise ValueError(
+                        "A MAG node incident to an undirected edge cannot have parents."
+                    )
+                if node in bidirected_nodes:
+                    raise ValueError(
+                        "A MAG node incident to an undirected edge cannot have spouses."
+                    )
         status = GraphValidationStatus.LOCALLY_VALID
         if verify_maximality:
-            graph = _MixedGraphView(
-                names=schema.names,
-                directed=directed,
-                bidirected=bidirected,
-                undirected=undirected,
-            )
             complete, maximal = _verify_maximality(
                 graph,
                 schema=schema,
@@ -397,6 +397,75 @@ class _MixedGraphView:
         self.directed = directed
         self.bidirected = bidirected
         self.undirected = undirected
+        name_to_index = {name: position for position, name in enumerate(names)}
+        self.name_to_index = name_to_index
+        skeleton_set = _skeleton(
+            directed,
+            bidirected,
+            undirected,
+            names,
+            name_to_index=name_to_index,
+        )
+        self.skeleton: frozenset[SymmetricEdge] = frozenset(skeleton_set)
+        adjacency: dict[str, set[str]] = {name: set() for name in names}
+        for first, second in skeleton_set:
+            adjacency[first].add(second)
+            adjacency[second].add(first)
+        self.sorted_adjacency: dict[str, tuple[str, ...]] = {
+            name: tuple(sorted(neighbors, reverse=True))
+            for name, neighbors in adjacency.items()
+        }
+        edge_marks: dict[tuple[str, str], EndpointMark] = {}
+        for left, right in undirected:
+            edge_marks[(left, right)] = EndpointMark.TAIL
+            edge_marks[(right, left)] = EndpointMark.TAIL
+        for left, right in bidirected:
+            edge_marks[(left, right)] = EndpointMark.ARROW
+            edge_marks[(right, left)] = EndpointMark.ARROW
+        for source, target in directed:
+            edge_marks[(target, source)] = EndpointMark.TAIL
+        for source, target in directed:
+            edge_marks[(source, target)] = EndpointMark.ARROW
+        self.edge_marks = edge_marks
+        self.ancestors: dict[str, frozenset[str]] = {
+            node: frozenset(anc) for node, anc in _ancestor_map(names, directed).items()
+        }
+
+
+def _mixed_graph_view_bytes(view: _MixedGraphView, /) -> int:
+    return (
+        logical_table_bytes(view.names)
+        + logical_table_bytes(view.directed)
+        + logical_table_bytes(view.bidirected)
+        + logical_table_bytes(view.undirected)
+        + sum(
+            logical_table_bytes(neighbors) for neighbors in view.sorted_adjacency.values()
+        )
+        + sum(
+            sum(logical_table_bytes(item) for item in anc)
+            for anc in view.ancestors.values()
+        )
+    )
+
+
+@host_table_cache(
+    max_entries=256,
+    max_bytes=4 * 1024 * 1024,
+    weight=_mixed_graph_view_bytes,
+)
+def _mixed_graph_view(
+    names: tuple[str, ...],
+    directed: tuple[DirectedEdge, ...],
+    bidirected: tuple[SymmetricEdge, ...],
+    undirected: tuple[SymmetricEdge, ...],
+    /,
+) -> _MixedGraphView:
+    return _MixedGraphView(
+        names=names,
+        directed=directed,
+        bidirected=bidirected,
+        undirected=undirected,
+    )
 
 
 def ancestors(
@@ -405,7 +474,9 @@ def ancestors(
     /,
 ) -> tuple[str, ...]:
     requested = _canonical_nodes(graph.schema, nodes)
-    mapping = _ancestor_map(graph.schema.names, graph.directed_edges)
+    mapping = _mixed_graph_view(
+        graph.schema.names, graph.directed_edges, (), ()
+    ).ancestors
     result = set(requested)
     for node in requested:
         result.update(mapping[node])
@@ -439,12 +510,7 @@ def d_separated(
     maximum_paths: int = 100_000,
 ) -> SeparationResult:
     return _separation(
-        _MixedGraphView(
-            names=graph.schema.names,
-            directed=graph.directed_edges,
-            bidirected=(),
-            undirected=(),
-        ),
+        _mixed_graph_view(graph.schema.names, graph.directed_edges, (), ()),
         schema=graph.schema,
         left=left,
         right=right,
@@ -462,11 +528,11 @@ def m_separated(
     maximum_paths: int = 100_000,
 ) -> SeparationResult:
     return _separation(
-        _MixedGraphView(
-            names=graph.schema.names,
-            directed=graph.directed_edges,
-            bidirected=graph.bidirected_edges,
-            undirected=graph.undirected_edges if isinstance(graph, CausalMAG) else (),
+        _mixed_graph_view(
+            graph.schema.names,
+            graph.directed_edges,
+            graph.bidirected_edges,
+            graph.undirected_edges if isinstance(graph, CausalMAG) else (),
         ),
         schema=graph.schema,
         left=left,
@@ -588,17 +654,19 @@ def complete_dag_equivalence_class(
     *,
     maximum_extensions: int = 65_536,
 ) -> CausalCPDAG:
-    skeleton = _skeleton(graph.directed_edges, (), (), graph.schema.names)
+    index = {name: position for position, name in enumerate(graph.schema.names)}
+    skeleton = _skeleton(
+        graph.directed_edges, (), (), graph.schema.names, name_to_index=index
+    )
     v_structures = _v_structures(graph.schema.names, graph.directed_edges)
     directed: set[DirectedEdge] = set()
     for left, collider, right in v_structures:
         directed.add((left, collider))
         directed.add((right, collider))
-    undirected = {
-        edge
-        for edge in skeleton
-        if edge not in {_canonical_pair(*item, graph.schema.names) for item in directed}
+    directed_pairs = {
+        _canonical_pair_indexed(left, right, index) for left, right in directed
     }
+    undirected = {edge for edge in skeleton if edge not in directed_pairs}
     # Constructor computes all consistent extensions and exact completion.
     candidate = CausalPDAG(
         schema=graph.schema,
@@ -637,9 +705,15 @@ def _canonical_directed(
     return tuple(sorted(canonical, key=lambda edge: (index[edge[0]], index[edge[1]])))
 
 
+def _canonical_pair_indexed(
+    left: str, right: str, index: Mapping[str, int]
+) -> SymmetricEdge:
+    return (left, right) if index[left] < index[right] else (right, left)
+
+
 def _canonical_pair(left: str, right: str, names: Sequence[str]) -> SymmetricEdge:
     index = {name: position for position, name in enumerate(names)}
-    return (left, right) if index[left] < index[right] else (right, left)
+    return _canonical_pair_indexed(left, right, index)
 
 
 def _canonical_symmetric(
@@ -657,6 +731,19 @@ def _canonical_symmetric(
     return tuple(sorted(canonical, key=lambda edge: (index[edge[0]], index[edge[1]])))
 
 
+def _canonical_nodes_indexed(
+    name_to_index: Mapping[str, int],
+    nodes: Iterable[str],
+) -> tuple[str, ...]:
+    requested = set(nodes)
+    unknown = [name for name in requested if name not in name_to_index]
+    if unknown:
+        raise ValueError(f"Unknown causal variables: {sorted(unknown)}.")
+    if len(requested) <= 1:
+        return tuple(requested)
+    return tuple(sorted(requested, key=name_to_index.__getitem__))
+
+
 def _canonical_nodes(schema: CausalSchema, nodes: Iterable[str]) -> tuple[str, ...]:
     requested = set(nodes)
     unknown = requested - set(schema.names)
@@ -671,7 +758,10 @@ def _validate_single_mixed_edge(
     bidirected: Sequence[SymmetricEdge],
     undirected: Sequence[SymmetricEdge],
 ) -> None:
-    directed_pairs = {_canonical_pair(*edge, names) for edge in directed}
+    index = {name: position for position, name in enumerate(names)}
+    directed_pairs = {
+        _canonical_pair_indexed(left, right, index) for left, right in directed
+    }
     bidirected_set = set(bidirected)
     undirected_set = set(undirected)
     if (
@@ -687,23 +777,23 @@ def _topological_order(
     directed: Sequence[DirectedEdge],
 ) -> tuple[str, ...]:
     index = {name: position for position, name in enumerate(names)}
-    indegree = {name: 0 for name in names}
-    children = {name: [] for name in names}
+    n_nodes = len(names)
+    indegree = [0] * n_nodes
+    children: list[list[int]] = [[] for _ in range(n_nodes)]
     for source, target in directed:
-        indegree[target] += 1
-        children[source].append(target)
-    queue = [name for name in names if indegree[name] == 0]
-    queue.sort(key=lambda name: index[name])
+        target_idx = index[target]
+        indegree[target_idx] += 1
+        children[index[source]].append(target_idx)
+    heap = [pos for pos in range(n_nodes) if indegree[pos] == 0]
     order: list[str] = []
-    while queue:
-        node = queue.pop(0)
-        order.append(node)
-        for child in sorted(children[node], key=lambda name: index[name]):
-            indegree[child] -= 1
-            if indegree[child] == 0:
-                queue.append(child)
-                queue.sort(key=lambda name: index[name])
-    if len(order) != len(names):
+    while heap:
+        node_idx = heapq.heappop(heap)
+        order.append(names[node_idx])
+        for child_idx in children[node_idx]:
+            indegree[child_idx] -= 1
+            if indegree[child_idx] == 0:
+                heapq.heappush(heap, child_idx)
+    if len(order) != n_nodes:
         raise ValueError("Directed causal edges must be acyclic.")
     return tuple(order)
 
@@ -746,28 +836,36 @@ def _skeleton(
     bidirected: Sequence[SymmetricEdge],
     undirected: Sequence[SymmetricEdge],
     names: Sequence[str] | None = None,
+    *,
+    name_to_index: Mapping[str, int] | None = None,
 ) -> set[SymmetricEdge]:
-    if names is None:
-        names = tuple(dict.fromkeys(node for edge in directed for node in edge))
-        names += tuple(node for edge in bidirected for node in edge if node not in names)
-        names += tuple(node for edge in undirected for node in edge if node not in names)
-    result = {_canonical_pair(*edge, names) for edge in directed}
-    result.update(_canonical_pair(*edge, names) for edge in bidirected)
-    result.update(_canonical_pair(*edge, names) for edge in undirected)
+    if name_to_index is None:
+        if names is None:
+            names = tuple(dict.fromkeys(node for edge in directed for node in edge))
+            names += tuple(
+                node for edge in bidirected for node in edge if node not in names
+            )
+            names += tuple(
+                node for edge in undirected for node in edge if node not in names
+            )
+        index: Mapping[str, int] = {name: position for position, name in enumerate(names)}
+    else:
+        index = name_to_index
+    result = {_canonical_pair_indexed(left, right, index) for left, right in directed}
+    result.update(
+        _canonical_pair_indexed(left, right, index) for left, right in bidirected
+    )
+    result.update(
+        _canonical_pair_indexed(left, right, index) for left, right in undirected
+    )
     return result
 
 
 def _edge_mark_at(graph: _MixedGraphView, previous: str, node: str) -> EndpointMark:
-    if (previous, node) in graph.directed:
-        return EndpointMark.ARROW
-    if (node, previous) in graph.directed:
-        return EndpointMark.TAIL
-    pair = _canonical_pair(previous, node, graph.names)
-    if pair in graph.bidirected:
-        return EndpointMark.ARROW
-    if pair in graph.undirected:
-        return EndpointMark.TAIL
-    raise ValueError("Path contains a nonexistent edge.")
+    mark = graph.edge_marks.get((previous, node))
+    if mark is None:
+        raise ValueError("Path contains a nonexistent edge.")
+    return mark
 
 
 def _separation(
@@ -779,36 +877,39 @@ def _separation(
     conditioned: Iterable[str],
     maximum_paths: int,
 ) -> SeparationResult:
-    canonical_left = _canonical_nodes(schema, left)
-    canonical_right = _canonical_nodes(schema, right)
-    canonical_conditioned = _canonical_nodes(schema, conditioned)
+    name_to_index = (
+        graph.name_to_index
+        if graph.names == schema.names
+        else {name: position for position, name in enumerate(schema.names)}
+    )
+    canonical_left = _canonical_nodes_indexed(name_to_index, left)
+    canonical_right = _canonical_nodes_indexed(name_to_index, right)
+    canonical_conditioned = _canonical_nodes_indexed(name_to_index, conditioned)
     if not canonical_left or not canonical_right:
         raise ValueError("Separation queries need non-empty left and right sets.")
-    if set(canonical_left) & set(canonical_right):
+    left_set = set(canonical_left)
+    right_set = set(canonical_right)
+    conditioned_set = set(canonical_conditioned)
+    if left_set & right_set:
         raise ValueError("Separation query endpoints must be disjoint.")
-    if (set(canonical_left) | set(canonical_right)) & set(canonical_conditioned):
+    if (left_set | right_set) & conditioned_set:
         raise ValueError("Conditioned variables cannot be separation endpoints.")
     if maximum_paths < 1:
         raise ValueError("maximum_paths must be positive.")
-    adjacency = {name: set() for name in graph.names}
-    for first, second in _skeleton(
-        graph.directed,
-        graph.bidirected,
-        graph.undirected,
-        graph.names,
-    ):
-        adjacency[first].add(second)
-        adjacency[second].add(first)
+    sorted_adjacency = graph.sorted_adjacency
+    edge_marks = graph.edge_marks
     ancestors_of_conditioned = set(canonical_conditioned)
-    ancestor_map = _ancestor_map(graph.names, graph.directed)
+    ancestor_map = graph.ancestors
     for node in canonical_conditioned:
         ancestors_of_conditioned.update(ancestor_map[node])
     explored = 0
     for source in canonical_left:
-        stack: list[tuple[str, tuple[str, ...]]] = [(source, (source,))]
+        stack: list[tuple[str, tuple[str, ...], frozenset[str]]] = [
+            (source, (source,), frozenset((source,)))
+        ]
         while stack:
-            node, path = stack.pop()
-            if node in canonical_right:
+            node, path, path_set = stack.pop()
+            if node in right_set:
                 payload = {
                     "status": SeparationStatus.CONNECTED.value,
                     "left": canonical_left,
@@ -826,10 +927,17 @@ def _separation(
                     explored_paths=explored,
                     result_id=canonical_fingerprint(payload),
                 )
-            for neighbor in sorted(adjacency[node], reverse=True):
-                if neighbor in path:
+            has_previous = len(path) >= 2
+            prev_is_arrow = (
+                edge_marks[(path[-2], node)] is EndpointMark.ARROW
+                if has_previous
+                else False
+            )
+            node_is_conditioned = node in conditioned_set
+            node_in_anc_conditioned = node in ancestors_of_conditioned
+            for neighbor in sorted_adjacency[node]:
+                if neighbor in path_set:
                     continue
-                candidate = path + (neighbor,)
                 explored += 1
                 if explored > maximum_paths:
                     payload = {
@@ -849,17 +957,17 @@ def _separation(
                         explored_paths=explored,
                         result_id=canonical_fingerprint(payload),
                     )
-                if len(candidate) >= 3:
-                    previous, middle, following = candidate[-3:]
+                if has_previous:
                     collider = (
-                        _edge_mark_at(graph, previous, middle) is EndpointMark.ARROW
-                        and _edge_mark_at(graph, following, middle) is EndpointMark.ARROW
+                        prev_is_arrow
+                        and edge_marks[(neighbor, node)] is EndpointMark.ARROW
                     )
-                    if collider and middle not in ancestors_of_conditioned:
+                    if collider:
+                        if not node_in_anc_conditioned:
+                            continue
+                    elif node_is_conditioned:
                         continue
-                    if not collider and middle in canonical_conditioned:
-                        continue
-                stack.append((neighbor, candidate))
+                stack.append((neighbor, path + (neighbor,), path_set | {neighbor}))
     payload = {
         "status": SeparationStatus.SEPARATED.value,
         "left": canonical_left,
@@ -885,18 +993,14 @@ def _verify_maximality(
     schema: CausalSchema,
     maximum_subsets: int,
 ) -> tuple[bool, bool]:
-    skeleton = _skeleton(
-        graph.directed,
-        graph.bidirected,
-        graph.undirected,
-        graph.names,
-    )
+    skeleton = graph.skeleton
+    name_to_index = graph.name_to_index
     tested = 0
     for left_index, left in enumerate(graph.names):
         for right in graph.names[left_index + 1 :]:
-            if _canonical_pair(left, right, graph.names) in skeleton:
+            if _canonical_pair_indexed(left, right, name_to_index) in skeleton:
                 continue
-            candidates = [node for node in graph.names if node not in {left, right}]
+            candidates = [node for node in graph.names if node != left and node != right]
             found = False
             for size in range(len(candidates) + 1):
                 for conditioned in itertools.combinations(candidates, size):
@@ -927,17 +1031,17 @@ def _v_structures(
     names: Sequence[str],
     directed: Sequence[DirectedEdge],
 ) -> set[tuple[str, str, str]]:
+    index = {name: position for position, name in enumerate(names)}
     parents: dict[str, list[str]] = {name: [] for name in names}
-    skeleton = _skeleton(directed, (), (), names)
+    skeleton = _skeleton(directed, (), (), names, name_to_index=index)
     for source, target in directed:
         parents[target].append(source)
-    index = {name: position for position, name in enumerate(names)}
     result: set[tuple[str, str, str]] = set()
     for collider, incoming in parents.items():
         for left, right in itertools.combinations(
-            sorted(incoming, key=lambda name: index[name]), 2
+            sorted(incoming, key=index.__getitem__), 2
         ):
-            if _canonical_pair(left, right, names) not in skeleton:
+            if _canonical_pair_indexed(left, right, index) not in skeleton:
                 result.add((left, collider, right))
     return result
 
@@ -1001,19 +1105,22 @@ def _complete_from_extensions(
     if not extensions:
         raise ValueError("At least one DAG extension is required.")
     schema = extensions[0].schema
-    skeleton = _skeleton(extensions[0].directed_edges, (), (), schema.names)
+    index = {name: position for position, name in enumerate(schema.names)}
+    skeleton = _skeleton(
+        extensions[0].directed_edges, (), (), schema.names, name_to_index=index
+    )
+    extension_edges = [frozenset(graph.directed_edges) for graph in extensions]
     directed: set[DirectedEdge] = set()
     undirected: set[SymmetricEdge] = set()
     for left, right in skeleton:
         orientations = {
-            (left, right) if (left, right) in graph.directed_edges else (right, left)
-            for graph in extensions
+            (left, right) if (left, right) in edge_set else (right, left)
+            for edge_set in extension_edges
         }
         if len(orientations) == 1:
             directed.add(next(iter(orientations)))
         else:
             undirected.add((left, right))
-    index = {name: position for position, name in enumerate(schema.names)}
     return (
         tuple(sorted(directed, key=lambda edge: (index[edge[0]], index[edge[1]]))),
         tuple(sorted(undirected, key=lambda edge: (index[edge[0]], index[edge[1]]))),

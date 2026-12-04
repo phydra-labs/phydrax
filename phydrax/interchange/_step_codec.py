@@ -10,7 +10,7 @@ import re
 from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from fractions import Fraction
-from typing import Any, Literal, TypeAlias
+from typing import Any, Literal, TYPE_CHECKING, TypeAlias
 
 import numpy as np
 
@@ -18,6 +18,10 @@ from ..geometry.brep._patches import AbstractCurve
 from ._cad_carriers import RigidPlacement
 from ._cad_policy import refuse
 from ._cad_stage import StagedCoedge
+
+
+if TYPE_CHECKING:
+    from .._meshcore import NativeStepDocument
 
 
 StepSchema: TypeAlias = Literal["AP203", "AP214", "AP242"]
@@ -482,6 +486,10 @@ class _ParsedStep:
     children: dict[int, tuple[int, ...]]
     by_type: dict[str, list[_Instance]]
     entity_order: dict[int, int]
+    bulk_cartesian_points: dict[int, np.ndarray] | None = None
+    bulk_coordinate_lists: dict[int, np.ndarray] | None = None
+    bulk_triangulated_pnindex: dict[int, np.ndarray] | None = None
+    bulk_triangulated_triangles: dict[int, np.ndarray] | None = None
 
 
 def _unit(vector: np.ndarray, label: str, /) -> np.ndarray:
@@ -543,7 +551,9 @@ def _raise_step_parse_error(ast: Any, data: bytes | bytearray | memoryview, /) -
         label_ast = (
             ast
             if len(ast.entities) > 0
-            else step_parse_native(memoryview(data), validate_graph=False)
+            else step_parse_native(
+                memoryview(data), validate_graph=False, include_packed_counts=False
+            )
         )
         if label_ast.ok or len(label_ast.entities) > 0:
             label_types = label_ast.type_names
@@ -582,13 +592,111 @@ def _raise_step_parse_error(ast: Any, data: bytes | bytearray | memoryview, /) -
     raise refuse("malformed", entity, ast.error_message, chain)
 
 
-def _parse_step_native(data: bytes | bytearray | memoryview, /) -> _ParsedStep:
-    """Parse and graph-validate Part-21 bytes via the native C++20 streaming codec."""
-    from .._meshcore import step_parse_native
+def _extract_step_bulk_banks(
+    doc: NativeStepDocument, /, *, bulk_tessellated: bool
+) -> tuple[
+    dict[int, np.ndarray] | None,
+    dict[int, np.ndarray] | None,
+    dict[int, np.ndarray] | None,
+    dict[int, np.ndarray] | None,
+]:
+    from .._meshcore._cad_brep import NativeEntityInputError
 
-    ast = step_parse_native(memoryview(data), validate_graph=True)
-    if not ast.ok:
-        _raise_step_parse_error(ast, data)
+    bulk_points: dict[int, np.ndarray] | None = None
+    try:
+        cp = doc.extract_cartesian_points("CARTESIAN_POINT")
+    except NativeEntityInputError:
+        cp = None
+    if cp is not None and cp.entity_ids.size > 0:
+        bulk_points = {}
+        eids = cp.entity_ids.tolist()
+        dims = cp.dims.tolist()
+        coords = cp.coords
+        for row_idx, (eid, dim) in enumerate(zip(eids, dims, strict=True)):
+            if dim in (2, 3):
+                bulk_points[eid] = coords[row_idx, :dim]
+
+    if not bulk_tessellated:
+        return bulk_points, None, None, None
+
+    bulk_coord_lists: dict[int, np.ndarray] = {}
+    for entity_kind in ("COORDINATES_LIST", "CARTESIAN_POINT_LIST_3D"):
+        try:
+            extracted = doc.extract_cartesian_points(entity_kind)
+        except NativeEntityInputError:
+            continue
+        ids_arr = extracted.entity_ids
+        if ids_arr.size == 0:
+            continue
+        coords_arr = extracted.coords
+        splits = np.flatnonzero(ids_arr[1:] != ids_arr[:-1]) + 1
+        starts = np.concatenate(([0], splits))
+        stops = np.concatenate((splits, [ids_arr.size]))
+        for start, stop in zip(starts.tolist(), stops.tolist(), strict=True):
+            bulk_coord_lists[int(ids_arr[start])] = coords_arr[start:stop]
+
+    bulk_pnindex: dict[int, np.ndarray] | None = None
+    try:
+        pn = doc.extract_entity_int_lists("TRIANGULATED_FACE", 5, value_mode=0)
+    except NativeEntityInputError:
+        pn = None
+    if pn is not None and pn.entity_ids.size > 0:
+        bulk_pnindex = {}
+        e_ids = pn.entity_ids.tolist()
+        e_offs = pn.entity_offsets.tolist()
+        l_offs = pn.list_offsets.tolist()
+        vals = pn.values
+        for idx, eid in enumerate(e_ids):
+            lo, hi = e_offs[idx], e_offs[idx + 1]
+            if hi - lo == 1:
+                bulk_pnindex[eid] = vals[l_offs[lo] : l_offs[lo + 1]]
+            elif hi == lo:
+                bulk_pnindex[eid] = np.empty((0,), dtype=np.int64)
+
+    bulk_triangles: dict[int, np.ndarray] | None = None
+    try:
+        tr = doc.extract_entity_int_lists("TRIANGULATED_FACE", 6, value_mode=0)
+    except NativeEntityInputError:
+        tr = None
+    if tr is not None and tr.entity_ids.size > 0:
+        bulk_triangles = {}
+        e_ids = tr.entity_ids.tolist()
+        e_offs = tr.entity_offsets.tolist()
+        l_offs = tr.list_offsets
+        vals = tr.values
+        for idx, eid in enumerate(e_ids):
+            lo, hi = e_offs[idx], e_offs[idx + 1]
+            if hi == lo:
+                bulk_triangles[eid] = np.empty((0, 3), dtype=np.int64)
+            elif bool(np.all(np.diff(l_offs[lo : hi + 1]) == 3)):
+                v_start = int(l_offs[lo])
+                v_stop = int(l_offs[hi])
+                bulk_triangles[eid] = vals[v_start:v_stop].reshape((hi - lo, 3))
+
+    return (
+        bulk_points,
+        bulk_coord_lists if bulk_coord_lists else None,
+        bulk_pnindex,
+        bulk_triangles,
+    )
+
+
+def _parse_step_native(
+    data: bytes | bytearray | memoryview, /, *, bulk_tessellated: bool = False
+) -> _ParsedStep:
+    """Parse and graph-validate Part-21 bytes via the native C++20 streaming codec."""
+    from .._meshcore import NativeStepDocument
+
+    with NativeStepDocument(data, validate_graph=True) as doc:
+        ast = doc.export_ast()
+        if not ast.ok:
+            _raise_step_parse_error(ast, data)
+        (
+            bulk_points,
+            bulk_coord_lists,
+            bulk_pnindex,
+            bulk_triangles,
+        ) = _extract_step_bulk_banks(doc, bulk_tessellated=bulk_tessellated)
 
     raw_bytes = data if isinstance(data, bytes) else bytes(data)
     type_names = ast.type_names
@@ -724,4 +832,14 @@ def _parse_step_native(data: bytes | bytearray | memoryview, /) -> _ParsedStep:
                     seen_names.add(rec.name)
                     by_type.setdefault(rec.name, []).append(inst)
 
-    return _ParsedStep(header, instances, children, by_type, entity_order)
+    return _ParsedStep(
+        header,
+        instances,
+        children,
+        by_type,
+        entity_order,
+        bulk_cartesian_points=bulk_points,
+        bulk_coordinate_lists=bulk_coord_lists,
+        bulk_triangulated_pnindex=bulk_pnindex,
+        bulk_triangulated_triangles=bulk_triangles,
+    )

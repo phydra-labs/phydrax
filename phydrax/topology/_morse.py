@@ -7,11 +7,13 @@ from __future__ import annotations
 import equinox as eqx
 import numpy as np
 
+from .._compute._runtime import ComputeStatus
+from .._compute._tda import tda_compute_available, tda_morse_cancel_unit
 from .._fingerprint import canonical_fingerprint
 from .._strict import StrictModule
 from .._trainable import NonTrainableState
 from ._integer import ExactChainComplex, ExactIntegerCOO
-from ._resources import TopologyResourcePolicy
+from ._resources import TopologyResourceError, TopologyResourcePolicy
 
 
 class MorseReductionResult(StrictModule, NonTrainableState):
@@ -71,6 +73,80 @@ def _from_dense(
     )
 
 
+_INT64_MIN = -(1 << 63)
+_INT64_MAX = (1 << 63) - 1
+
+
+def _delete_sparse_column(
+    matrix: ExactIntegerCOO,
+    column_to_delete: int,
+    /,
+    *,
+    source_id: str,
+    target_id: str,
+) -> ExactIntegerCOO:
+    rows: list[int] = []
+    cols: list[int] = []
+    coeffs: list[int] = []
+    for row, col, coeff in matrix.entries():
+        if col == column_to_delete:
+            continue
+        rows.append(row)
+        cols.append(col - 1 if col > column_to_delete else col)
+        coeffs.append(coeff)
+    return ExactIntegerCOO(
+        matrix.row_count,
+        matrix.column_count - 1,
+        np.asarray(rows, dtype=np.int32),
+        np.asarray(cols, dtype=np.int32),
+        tuple(coeffs),
+        source_id=source_id,
+        target_id=target_id,
+    )
+
+
+def _delete_sparse_row(
+    matrix: ExactIntegerCOO,
+    row_to_delete: int,
+    /,
+    *,
+    source_id: str,
+    target_id: str,
+) -> ExactIntegerCOO:
+    rows: list[int] = []
+    cols: list[int] = []
+    coeffs: list[int] = []
+    for row, col, coeff in matrix.entries():
+        if row == row_to_delete:
+            continue
+        rows.append(row - 1 if row > row_to_delete else row)
+        cols.append(col)
+        coeffs.append(coeff)
+    return ExactIntegerCOO(
+        matrix.row_count - 1,
+        matrix.column_count,
+        np.asarray(rows, dtype=np.int32),
+        np.asarray(cols, dtype=np.int32),
+        tuple(coeffs),
+        source_id=source_id,
+        target_id=target_id,
+    )
+
+
+def _retag_sparse(
+    matrix: ExactIntegerCOO, /, *, source_id: str, target_id: str
+) -> ExactIntegerCOO:
+    return ExactIntegerCOO(
+        matrix.row_count,
+        matrix.column_count,
+        np.asarray(matrix.row_indices, dtype=np.int32),
+        np.asarray(matrix.column_indices, dtype=np.int32),
+        matrix.coefficients,
+        source_id=source_id,
+        target_id=target_id,
+    )
+
+
 def cancel_unit_pair(
     complex: ExactChainComplex,
     degree: int,
@@ -87,10 +163,81 @@ def cancel_unit_pair(
         raise ValueError("Morse cancellation degree must be positive and represented.")
     lower = int(lower_cell)
     upper = int(upper_cell)
+    target_boundary = complex.boundaries[degree_]
+    if (
+        lower < 0
+        or lower >= target_boundary.row_count
+        or upper < 0
+        or upper >= target_boundary.column_count
+    ):
+        raise ValueError("Morse cancellation cell index is out of range.")
+
+    identifier = f"morse:{complex.complex_id}:{degree_}:{lower}:{upper}"
+    if tda_compute_available() and all(
+        _INT64_MIN <= coeff <= _INT64_MAX for coeff in target_boundary.coefficients
+    ):
+        status, native_pivot, out_r, out_c, out_v = tda_morse_cancel_unit(
+            target_boundary.row_count,
+            target_boundary.column_count,
+            np.asarray(target_boundary.row_indices, dtype=np.int32),
+            np.asarray(target_boundary.column_indices, dtype=np.int32),
+            np.asarray(target_boundary.coefficients, dtype=np.int64),
+            lower,
+            upper,
+            policy.max_reduction_entries,
+        )
+        if status is ComputeStatus.INVALID_INPUT:
+            raise ValueError("Integral Morse cancellation requires a unit pivot ±1.")
+        if status is ComputeStatus.CAPACITY_EXCEEDED:
+            raise TopologyResourceError(
+                "Exact Morse cancellation exceeded max_reduction_entries."
+            )
+        if status is ComputeStatus.OK:
+            boundaries_native: list[ExactIntegerCOO] = []
+            for current_degree, matrix in enumerate(complex.boundaries):
+                src_id = f"{identifier}:degree:{current_degree}"
+                tgt_id = f"{identifier}:degree:{current_degree - 1}"
+                if current_degree == degree_:
+                    boundaries_native.append(
+                        ExactIntegerCOO(
+                            matrix.row_count - 1,
+                            matrix.column_count - 1,
+                            out_r,
+                            out_c,
+                            tuple(int(v) for v in out_v.tolist()),
+                            source_id=src_id,
+                            target_id=tgt_id,
+                        )
+                    )
+                elif current_degree == degree_ - 1:
+                    boundaries_native.append(
+                        _delete_sparse_column(
+                            matrix, lower, source_id=src_id, target_id=tgt_id
+                        )
+                    )
+                elif current_degree == degree_ + 1:
+                    boundaries_native.append(
+                        _delete_sparse_row(
+                            matrix, upper, source_id=src_id, target_id=tgt_id
+                        )
+                    )
+                else:
+                    boundaries_native.append(
+                        _retag_sparse(matrix, source_id=src_id, target_id=tgt_id)
+                    )
+            reduced_native = ExactChainComplex(boundaries_native, complex_id=identifier)
+            return MorseReductionResult(
+                complex,
+                reduced_native,
+                degree_,
+                lower,
+                upper,
+                native_pivot,
+            )
+        # RANGE_ERROR escalates to arbitrary-precision Python integer path below.
+
     matrices = [boundary.dense(resources=policy) for boundary in complex.boundaries]
     boundary = matrices[degree_]
-    if lower < 0 or lower >= boundary.shape[0] or upper < 0 or upper >= boundary.shape[1]:
-        raise ValueError("Morse cancellation cell index is out of range.")
     pivot = int(boundary[lower, upper])
     if abs(pivot) != 1:
         raise ValueError("Integral Morse cancellation requires a unit pivot ±1.")
@@ -108,7 +255,6 @@ def cancel_unit_pair(
     if degree_ + 1 < len(matrices):
         matrices[degree_ + 1] = np.delete(matrices[degree_ + 1], upper, axis=0)
     boundaries = []
-    identifier = f"morse:{complex.complex_id}:{degree_}:{lower}:{upper}"
     for current_degree, matrix in enumerate(matrices):
         boundaries.append(
             _from_dense(

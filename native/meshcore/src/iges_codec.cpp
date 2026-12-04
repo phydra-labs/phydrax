@@ -8,6 +8,8 @@
 #include <unordered_set>
 #include <utility>
 
+#include "phx_geom_base.h"
+
 namespace phx::mc::codec {
 namespace {
 
@@ -1305,6 +1307,64 @@ IgesCsrGraph extract_reference_graph(const IgesDocument& doc) {
                            graph.target_rows, graph.target_de_pointers, dummy_err);
       });
   return graph;
+}
+
+int32_t extract_iges_param_reals(const IgesDocument& doc, int32_t entity_type, int32_t de_pointer,
+                                 int32_t start_param, int32_t param_count,
+                                 IgesBulkParamReals& out) {
+  out = IgesBulkParamReals{};
+  out.offsets.push_back(0);
+  if (entity_type < 0 || de_pointer < 0 || start_param < 0 || param_count < 0) {
+    return PHX_MC_INVALID_ARGUMENT;
+  }
+
+  auto extract_entry = [&](const IgesEntry& e) -> int32_t {
+    if (entity_type > 0 && e.entity_type != entity_type) {
+      return PHX_MC_OK;
+    }
+    const auto start_u = static_cast<uint32_t>(start_param);
+    uint32_t end_u = 0;
+    if (param_count == 0) {
+      if (start_u > e.param_count) return PHX_MC_INVALID_INPUT;
+      end_u = e.param_count;
+    } else {
+      if (static_cast<uint64_t>(start_u) + static_cast<uint64_t>(param_count) >
+          static_cast<uint64_t>(e.param_count)) {
+        return PHX_MC_INVALID_INPUT;
+      }
+      end_u = start_u + static_cast<uint32_t>(param_count);
+    }
+    out.de_pointers.push_back(e.de_pointer);
+    for (uint32_t k = start_u; k < end_u; ++k) {
+      const IgesParam& p = doc.params[e.param_offset + k];
+      switch (p.kind) {
+        case IgesParamKind::kReal:
+          out.values.push_back(p.real_val);
+          break;
+        case IgesParamKind::kInt:
+          out.values.push_back(static_cast<double>(p.int_val));
+          break;
+        case IgesParamKind::kEmpty:
+          out.values.push_back(0.0);
+          break;
+        case IgesParamKind::kString:
+          return PHX_MC_INVALID_INPUT;
+      }
+    }
+    out.offsets.push_back(static_cast<int64_t>(out.values.size()));
+    return PHX_MC_OK;
+  };
+
+  if (de_pointer > 0) {
+    const IgesEntry* e = doc.find_entry(de_pointer);
+    if (e == nullptr) return PHX_MC_INVALID_INPUT;
+    return extract_entry(*e);
+  }
+  for (const IgesEntry& e : doc.entries) {
+    const int32_t rc = extract_entry(e);
+    if (rc != PHX_MC_OK) return rc;
+  }
+  return PHX_MC_OK;
 }
 
 }  // namespace phx::mc::codec

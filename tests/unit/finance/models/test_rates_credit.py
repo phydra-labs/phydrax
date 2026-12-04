@@ -7,6 +7,7 @@ from phydrax import config as pxconfig
 pxconfig.configure(pxconfig.RuntimeConfig(enable_x64=True))
 
 import equinox as eqx
+import jax
 import jax.numpy as jnp
 import jax.random as jr
 import numpy as np
@@ -302,6 +303,13 @@ def test_hjm_and_lmm_reject_factor_tenor_and_measure_incompatibility() -> None:
     assert hjm_risk_neutral_drift(hjm, hjm_law, 0).shape == (3,)
     with pytest.raises(ValueError, match="tenor"):
         require_tenor_compatibility(hjm, jnp.asarray([0.5, 1.0]))
+    checked_cashflows = jax.jit(lambda t: 2.0 * require_tenor_compatibility(hjm, t))
+    np.testing.assert_array_equal(checked_cashflows(jnp.asarray([0.0, 1.0])), [0.0, 2.0])
+    runtime_errors = (ValueError, eqx.EquinoxRuntimeError, jax.errors.JaxRuntimeError)
+    with pytest.raises(runtime_errors, match="incompatible"):
+        checked_cashflows(jnp.asarray([0.5, 1.0]))
+    with pytest.raises(runtime_errors, match="one-dimensional and finite"):
+        checked_cashflows(jnp.asarray([jnp.nan, 1.0]))
 
     lmm = LiborMarketModel(
         jnp.asarray([0.0, 1.0, 2.0]),

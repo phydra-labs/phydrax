@@ -710,9 +710,14 @@ def _capacity(count: int, /) -> int:
 def _metric_lengths(
     metric: np.ndarray, points: np.ndarray, edges: np.ndarray, /
 ) -> np.ndarray:
-    """Riemannian edge lengths through the compiled owner, padded to 2^k shapes."""
+    """Riemannian edge lengths through native meshcore or the compiled owner."""
     if edges.shape[0] == 0:
         return np.zeros((0,), dtype=np.float64)
+    from .._meshcore._wave2_meshing import metric2d_edge_lengths
+
+    native = metric2d_edge_lengths(points, metric, edges)
+    if native is not None:
+        return native
     vertex_capacity = _capacity(points.shape[0])
     edge_capacity = _capacity(edges.shape[0])
     values = np.broadcast_to(np.eye(2), (vertex_capacity, 2, 2)).copy()
@@ -726,10 +731,15 @@ def _metric_lengths(
 
 
 def _interpolate_metrics(values: np.ndarray, weights: np.ndarray, /) -> np.ndarray:
-    """Log-Euclidean means of ``(k, s, 2, 2)`` samples, padded to 2^k rows."""
+    """Log-Euclidean means of ``(k, s, 2, 2)`` samples, native when available."""
     count = values.shape[0]
     if count == 0:
         return np.zeros((0, 2, 2), dtype=np.float64)
+    from .._meshcore._wave2_meshing import metric2d_log_euclidean_mean
+
+    native = metric2d_log_euclidean_mean(values, weights)
+    if native is not None:
+        return native
     capacity = _capacity(count)
     tensors = np.broadcast_to(np.eye(2), (capacity, *values.shape[1:])).copy()
     tensors[:count] = values
@@ -748,6 +758,12 @@ def _quality(lengths: np.ndarray, /) -> np.ndarray:
     The lengths are sorted first, so a cell's quality does not depend on the
     order in which its edges are listed.
     """
+    if lengths.ndim == 2 and lengths.shape[1] == 3 and lengths.shape[0] > 0:
+        from .._meshcore._wave2_meshing import metric2d_triangle_quality
+
+        native = metric2d_triangle_quality(lengths)
+        if native is not None:
+            return native
     ordered = np.sort(lengths, axis=-1)
     a, b, c = ordered[..., 0], ordered[..., 1], ordered[..., 2]
     product = (a + b + c) * (b + c - a) * (a + c - b) * (a + b - c)

@@ -1846,23 +1846,33 @@ def _extend_orientation_frame(
         pending.append(neighbor)
 
 
+def _incident_dual_edges(
+    top_cell_count: int, dual_edges: list[tuple[int, int, int, int]], /
+) -> tuple[tuple[tuple[int, int, int], ...], ...]:
+    """Index dual gluing edges by incident top cell in deterministic edge order."""
+    incident: list[list[tuple[int, int, int]]] = [[] for _ in range(top_cell_count)]
+    for face, left, right, parity in dual_edges:
+        incident[left].append((face, right, parity))
+        if right != left:
+            incident[right].append((face, left, parity))
+    return tuple(tuple(edges) for edges in incident)
+
+
 def _walk_orientation_star(
-    star: set[int], faces: set[int], dual_edges: list[tuple[int, int, int, int]], /
+    star: set[int],
+    faces: set[int],
+    incident_dual_edges: tuple[tuple[tuple[int, int, int], ...], ...],
+    /,
 ) -> dict[int, int]:
     if not star:
         raise ValueError("Orientation system requires a pure manifold cell complex.")
-    frame = {min(star): 1}
-    pending = [min(star)]
+    root = min(star)
+    frame = {root: 1}
+    pending = [root]
     while pending:
         top_cell = pending.pop()
-        for face, left, right, parity in dual_edges:
+        for face, neighbor, parity in incident_dual_edges[top_cell]:
             if face not in faces:
-                continue
-            if left == top_cell:
-                neighbor = right
-            elif right == top_cell:
-                neighbor = left
-            else:
                 continue
             _extend_orientation_frame(frame, pending, neighbor, frame[top_cell] * parity)
     if set(frame) != star:
@@ -1875,13 +1885,16 @@ def _orientation_frames(
 ) -> tuple[tuple[dict[int, int], ...], ...]:
     stars = _coface_stars(topology, topology.dimension)
     dual_edges = _orientation_dual_edges(topology)
+    incident_dual_edges = _incident_dual_edges(
+        topology.entity_sets[topology.dimension].count, dual_edges
+    )
     frames: list[tuple[dict[int, int], ...]] = []
     for degree, degree_stars in enumerate(stars):
         face_membership = _orientation_face_membership(
             topology, degree, len(degree_stars)
         )
         degree_frames = tuple(
-            _walk_orientation_star(star, face_membership[cell], dual_edges)
+            _walk_orientation_star(star, face_membership[cell], incident_dual_edges)
             for cell, star in enumerate(degree_stars)
         )
         frames.append(degree_frames)

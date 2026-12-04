@@ -46,6 +46,10 @@ import numpy as np
 from jax import Array
 from jax.typing import ArrayLike
 
+from ..._compute._coloring import (
+    color_incremental_markers,
+    coloring_compute_available,
+)
 from ..._fingerprint import canonical_fingerprint
 from ..._strict import StrictModule
 from ..._trainable import NonTrainableState
@@ -155,6 +159,26 @@ def _resolve_colors(
     color that none of its close neighbors uses. ``None`` means the color
     capacity is exhausted.
     """
+
+    if coloring_compute_available():
+        slot_ids = np.asarray(ids, dtype=np.int64)
+        initial_colors = np.asarray(colors, dtype=np.int32)
+        pair_arr = np.asarray(pairs, dtype=np.int32).reshape((-1, 2))
+        merge_arr = np.asarray(merge_pairs, dtype=np.int64).reshape((-1, 2))
+        exempt_arr = np.asarray(exempt_pairs, dtype=np.int64).reshape((-1, 2))
+        resolved, feasible = color_incremental_markers(
+            slot_ids,
+            initial_colors,
+            pair_arr[:, 0],
+            pair_arr[:, 1],
+            marker_capacity=marker_capacity,
+            atmosphere_id=ATMOSPHERE_ID,
+            merge_keep=merge_arr[:, 0],
+            merge_absorb=merge_arr[:, 1],
+            exempt_first=exempt_arr[:, 0],
+            exempt_second=exempt_arr[:, 1],
+        )
+        return resolved.tolist() if feasible else None
 
     slot_of = {bubble: slot for slot, bubble in enumerate(ids) if bubble >= 0}
     neighbours: dict[int, set[int]] = {slot: set() for slot in range(len(ids))}

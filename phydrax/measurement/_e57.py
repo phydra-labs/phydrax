@@ -12,13 +12,18 @@ import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from numbers import Integral
 from pathlib import Path
-from typing import BinaryIO, Literal
+from typing import BinaryIO, Literal, NoReturn
 
 import numpy as np
 
 from .._document_resource import decode_xml_resource
 from .._external_resource import bounded_resource_from_bytes, ResourceLimits
 from .._fingerprint import array_tree_fingerprint, canonical_fingerprint
+from .._meshcore import (
+    crc32c as _native_crc32c,
+    e57_verify_pages as _native_e57_verify_pages,
+    meshcore_available,
+)
 from .._physical import SpatialCoordinateContract
 from ..geometry.analytic import RigidFrame
 from ..interchange import AdapterLoss, AdapterReport, AdapterStatus
@@ -78,12 +83,18 @@ def _build_crc32c_table() -> tuple[int, ...]:
 _CRC32C_TABLE = _build_crc32c_table()
 
 
-def _crc32c(data: bytes | memoryview, /) -> int:
+def _crc32c_python(data: bytes | memoryview, /) -> int:
     crc = 0xFFFFFFFF
     table = _CRC32C_TABLE
     for byte in data:
         crc = table[(crc ^ byte) & 0xFF] ^ (crc >> 8)
     return (crc ^ 0xFFFFFFFF) & 0xFFFFFFFF
+
+
+def _crc32c(data: bytes | memoryview, /) -> int:
+    if meshcore_available():
+        return _native_crc32c(data)
+    return _crc32c_python(data)
 
 
 def _read_exact(stream: BinaryIO, size: int, /) -> bytes:
@@ -139,6 +150,20 @@ class _E57PagedReader:
         # Verify page 0 checksum immediately so header bytes are authenticated.
         self._read_page(0)
 
+    def _store_page(self, page_index: int, payload: bytes, /) -> None:
+        if len(self._cache) >= _E57_PAGE_CACHE_LIMIT:
+            self._cache.pop(next(iter(self._cache)))
+        self._cache[page_index] = payload
+
+    def _raise_page_crc_mismatch(self, page_index: int, page: memoryview, /) -> NoReturn:
+        payload = page[: self.logical_page_size]
+        expected_crc = struct.unpack_from(">I", page, self.logical_page_size)[0]
+        actual_crc = _crc32c(payload)
+        raise ValueError(
+            f"E57 page {page_index} CRC-32C mismatch "
+            f"(expected {expected_crc:#010x}, computed {actual_crc:#010x})."
+        )
+
     def _read_page(self, page_index: int, /) -> bytes:
         cached = self._cache.get(page_index)
         if cached is not None:
@@ -147,18 +172,33 @@ class _E57PagedReader:
             raise ValueError(f"E57 page index {page_index} is out of bounds.")
         self._stream.seek(page_index * self.page_size)
         page = _read_exact(self._stream, self.page_size)
-        payload = page[: self.logical_page_size]
-        expected_crc = struct.unpack_from(">I", page, self.logical_page_size)[0]
-        actual_crc = _crc32c(payload)
-        if actual_crc != expected_crc:
-            raise ValueError(
-                f"E57 page {page_index} CRC-32C mismatch "
-                f"(expected {expected_crc:#010x}, computed {actual_crc:#010x})."
-            )
-        if len(self._cache) >= _E57_PAGE_CACHE_LIMIT:
-            self._cache.pop(next(iter(self._cache)))
-        self._cache[page_index] = payload
+        if meshcore_available():
+            if _native_e57_verify_pages(page, self.page_size) != -1:
+                self._raise_page_crc_mismatch(page_index, memoryview(page))
+            payload = page[: self.logical_page_size]
+        else:
+            payload = page[: self.logical_page_size]
+            expected_crc = struct.unpack_from(">I", page, self.logical_page_size)[0]
+            actual_crc = _crc32c_python(payload)
+            if actual_crc != expected_crc:
+                raise ValueError(
+                    f"E57 page {page_index} CRC-32C mismatch "
+                    f"(expected {expected_crc:#010x}, computed {actual_crc:#010x})."
+                )
+        self._store_page(page_index, payload)
         return payload
+
+    def _read_page_run_native(self, start_page: int, page_count: int, /) -> memoryview:
+        self._stream.seek(start_page * self.page_size)
+        raw = _read_exact(self._stream, page_count * self.page_size)
+        bad_local = _native_e57_verify_pages(raw, self.page_size)
+        view = memoryview(raw)
+        if bad_local != -1:
+            bad_offset = bad_local * self.page_size
+            self._raise_page_crc_mismatch(
+                start_page + bad_local, view[bad_offset : bad_offset + self.page_size]
+            )
+        return view
 
     def physical_to_logical(self, physical_offset: int, /) -> int:
         if physical_offset < 0 or physical_offset >= self.file_size:
@@ -184,6 +224,40 @@ class _E57PagedReader:
         first_page, first_offset = divmod(logical_start, self.logical_page_size)
         if first_offset + length <= self.logical_page_size:
             return self._read_page(first_page)[first_offset : first_offset + length]
+        if meshcore_available():
+            last_page = (logical_start + length - 1) // self.logical_page_size
+            out = bytearray()
+            page_index = first_page
+            cursor = logical_start
+            remaining = length
+            while page_index <= last_page:
+                cached = self._cache.get(page_index)
+                if cached is not None:
+                    in_page = cursor - page_index * self.logical_page_size
+                    take = min(remaining, self.logical_page_size - in_page)
+                    out.extend(cached[in_page : in_page + take])
+                    cursor += take
+                    remaining -= take
+                    page_index += 1
+                    continue
+                run_end = page_index + 1
+                while run_end <= last_page and run_end not in self._cache:
+                    run_end += 1
+                run_count = run_end - page_index
+                run_view = self._read_page_run_native(page_index, run_count)
+                for local_idx in range(run_count):
+                    current_page = page_index + local_idx
+                    page_offset = local_idx * self.page_size
+                    payload = run_view[page_offset : page_offset + self.logical_page_size]
+                    in_page = cursor - current_page * self.logical_page_size
+                    take = min(remaining, self.logical_page_size - in_page)
+                    out.extend(payload[in_page : in_page + take])
+                    if run_count <= _E57_PAGE_CACHE_LIMIT:
+                        self._store_page(current_page, bytes(payload))
+                    cursor += take
+                    remaining -= take
+                page_index = run_end
+            return bytes(out)
         out = bytearray()
         cursor = logical_start
         remaining = length

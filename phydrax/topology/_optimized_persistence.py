@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import numpy as np
 
+from .._compute._tda import tda_compute_available, tda_h0_union_find
 from ._diagram import PersistenceDiagram
 from ._filtration import CellFiltration
 
@@ -57,16 +58,45 @@ def compute_h0_persistence_union_find(
 
     incidence = filtration.complex.topology.incidences[0]
     valid = np.asarray(incidence.relation.valid, dtype=np.bool_)
-    lower = np.asarray(incidence.relation.source_indices)[valid]
-    edges = np.asarray(incidence.relation.target_indices)[valid]
+    lower = np.asarray(incidence.relation.source_indices, dtype=np.int32)[valid]
+    edges = np.asarray(incidence.relation.target_indices, dtype=np.int32)[valid]
+    edge_values = np.asarray(filtration.values[1])
+    edge_entities = np.asarray(
+        filtration.complex.topology.entity_sets[1].entity_ids, dtype=np.int64
+    )
+    order_degrees = np.asarray(filtration.order_degrees, dtype=np.int32)
+    order_ambient = np.asarray(filtration.order_ambient_indices, dtype=np.int32)
+
+    if tda_compute_available():
+        births, deaths, b_ent, d_ent, finite = tda_h0_union_find(
+            inverse,
+            vertex_values.astype(np.float64, copy=False),
+            canonical_vertex.astype(np.float64, copy=False),
+            vertex_entities.astype(np.int64, copy=False),
+            edge_values.astype(np.float64, copy=False),
+            edge_entities,
+            lower,
+            edges,
+            order_degrees,
+            order_ambient,
+        )
+        return PersistenceDiagram(
+            np.zeros((births.shape[0],), dtype=np.int32),
+            births,
+            deaths,
+            b_ent,
+            d_ent,
+            finite,
+            np.arange(births.shape[0], dtype=np.int32),
+            source_id=f"union-find:{filtration.filtration_id}",
+        )
+
     endpoints: dict[int, list[int]] = {}
     for vertex, edge in zip(lower, edges, strict=True):
         compact_vertex = int(inverse[int(vertex)])
         if compact_vertex >= 0:
             endpoints.setdefault(int(edge), []).append(compact_vertex)
     records = []
-    order_degrees = np.asarray(filtration.order_degrees)
-    order_ambient = np.asarray(filtration.order_ambient_indices)
     for degree, ambient in zip(order_degrees, order_ambient, strict=True):
         if degree == 0:
             compact_vertex = int(inverse[int(ambient)])
@@ -89,17 +119,13 @@ def compute_h0_persistence_union_find(
             else (right, left)
         )
         parent[younger] = older
-        death_value = np.asarray(filtration.values[1])[int(ambient)]
+        death_value = edge_values[int(ambient)]
         records.append(
             (
                 vertex_values[younger],
                 death_value,
                 birth_entity[younger],
-                int(
-                    np.asarray(filtration.complex.topology.entity_sets[1].entity_ids)[
-                        int(ambient)
-                    ]
-                ),
+                int(edge_entities[int(ambient)]),
                 True,
             )
         )

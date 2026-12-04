@@ -238,6 +238,39 @@ def _build_cap_cycle(faces: list[tuple[int, ...]], /) -> tuple[int, ...] | None:
     return tuple(cap_cycle)
 
 
+def _pack_convex_cell(
+    cell: _ConvexCell, /
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Pack a polygonal convex cell into flat CSR arrays for native clipping."""
+    face_offsets = np.zeros((len(cell.faces) + 1,), dtype=np.int64)
+    flat_faces: list[int] = []
+    for idx, face in enumerate(cell.faces):
+        flat_faces.extend(face)
+        face_offsets[idx + 1] = len(flat_faces)
+    return (
+        np.ascontiguousarray(cell.vertices, dtype=np.float64),
+        face_offsets,
+        np.asarray(flat_faces, dtype=np.int32),
+        np.asarray(cell.normals, dtype=np.float64).reshape((-1, 3)),
+    )
+
+
+def _unpack_convex_cell(
+    vertices: np.ndarray,
+    face_offsets: np.ndarray,
+    face_vertices: np.ndarray,
+    face_normals: np.ndarray,
+    /,
+) -> _ConvexCell:
+    face_count = face_normals.shape[0]
+    faces = [
+        tuple(int(v) for v in face_vertices[face_offsets[i] : face_offsets[i + 1]])
+        for i in range(face_count)
+    ]
+    normals = [face_normals[i].copy() for i in range(face_count)]
+    return _ConvexCell(vertices=vertices.copy(), faces=faces, normals=normals)
+
+
 def _clip_convex_cell(
     cell: _ConvexCell,
     normal: np.ndarray,
@@ -246,6 +279,24 @@ def _clip_convex_cell(
     /,
 ) -> _ConvexCell | None:
     """Clip ``cell`` by half-space ``dot(normal, x) <= offset`` preserving manifoldness."""
+    from ..._meshcore._wave2_meshing import fracture_clip_cell_plane
+
+    packed_v, packed_fo, packed_fv, packed_fn = _pack_convex_cell(cell)
+    native = fracture_clip_cell_plane(
+        packed_v,
+        packed_fo,
+        packed_fv,
+        packed_fn,
+        np.asarray(normal, dtype=np.float64),
+        float(offset),
+        float(plane_tol),
+    )
+    if native is not None:
+        out_v, out_fo, out_fv, out_fn = native
+        if out_fn.shape[0] == 0:
+            return None
+        return _unpack_convex_cell(out_v, out_fo, out_fv, out_fn)
+
     n = normal / float(np.linalg.norm(normal))
     verts_arr = cell.vertices
     signed = verts_arr @ n - float(offset)
@@ -494,6 +545,37 @@ def _extract_coplanar_interfaces(
             np.empty((0, 3), dtype=np.float64),
             np.empty((0, 3), dtype=np.float64),
         )
+    from ..._meshcore._wave2_meshing import fracture_coplanar_interfaces
+
+    cell_v_off = np.zeros((count + 1,), dtype=np.int64)
+    cell_f_off = np.zeros((count + 1,), dtype=np.int64)
+    all_verts: list[np.ndarray] = []
+    all_fv: list[int] = []
+    fv_off_list: list[int] = [0]
+    all_fn: list[np.ndarray] = []
+    for idx, cell in enumerate(cells):
+        all_verts.append(np.asarray(cell.vertices, dtype=np.float64))
+        cell_v_off[idx + 1] = cell_v_off[idx] + cell.vertices.shape[0]
+        cell_f_off[idx + 1] = cell_f_off[idx] + len(cell.faces)
+        for face, fnorm in zip(cell.faces, cell.normals, strict=True):
+            all_fv.extend(face)
+            fv_off_list.append(len(all_fv))
+            all_fn.append(np.asarray(fnorm, dtype=np.float64))
+    native = fracture_coplanar_interfaces(
+        cell_v_off,
+        np.concatenate(all_verts, axis=0),
+        cell_f_off,
+        np.asarray(fv_off_list, dtype=np.int64),
+        np.asarray(all_fv, dtype=np.int32),
+        np.asarray(all_fn, dtype=np.float64).reshape((-1, 3)),
+        np.asarray(centroids, dtype=np.float64),
+        float(normal_tol),
+        float(plane_tol),
+        float(area_tol),
+    )
+    if native is not None:
+        return native
+
     aabbs_min = np.stack([np.min(cell.vertices, axis=0) for cell in cells], axis=0)
     aabbs_max = np.stack([np.max(cell.vertices, axis=0) for cell in cells], axis=0)
     scale = max(float(np.max(aabbs_max - aabbs_min)), 1.0)
@@ -1509,35 +1591,62 @@ def author_voronoi_fracture(
     min_volume = 1.0e-11 * iso_scale**3
 
     world_cells: list[_ConvexCell] = []
-    num_sites = iso_sites.shape[0]
-    for i in range(num_sites):
-        cell: _ConvexCell | None = _ConvexCell(
-            vertices=iso_shell.vertices.copy(),
-            faces=list(iso_shell.faces),
-            normals=[n.copy() for n in iso_shell.normals],
-        )
-        site_i = iso_sites[i]
-        # Order neighbors by distance so nearby bisectors shrink the bounding cell early.
-        diffs = iso_sites - site_i[None, :]
-        dists = np.sum(diffs * diffs, axis=-1)
-        order = np.argsort(dists, kind="stable")
-        for j_raw in order:
-            j = int(j_raw)
-            if j == i or cell is None:
-                continue
-            delta = iso_sites[j] - site_i
-            dist = float(np.linalg.norm(delta))
-            if dist <= 1.0e-12 * iso_scale:
-                continue
-            normal = delta / dist
-            midpoint = 0.5 * (site_i + iso_sites[j])
-            offset = float(np.dot(normal, midpoint))
-            # Skip bisectors that cannot intersect the current cell's vertices.
-            if float(np.max(cell.vertices @ normal - offset)) <= plane_tol:
-                continue
-            cell = _clip_convex_cell(cell, normal, offset, plane_tol)
-        if cell is not None and _cell_volume(cell) > min_volume:
-            world_cells.append(_transform_cell(cell, forward_map))
+    from ..._meshcore._wave2_meshing import fracture_clip_voronoi_cells
+
+    sh_v, sh_fo, sh_fv, sh_fn = _pack_convex_cell(iso_shell)
+    native_vor = fracture_clip_voronoi_cells(
+        sh_v, sh_fo, sh_fv, sh_fn, iso_sites, plane_tol, min_volume
+    )
+    if native_vor is not None:
+        n_out = native_vor.cell_vertex_offsets.shape[0] - 1
+        for ci in range(n_out):
+            v0 = native_vor.cell_vertex_offsets[ci]
+            v1 = native_vor.cell_vertex_offsets[ci + 1]
+            f0 = native_vor.cell_face_offsets[ci]
+            f1 = native_vor.cell_face_offsets[ci + 1]
+            local_fo = (
+                native_vor.face_vertex_offsets[f0 : f1 + 1]
+                - native_vor.face_vertex_offsets[f0]
+            )
+            fv_start = native_vor.face_vertex_offsets[f0]
+            fv_stop = native_vor.face_vertex_offsets[f1]
+            iso_cell = _unpack_convex_cell(
+                native_vor.vertices[v0:v1],
+                local_fo,
+                native_vor.face_vertices[fv_start:fv_stop],
+                native_vor.face_normals[f0:f1],
+            )
+            world_cells.append(_transform_cell(iso_cell, forward_map))
+    else:
+        num_sites = iso_sites.shape[0]
+        for i in range(num_sites):
+            cell: _ConvexCell | None = _ConvexCell(
+                vertices=iso_shell.vertices.copy(),
+                faces=list(iso_shell.faces),
+                normals=[n.copy() for n in iso_shell.normals],
+            )
+            site_i = iso_sites[i]
+            # Order neighbors by distance so nearby bisectors shrink the bounding cell early.
+            diffs = iso_sites - site_i[None, :]
+            dists = np.sum(diffs * diffs, axis=-1)
+            order = np.argsort(dists, kind="stable")
+            for j_raw in order:
+                j = int(j_raw)
+                if j == i or cell is None:
+                    continue
+                delta = iso_sites[j] - site_i
+                dist = float(np.linalg.norm(delta))
+                if dist <= 1.0e-12 * iso_scale:
+                    continue
+                normal = delta / dist
+                midpoint = 0.5 * (site_i + iso_sites[j])
+                offset = float(np.dot(normal, midpoint))
+                # Skip bisectors that cannot intersect the current cell's vertices.
+                if float(np.max(cell.vertices @ normal - offset)) <= plane_tol:
+                    continue
+                cell = _clip_convex_cell(cell, normal, offset, plane_tol)
+            if cell is not None and _cell_volume(cell) > min_volume:
+                world_cells.append(_transform_cell(cell, forward_map))
 
     return _finalize_authoring_result(
         world_cells,

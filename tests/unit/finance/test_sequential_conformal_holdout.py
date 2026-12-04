@@ -580,6 +580,7 @@ def test_reusable_holdout_accounting_reproducibility_and_budget_exhaustion(
         score_lower=0.0,
         score_upper=1.0,
         accounting_method=accounting_method,
+        minimum_holdout_size=249,
     )
     init_key = jr.key(101)
     ledger = create_reusable_holdout(holdout_values, spec, key=init_key)
@@ -592,19 +593,19 @@ def test_reusable_holdout_accounting_reproducibility_and_budget_exhaustion(
     assert ledger.research_only
     assert not ledger.public_release_allowed
 
-    # Generalizing query: training score matches holdout mean (~0.50).
+    # Training score uses the public synthetic distribution mean, not the holdout.
     holdout_mean = float(jnp.mean(holdout_values))
     q1_key = jr.key(202)
     ledger1, receipt1 = query_reusable_holdout(
         ledger,
-        holdout_mean,
+        0.5,
         key=q1_key,
         evaluator=lambda data: data,
         query_id="cand-generalizing",
     )
     replay1, replay_receipt1 = query_reusable_holdout(
         replay_ledger,
-        holdout_mean,
+        0.5,
         key=q1_key,
         evaluator=lambda data: data,
         query_id="cand-generalizing",
@@ -615,7 +616,7 @@ def test_reusable_holdout_accounting_reproducibility_and_budget_exhaustion(
         float(receipt1.released_score), float(replay_receipt1.released_score)
     )
     assert not receipt1.overfit_triggered
-    assert np.isclose(float(receipt1.released_score), holdout_mean, atol=1.0e-12)
+    assert float(receipt1.released_score) == 0.5
     # Research-only non-production certificate flags preserved!
     assert not receipt1.public_release_allowed
     assert not receipt1.qualification_released
@@ -628,12 +629,14 @@ def test_reusable_holdout_accounting_reproducibility_and_budget_exhaustion(
         ledger1,
         0.98,
         key=jr.key(303),
-        holdout_scores=holdout_values,
+        evaluator=lambda row: row,
         query_id="cand-overfit",
     )
     assert receipt2.overfit_triggered
     # Released score is noisy holdout (~0.50), NOT the inflated training score (0.98).
     assert abs(float(receipt2.released_score) - holdout_mean) < 0.20
+    # The same comparison-and-release bound applies on either outcome.
+    assert receipt1.trace == receipt2.trace
     assert ledger2.epsilon_spent > ledger1.epsilon_spent
     assert ledger2.epsilon_spent <= spec.budget.epsilon + 1.0e-8
 
@@ -646,6 +649,7 @@ def test_reusable_holdout_accounting_reproducibility_and_budget_exhaustion(
         noise_scale=0.025,
         score_lower=0.0,
         score_upper=1.0,
+        minimum_holdout_size=249,
         accounting_method=accounting_method,
     )
     tight_ledger = create_reusable_holdout(holdout_values, tight_spec, key=jr.key(404))
@@ -656,7 +660,7 @@ def test_reusable_holdout_accounting_reproducibility_and_budget_exhaustion(
             tight_ledger,
             0.95,
             key=jr.key(500 + queries_completed),
-            holdout_scores=holdout_values,
+            evaluator=lambda row: row,
             query_id=f"tight-q-{queries_completed}",
         )
     assert tight_ledger.budget_exhausted
@@ -665,9 +669,9 @@ def test_reusable_holdout_accounting_reproducibility_and_budget_exhaustion(
     with pytest.raises(ValueError, match="exhausted"):
         query_reusable_holdout(
             tight_ledger,
-            holdout_mean,
+            0.5,
             key=jr.key(999),
-            holdout_scores=holdout_values,
+            evaluator=lambda row: row,
             query_id="after-exhaustion",
         )
 
@@ -678,18 +682,105 @@ def test_reusable_holdout_rejects_legacy_keys_and_duplicate_query_ids() -> None:
         _holdout_scope("validation-scope"),
         PrivacyBudget(2.0, 1.0e-5),
         noise_scale=0.04,
+        minimum_holdout_size=99,
     )
     with pytest.raises(TypeError, match="PRNG"):
         create_reusable_holdout(holdout, spec, key=jr.PRNGKey(0))
 
     ledger = create_reusable_holdout(holdout, spec, key=jr.key(1))
     ledger1, _ = query_reusable_holdout(
-        ledger, 0.5, key=jr.key(2), holdout_scores=holdout, query_id="dup-id"
+        ledger, 0.5, key=jr.key(2), evaluator=lambda row: row, query_id="dup-id"
     )
     with pytest.raises(ValueError, match="Duplicate"):
         query_reusable_holdout(
-            ledger1, 0.5, key=jr.key(3), holdout_scores=holdout, query_id="dup-id"
+            ledger1, 0.5, key=jr.key(3), evaluator=lambda row: row, query_id="dup-id"
         )
+
+
+def test_sealed_holdout_bounds_every_row_score_before_noising() -> None:
+    candidates = jnp.array([jnp.nan, jnp.inf, -jnp.inf, -2.0, 2.0, 0.0])
+    bounded = jnp.array([-0.5, -0.5, -0.5, -0.5, 0.5, 0.0])
+    indices = jnp.arange(240) % candidates.size
+    rows = jnp.column_stack((indices, bounded[indices]))
+    spec = ReusableHoldoutSpec(
+        _holdout_scope(),
+        PrivacyBudget(4.0, 1e-5),
+        threshold=0.1,
+        noise_scale=0.01,
+        score_lower=-0.5,
+        score_upper=0.5,
+        minimum_holdout_size=239,
+    )
+    ledger = create_reusable_holdout(rows, spec, key=jr.key(11))
+    # Reuse keys only to compare these separate synthetic replays.
+    key = jr.key(12)
+    charged, receipt = query_reusable_holdout(
+        ledger, 0.5, key=key, evaluator=lambda row: candidates[row[0].astype(jnp.int32)]
+    )
+    _, reference = query_reusable_holdout(
+        ledger, 0.5, key=key, evaluator=lambda row: row[1]
+    )
+    assert receipt.overfit_triggered and reference.overfit_triggered
+    assert float(receipt.released_score) == pytest.approx(float(reference.released_score))
+    assert charged.query_count == 1
+    assert 0.0 < charged.epsilon_spent <= spec.budget.epsilon
+
+
+def test_add_remove_holdout_evidence_does_not_depend_on_private_size_or_values() -> None:
+    spec = ReusableHoldoutSpec(
+        _holdout_scope(),
+        PrivacyBudget(4.0, 1e-5),
+        mechanism="laplace",
+        noise_scale=0.025,
+        minimum_holdout_size=79,
+        accounting_method=AccountingMethod.RDP,
+    )
+    smaller = jnp.zeros(79)
+    larger = jnp.append(smaller, 1.0)
+    receipts = []
+    for data, index in ((smaller, 13), (larger, 15)):
+        ledger = create_reusable_holdout(data, spec, key=jr.key(index))
+        _, receipt = query_reusable_holdout(
+            ledger, 0.0, key=jr.key(index + 1), evaluator=lambda row: row
+        )
+        receipts.append(receipt)
+        sensitivity = 1.0 / 80  # attained by adding a score of 1 to 79 zeros
+        assert receipt.certificate.query_l2_sensitivity == pytest.approx(sensitivity)
+        assert receipt.trace.event_record == {
+            "kind": "composed",
+            "events": [
+                {"kind": "laplace", "noise_multiplier": 8.0},
+                {"kind": "laplace", "noise_multiplier": 2.0},
+            ],
+        }
+    assert receipts[0].epsilon_spent == receipts[1].epsilon_spent
+    assert receipts[0].score_provenance_id == receipts[1].score_provenance_id
+
+
+def test_external_holdout_scores_validate_public_inputs() -> None:
+    spec = ReusableHoldoutSpec(
+        _holdout_scope(),
+        PrivacyBudget(4.0, 1e-5),
+        noise_scale=0.025,
+        minimum_holdout_size=79,
+    )
+    ledger = create_reusable_holdout(jnp.zeros(79), spec, key=jr.key(16))
+    out_of_range = jnp.asarray([2.0])
+    with pytest.raises(ValueError, match="must be finite"):
+        query_reusable_holdout(
+            ledger,
+            0.0,
+            key=jr.key(17),
+            holdout_scores=jnp.asarray([jnp.nan]),
+            clip_scores=True,
+        )
+    with pytest.raises(ValueError, match="must lie within"):
+        query_reusable_holdout(ledger, 0.0, key=jr.key(18), holdout_scores=out_of_range)
+    _, receipt = query_reusable_holdout(
+        ledger, 0.0, key=jr.key(19), holdout_scores=out_of_range, clip_scores=True
+    )
+    assert receipt.overfit_triggered
+    assert float(receipt.released_score) == pytest.approx(1.0, abs=0.1)
 
 
 # ---------------------------------------------------------------------------
@@ -1160,6 +1251,7 @@ def test_reusable_holdout_adjacency_sensitivity_zero_delta_and_external_provenan
         noise_scale=0.15,
         score_lower=0.0,
         score_upper=2.0,
+        minimum_holdout_size=40,
         accounting_method=AccountingMethod.PLD,
     )
     rep_spec = ReusableHoldoutSpec(
@@ -1174,8 +1266,8 @@ def test_reusable_holdout_adjacency_sensitivity_zero_delta_and_external_provenan
     add_ledger = create_reusable_holdout(holdout, add_spec, key=jr.key(1))
     rep_ledger = create_reusable_holdout(holdout, rep_spec, key=jr.key(1))
 
-    # Sensitivity: R / (n - 1) under ADD_OR_REMOVE_ONE vs R / n under REPLACE_ONE.
-    assert add_ledger.sensitivity == pytest.approx(2.0 / 49.0, rel=1e-13)
+    # Add/remove uses the public domain; replacement preserves the observed size.
+    assert add_ledger.sensitivity == pytest.approx(2.0 / 41.0, rel=1e-13)
     assert rep_ledger.sensitivity == pytest.approx(2.0 / 50.0, rel=1e-13)
 
     # Fresh ledger (query_count == 0) reports 0.0 delta_spent and epsilon_spent.
@@ -1183,9 +1275,9 @@ def test_reusable_holdout_adjacency_sensitivity_zero_delta_and_external_provenan
     assert add_ledger.delta_spent == 0.0
     assert add_ledger.epsilon_spent == 0.0
 
-    # ADD_OR_REMOVE_ONE requires holdout_size >= 2; REPLACE_ONE allows holdout_size == 1.
+    # The smallest admissible sample depends on the declared public domain.
     singleton = jnp.asarray([0.5], dtype=jnp.float64)
-    with pytest.raises(ValueError, match="at least two"):
+    with pytest.raises(ValueError, match="public minimum_holdout_size"):
         create_reusable_holdout(singleton, add_spec, key=jr.key(2))
     rep_single = create_reusable_holdout(singleton, rep_spec, key=jr.key(2))
     assert rep_single.sensitivity == pytest.approx(2.0, rel=1e-13)
@@ -1202,11 +1294,11 @@ def test_reusable_holdout_adjacency_sensitivity_zero_delta_and_external_provenan
         add_ledger,
         0.5,
         key=jr.key(10),
-        holdout_scores=holdout,
+        holdout_scores=jnp.asarray([0.25, 0.75]),
         query_id="q-sealed",
     )
     assert receipt_eval.score_source == "sealed_evaluator"
-    assert receipt_eval.score_provenance_id == add_ledger.holdout_data_id
+    assert receipt_eval.score_provenance_id == add_remove_scope.scope_contract_id
     assert receipt_ext.score_source == "external_scores"
     assert receipt_ext.score_provenance_id != add_ledger.holdout_data_id
     assert receipt_eval.receipt_id != receipt_ext.receipt_id

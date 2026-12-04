@@ -13,6 +13,7 @@ import equinox as eqx
 from ..._fingerprint import canonical_fingerprint
 from ..._strict import StrictModule
 from ...backends.clarabel import ClarabelPlan
+from ...backends.highs import HiGHSPlan
 from ...backends.mpax import MPAXPlan, MPAXRepresentation
 from ...linalg import (
     FailurePolicy,
@@ -400,6 +401,64 @@ class ClarabelInteriorPoint(AbstractConvexProgramMethod):
         return (("plan_id", self.plan.plan_id),)
 
 
+class HiGHSConvex(AbstractConvexProgramMethod):
+    """Optional HiGHS host method for LPs, convex QPs, and zero/nonneg cones."""
+
+    plan: HiGHSPlan
+
+    def __init__(
+        self,
+        plan: HiGHSPlan | None = None,
+        /,
+        *,
+        presolve: bool = True,
+        threads: int = 1,
+        random_seed: int = 0,
+        time_limit: float | None = None,
+        verbose: bool = False,
+    ) -> None:
+        if plan is not None:
+            if not isinstance(plan, HiGHSPlan):
+                raise TypeError("plan must be a HiGHSPlan or None.")
+            self.plan = plan
+        else:
+            self.plan = HiGHSPlan(
+                presolve=presolve,
+                threads=threads,
+                random_seed=random_seed,
+                time_limit=time_limit,
+                verbose=verbose,
+            )
+
+    @property
+    def method_id(self) -> str:
+        return "highs-convex"
+
+    @property
+    def backend(self) -> str:
+        return "highs"
+
+    @property
+    def capabilities(self) -> ConvexProgramCapabilities:
+        return ConvexProgramCapabilities(
+            linear_program=True,
+            quadratic_program=True,
+            conic_program=True,
+            dense=True,
+            sparse=True,
+            matrix_free=False,
+            warm_start=False,
+            prepared_refresh=True,
+            infeasibility_certificates=True,
+            implicit_differentiation=False,
+            algorithmic_differentiation=False,
+        )
+
+    @property
+    def configuration(self) -> tuple[tuple[str, str], ...]:
+        return (("plan_id", self.plan.plan_id),)
+
+
 class ConvexSolvePolicy(StrictModule):
     """Composable method, termination, regularization, and resource contract."""
 
@@ -571,6 +630,7 @@ __all__ = [
     "ConvexSolvePolicy",
     "ConvexTermination",
     "DensePrimalDualQP",
+    "HiGHSConvex",
     "MPAXr2HPDHG",
     "MPAXraPDHG",
     "NativeConicNewtonRoute",

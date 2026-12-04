@@ -9,6 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from numbers import Integral
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 from jax import Array
@@ -19,6 +20,11 @@ from .._fingerprint import canonical_fingerprint
 from ..ein import contract
 from ..linalg import ArraySpace, DenseLinearOperator, matrix_exponential_action
 from ..qualification import CapabilityProfile, SupportTuple
+
+
+type _SweepFactors = tuple[Array, Array, Array, Array]
+type _FixedSourceState = tuple[Array, Array, Array, Array]
+type _CriticalityState = tuple[Array, Array, Array, Array, Array]
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,36 +116,73 @@ class SlabSNTransportPlan:
             }
         )
 
+    def _sweep_factors(self) -> _SweepFactors:
+        half = self.directions.size // 2
+        cell_optical = self.total_cross_section * self.cell_widths[:, None]
+        neg_abs = jnp.abs(self.directions[:half])
+        pos_abs = jnp.abs(self.directions[half:])
+
+        def direction_factors(abs_dirs: Array) -> tuple[Array, Array]:
+            optical = cell_optical[:, None, :] / abs_dirs[None, :, None]
+            attenuation = jnp.exp(-optical)
+            safe_optical = jnp.where(
+                optical > 1.0e-12, optical, jnp.asarray(1.0, dtype=optical.dtype)
+            )
+            average_factor = jnp.where(
+                optical > 1.0e-12,
+                (1.0 - attenuation) / safe_optical,
+                1.0 - 0.5 * optical,
+            )
+            return attenuation, average_factor
+
+        neg_att, neg_avg = direction_factors(neg_abs)
+        pos_att, pos_avg = direction_factors(pos_abs)
+        return neg_att, neg_avg, pos_att, pos_avg
+
+    def _sweep_with_factors(
+        self,
+        isotropic_source: Array,
+        left: Array,
+        right: Array,
+        factors: _SweepFactors,
+    ) -> tuple[Array, Array]:
+        neg_att, neg_avg, pos_att, pos_avg = factors
+        half = self.directions.size // 2
+        groups = isotropic_source.shape[1]
+        equilibrium = (isotropic_source / self.total_cross_section)[:, None, :]
+
+        def step(
+            incoming: Array,
+            cell_data: tuple[Array, Array, Array],
+        ) -> tuple[Array, Array]:
+            att_cell, avg_factor_cell, eq_cell = cell_data
+            delta = incoming - eq_cell
+            average = eq_cell + delta * avg_factor_cell
+            outgoing = eq_cell + delta * att_cell
+            return outgoing, average
+
+        _, neg_angular = jax.lax.scan(
+            step,
+            jnp.broadcast_to(right[None, :], (half, groups)),
+            (neg_att, neg_avg, equilibrium),
+            reverse=True,
+        )
+        _, pos_angular = jax.lax.scan(
+            step,
+            jnp.broadcast_to(left[None, :], (half, groups)),
+            (pos_att, pos_avg, equilibrium),
+            reverse=False,
+        )
+        angular = jnp.swapaxes(jnp.concatenate((neg_angular, pos_angular), axis=1), 0, 1)
+        scalar = contract("d,dcg->cg", self.weights, angular, backend="jax")
+        return scalar, angular
+
     def _sweep(
         self, isotropic_source: Array, left: Array, right: Array
     ) -> tuple[Array, Array]:
-        cells, groups = isotropic_source.shape
-        angular = jnp.zeros(
-            (self.directions.size, cells, groups), dtype=isotropic_source.dtype
+        return self._sweep_with_factors(
+            isotropic_source, left, right, self._sweep_factors()
         )
-        for direction_index in range(self.directions.size):
-            direction = float(self.directions[direction_index])
-            incoming = left if direction > 0.0 else right
-            indices = range(cells) if direction > 0.0 else range(cells - 1, -1, -1)
-            for cell in indices:
-                optical = (
-                    self.total_cross_section[cell]
-                    * self.cell_widths[cell]
-                    / abs(direction)
-                )
-                attenuation = jnp.exp(-optical)
-                equilibrium = isotropic_source[cell] / self.total_cross_section[cell]
-                average_factor = jnp.where(
-                    optical > 1.0e-12,
-                    (1.0 - attenuation) / optical,
-                    1.0 - 0.5 * optical,
-                )
-                average = equilibrium + (incoming - equilibrium) * average_factor
-                outgoing = equilibrium + (incoming - equilibrium) * attenuation
-                angular = angular.at[direction_index, cell].set(average)
-                incoming = outgoing
-        scalar = jnp.tensordot(self.weights, angular, axes=1)
-        return scalar, angular
 
     def solve_fixed_source(
         self,
@@ -154,7 +197,8 @@ class SlabSNTransportPlan:
             raise ValueError("External source must have shape (cell, group).")
         if np.any(~np.isfinite(source_host)) or np.any(source_host < 0.0):
             raise ValueError("External source must be finite and nonnegative.")
-        source = jnp.asarray(source_host)
+        work_dtype = self.total_cross_section.dtype
+        source = jnp.asarray(source_host, dtype=work_dtype)
         groups = source.shape[1]
         left_host = (
             np.zeros((groups,), dtype=source_host.dtype)
@@ -175,32 +219,47 @@ class SlabSNTransportPlan:
             or np.any(right_host < 0.0)
         ):
             raise ValueError("Boundary inflows must be finite and nonnegative.")
-        left = jnp.asarray(left_host)
-        right = jnp.asarray(right_host)
-        scalar = jnp.ones_like(source)
-        angular = jnp.zeros((self.directions.size, *source.shape), dtype=source.dtype)
-        residual = jnp.asarray(jnp.inf)
-        iterations = 0
-        for iteration in range(self.maximum_iterations):
+        left = jnp.asarray(left_host, dtype=work_dtype)
+        right = jnp.asarray(right_host, dtype=work_dtype)
+        factors = self._sweep_factors()
+        tolerance = jnp.asarray(self.relative_tolerance, dtype=work_dtype)
+        min_denom = jnp.asarray(1.0e-30, dtype=work_dtype)
+        max_iters = jnp.asarray(self.maximum_iterations, dtype=jnp.int32)
+
+        def cond_fn(state: _FixedSourceState) -> Array:
+            _, _, current_residual, current_iterations = state
+            return (current_iterations < max_iters) & ~(current_residual <= tolerance)
+
+        def body_fn(state: _FixedSourceState) -> _FixedSourceState:
+            current_scalar, _, _, current_iterations = state
             scattering = contract(
-                "cij,cj->ci", self.scattering_cross_section, scalar, backend="jax"
+                "cij,cj->ci", self.scattering_cross_section, current_scalar, backend="jax"
             )
-            next_scalar, angular = self._sweep(0.5 * (source + scattering), left, right)
-            residual = jnp.linalg.norm(next_scalar - scalar) / jnp.maximum(
-                jnp.linalg.norm(next_scalar), 1.0e-30
+            next_scalar, next_angular = self._sweep_with_factors(
+                0.5 * (source + scattering), left, right, factors
             )
-            scalar = next_scalar
-            iterations = iteration + 1
-            if float(residual) <= self.relative_tolerance:
-                break
-        converged = jnp.isfinite(residual) & (residual <= self.relative_tolerance)
+            next_residual = jnp.linalg.norm(next_scalar - current_scalar) / jnp.maximum(
+                jnp.linalg.norm(next_scalar), min_denom
+            )
+            return next_scalar, next_angular, next_residual, current_iterations + 1
+
+        initial_state: _FixedSourceState = (
+            jnp.ones_like(source),
+            jnp.zeros((self.directions.size, *source.shape), dtype=work_dtype),
+            jnp.asarray(jnp.inf, dtype=work_dtype),
+            jnp.asarray(0, dtype=jnp.int32),
+        )
+        scalar, angular, residual, iterations = jax.lax.while_loop(
+            cond_fn, body_fn, initial_state
+        )
+        converged = jnp.isfinite(residual) & (residual <= tolerance)
         return SNTransportResult(
             scalar,
             angular,
-            iterations,
+            int(iterations),
             residual,
             converged,
-            jnp.asarray(jnp.nan),
+            jnp.asarray(jnp.nan, dtype=work_dtype),
         )
 
     def solve_criticality(
@@ -236,46 +295,68 @@ class SlabSNTransportPlan:
         factor_host = float(initial_factor)
         if not np.isfinite(factor_host) or factor_host <= 0.0:
             raise ValueError("initial_factor must be finite and positive.")
-        nu_fission = jnp.asarray(nu_fission_host)
-        chi = jnp.asarray(chi_host)
-        factor = jnp.asarray(factor_host)
-        scalar = jnp.ones_like(nu_fission)
-        angular = jnp.zeros((self.directions.size, *scalar.shape))
-        residual = jnp.asarray(jnp.inf)
-        iterations = 0
-        zero = jnp.zeros((chi.size,), dtype=scalar.dtype)
-        for iteration in range(self.maximum_iterations):
-            production = jnp.sum(nu_fission * scalar, axis=1)
-            fission_source = production[:, None] * chi[None, :] / factor
+        work_dtype = self.total_cross_section.dtype
+        nu_fission = jnp.asarray(nu_fission_host, dtype=work_dtype)
+        chi = jnp.asarray(chi_host, dtype=work_dtype)
+        zero = jnp.zeros((chi.size,), dtype=work_dtype)
+        factors = self._sweep_factors()
+        tolerance = jnp.asarray(self.relative_tolerance, dtype=work_dtype)
+        min_denom = jnp.asarray(1.0e-30, dtype=work_dtype)
+        max_iters = jnp.asarray(self.maximum_iterations, dtype=jnp.int32)
+
+        def cond_fn(state: _CriticalityState) -> Array:
+            _, _, _, current_residual, current_iterations = state
+            return (current_iterations < max_iters) & ~(current_residual <= tolerance)
+
+        def body_fn(state: _CriticalityState) -> _CriticalityState:
+            current_scalar, _, current_factor, _, current_iterations = state
+            production = jnp.sum(nu_fission * current_scalar, axis=1)
+            fission_source = production[:, None] * chi[None, :] / current_factor
             scattering = contract(
-                "cij,cj->ci", self.scattering_cross_section, scalar, backend="jax"
+                "cij,cj->ci", self.scattering_cross_section, current_scalar, backend="jax"
             )
-            next_scalar, angular = self._sweep(
-                0.5 * (scattering + fission_source), zero, zero
+            next_scalar, next_angular = self._sweep_with_factors(
+                0.5 * (scattering + fission_source), zero, zero, factors
             )
             next_production = jnp.sum(
                 self.cell_widths[:, None] * nu_fission * next_scalar
             )
-            previous_production = jnp.sum(self.cell_widths[:, None] * nu_fission * scalar)
-            next_factor = factor * next_production / previous_production
-            flux_error = jnp.linalg.norm(next_scalar - scalar) / jnp.maximum(
-                jnp.linalg.norm(next_scalar), 1.0e-30
+            previous_production = jnp.sum(
+                self.cell_widths[:, None] * nu_fission * current_scalar
             )
-            factor_error = jnp.abs(next_factor - factor) / jnp.maximum(
-                jnp.abs(next_factor), 1.0e-30
+            next_factor = current_factor * next_production / previous_production
+            flux_error = jnp.linalg.norm(next_scalar - current_scalar) / jnp.maximum(
+                jnp.linalg.norm(next_scalar), min_denom
             )
-            residual = jnp.maximum(flux_error, factor_error)
-            scalar = next_scalar / jnp.maximum(next_production, 1.0e-30)
-            factor = next_factor
-            iterations = iteration + 1
-            if float(residual) <= self.relative_tolerance:
-                break
+            factor_error = jnp.abs(next_factor - current_factor) / jnp.maximum(
+                jnp.abs(next_factor), min_denom
+            )
+            next_residual = jnp.maximum(flux_error, factor_error)
+            normalized_scalar = next_scalar / jnp.maximum(next_production, min_denom)
+            return (
+                normalized_scalar,
+                next_angular,
+                next_factor,
+                next_residual,
+                current_iterations + 1,
+            )
+
+        initial_state: _CriticalityState = (
+            jnp.ones_like(nu_fission),
+            jnp.zeros((self.directions.size, *nu_fission.shape), dtype=work_dtype),
+            jnp.asarray(factor_host, dtype=work_dtype),
+            jnp.asarray(jnp.inf, dtype=work_dtype),
+            jnp.asarray(0, dtype=jnp.int32),
+        )
+        scalar, angular, factor, residual, iterations = jax.lax.while_loop(
+            cond_fn, body_fn, initial_state
+        )
         return SNTransportResult(
             scalar,
             angular,
-            iterations,
+            int(iterations),
             residual,
-            jnp.isfinite(residual) & (residual <= self.relative_tolerance),
+            jnp.isfinite(residual) & (residual <= tolerance),
             factor,
         )
 

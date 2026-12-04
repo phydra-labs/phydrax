@@ -87,6 +87,11 @@ def _primitive_remainder(
 
 
 def _gcd(left: Polynomial, right: Polynomial, /) -> Polynomial:
+    from ..backends.flint import _univariate_gcd_with_module, optional_flint_module
+
+    flint_module = optional_flint_module()
+    if flint_module is not None:
+        return _univariate_gcd_with_module(flint_module, left, right)
     left_ = _integer_coefficients(_trim(left))
     right_ = _integer_coefficients(_trim(right))
     while right_ != (0,):
@@ -95,6 +100,14 @@ def _gcd(left: Polynomial, right: Polynomial, /) -> Polynomial:
 
 
 def _square_free_factors(values: Polynomial, /) -> tuple[tuple[Polynomial, int], ...]:
+    from ..backends.flint import (
+        _univariate_square_free_with_module,
+        optional_flint_module,
+    )
+
+    flint_module = optional_flint_module()
+    if flint_module is not None:
+        return _univariate_square_free_with_module(flint_module, values)
     polynomial = _monic(values)
     repeated = _gcd(polynomial, _derivative(polynomial))
     remaining = _exact_quotient(polynomial, repeated)
@@ -382,6 +395,20 @@ class RealRootIsolator:
         cached = self._results.get(key)
         if cached is not None:
             return cached
+        from ..backends.flint import (
+            _isolate_real_roots_with_module,
+            optional_flint_module,
+        )
+
+        flint_module = optional_flint_module()
+        if flint_module is not None:
+            self._results[key] = cached = _isolate_real_roots_with_module(
+                flint_module,
+                self._polynomial,
+                tolerance=key[0],
+                recognize_rational_roots=key[1],
+            )
+            return cached
         if self._factors is None:
             self._factors = tuple(
                 (_SturmState(factor), multiplicity)
@@ -402,6 +429,32 @@ class RealRootIsolator:
                 self._results[key] = cached = tuple(result)
                 return cached
             width /= 2
+
+
+def _sturm_isolate_real_roots(
+    polynomial: Polynomial,
+    /,
+    *,
+    tolerance: Fraction,
+    recognize_rational_roots: bool = True,
+) -> tuple[tuple[Fraction, Fraction, int], ...]:
+    """Pure-Sturm real-root isolation used when FLINT cannot certify within budget."""
+    factors = tuple(
+        (_SturmState(factor), multiplicity)
+        for factor, multiplicity in _square_free_factors(polynomial)
+    )
+    width = tolerance
+    while True:
+        result = sorted(
+            (lower, upper, multiplicity)
+            for state, multiplicity in factors
+            for lower, upper in _sturm_root_intervals(
+                state, width, recognize_rational_roots=recognize_rational_roots
+            )
+        )
+        if all(left[1] < right[0] for left, right in zip(result, result[1:])):
+            return tuple(result)
+        width /= 2
 
 
 def isolate_real_roots(

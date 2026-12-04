@@ -17,6 +17,7 @@ import numpy as np
 from jax import Array
 from jax.typing import ArrayLike
 
+from ._bvh import bvh_overlap_pair_blocks, prepare_bvh
 from ._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from ._interpolation import apply_gather_stencil, GatherStencil, MaskMode
 from ._strict import StrictModule
@@ -505,13 +506,85 @@ class VoxelObservationPlan:
         ).prepare()
 
 
-def _tetrahedron_weights(vertices: np.ndarray, point: np.ndarray, /) -> np.ndarray | None:
-    matrix = np.concatenate((vertices.T, np.ones((1, 4), dtype=vertices.dtype)), axis=0)
-    if abs(float(np.linalg.det(matrix))) <= 64.0 * np.finfo(vertices.dtype).eps:
-        return None
-    return np.linalg.solve(
-        matrix, np.concatenate((point, np.ones((1,), dtype=point.dtype)))
+def _lowest_index_hits(
+    queries: np.ndarray, targets: np.ndarray, /
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Lowest target index and its row position for each unique query in a block."""
+    order = np.lexsort((targets, queries))
+    sorted_queries = queries[order]
+    sorted_targets = targets[order]
+    first = np.empty((sorted_queries.shape[0],), dtype=np.bool_)
+    first[0] = True
+    first[1:] = sorted_queries[1:] != sorted_queries[:-1]
+    return sorted_queries[first], sorted_targets[first], order[first]
+
+
+def _tetrahedron_matrices(
+    nodes: np.ndarray, cells: np.ndarray, /
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Barycentric 4x4 systems, validity mask, and vertex arrays for tetrahedra."""
+    vertices = nodes[cells]
+    matrices = np.empty((cells.shape[0], 4, 4), dtype=nodes.dtype)
+    matrices[:, :3, :] = np.swapaxes(vertices, 1, 2)
+    matrices[:, 3, :] = 1.0
+    valid = np.abs(np.linalg.det(matrices)) > 64.0 * np.finfo(nodes.dtype).eps
+    return matrices, valid, vertices
+
+
+def _solve_tetrahedra(matrices: np.ndarray, points: np.ndarray, /) -> np.ndarray:
+    """Vectorized barycentric weights for non-singular (K, 4, 4) tetrahedron matrices."""
+    rhs = np.ones((points.shape[0], 4, 1), dtype=points.dtype)
+    rhs[:, :3, 0] = points
+    return np.linalg.solve(matrices, rhs)[..., 0]
+
+
+def _locate_tetrahedra(
+    nodes: np.ndarray, cells: np.ndarray, points: np.ndarray, tolerance: float, /
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Lowest containing tetrahedron index and barycentric weights per query point."""
+    query_count = points.shape[0]
+    cell_count = cells.shape[0]
+    best_cell = np.full((query_count,), cell_count, dtype=np.int64)
+    weights = np.zeros((query_count, 4), dtype=np.float64)
+    if query_count == 0 or cell_count == 0:
+        return best_cell, weights, np.zeros((query_count,), dtype=np.bool_)
+    matrices, valid_cells, cell_vertices = _tetrahedron_matrices(nodes, cells)
+    valid_indices = np.flatnonzero(valid_cells)
+    if valid_indices.size == 0:
+        return best_cell, weights, np.zeros((query_count,), dtype=np.bool_)
+    active_vertices = cell_vertices[valid_indices]
+    cell_min = np.min(active_vertices, axis=1)
+    cell_max = np.max(active_vertices, axis=1)
+    eps = float(np.finfo(nodes.dtype).eps)
+    scale = np.maximum(1.0, np.max(np.abs(active_vertices), axis=(1, 2)))[:, None]
+    margin = (
+        3.0 * tolerance * (cell_max - cell_min) + 256.0 * eps * (1.0 + tolerance) * scale
     )
+    query_bvh = prepare_bvh(points, points, dtype=np.float64)
+    cell_bvh = prepare_bvh(cell_min - margin, cell_max + margin, dtype=np.float64)
+    for q_block, local_c_block in bvh_overlap_pair_blocks(
+        query_bvh, cell_bvh, include_touching=True
+    ):
+        c_block = valid_indices[local_c_block]
+        keep = c_block < best_cell[q_block]
+        if not np.any(keep):
+            continue
+        q_block = q_block[keep]
+        c_block = c_block[keep]
+        barycentric = _solve_tetrahedra(matrices[c_block], points[q_block])
+        inside = np.all(
+            (barycentric >= -tolerance) & (barycentric <= 1.0 + tolerance), axis=1
+        )
+        if not np.any(inside):
+            continue
+        hit_q = q_block[inside]
+        hit_c = c_block[inside]
+        hit_w = barycentric[inside]
+        winner_q, winner_c, winner_rows = _lowest_index_hits(hit_q, hit_c)
+        best_cell[winner_q] = winner_c
+        weights[winner_q] = hit_w[winner_rows]
+    support = best_cell < cell_count
+    return best_cell, weights, support
 
 
 @dataclass(frozen=True, slots=True)
@@ -540,23 +613,15 @@ class DG0ObservationPlan:
         if not np.isfinite(tolerance) or tolerance < 0.0:
             raise ValueError("containment_tolerance must be finite and non-negative.")
         flat = points.reshape((-1, 3))
-        indices = np.zeros((len(flat), 1), dtype=np.int32)
-        support = np.zeros((len(flat),), dtype=np.bool_)
-        for query_index, point in enumerate(flat):
-            for cell_index, cell in enumerate(cells):
-                barycentric = _tetrahedron_weights(nodes[cell], point)
-                if barycentric is not None and np.all(
-                    (barycentric >= -tolerance) & (barycentric <= 1.0 + tolerance)
-                ):
-                    indices[query_index, 0] = cell_index
-                    support[query_index] = True
-                    break
+        matched_cells, _, support_flat = _locate_tetrahedra(nodes, cells, flat, tolerance)
+        indices = np.zeros((flat.shape[0], 1), dtype=np.int32)
+        indices[support_flat, 0] = matched_cells[support_flat].astype(np.int32)
         query_shape = points.shape[:-1]
-        support = support.reshape(query_shape)
+        support = support_flat.reshape(query_shape)
         return ObservationSamplingPlan(
             indices.reshape(query_shape + (1,)),
             np.ones(query_shape + (1,), dtype=np.float64),
-            (len(cells),),
+            (cells.shape[0],),
             operator_kind="tetrahedral-dg0",
             source_geometry_id=str(self.mesh_id),
             valid=support[..., None],
@@ -631,31 +696,40 @@ class P1ObservationPlan:
 
     def prepare(self) -> PreparedObservationOperator:
         points = self.query_points_mm.reshape((-1, 3))
-        supplied = None if self.cell_indices is None else self.cell_indices.reshape((-1,))
         indices = np.zeros((points.shape[0], 4), dtype=np.int32)
-        weights = np.zeros((points.shape[0], 4), dtype=np.float64)
-        support = np.zeros((points.shape[0],), dtype=np.bool_)
-        for query_index, point in enumerate(points):
-            candidate_cells = (
-                range(self.tetrahedra.shape[0])
-                if supplied is None
-                else (int(supplied[query_index]),)
+        if self.cell_indices is None:
+            matched_cells, weights, support = _locate_tetrahedra(
+                self.node_coordinates_mm,
+                self.tetrahedra,
+                points,
+                self.containment_tolerance,
             )
-            for cell_index in candidate_cells:
-                if cell_index < 0:
-                    continue
-                cell = self.tetrahedra[cell_index]
-                barycentric = _tetrahedron_weights(self.node_coordinates_mm[cell], point)
-                if barycentric is None:
-                    continue
-                inside = np.all(barycentric >= -self.containment_tolerance) and np.all(
-                    barycentric <= 1.0 + self.containment_tolerance
+            indices[support] = self.tetrahedra[matched_cells[support]]
+        else:
+            supplied = self.cell_indices.reshape((-1,))
+            weights = np.zeros((points.shape[0], 4), dtype=np.float64)
+            support = np.zeros((points.shape[0],), dtype=np.bool_)
+            query_rows = np.flatnonzero(supplied >= 0)
+            if query_rows.size > 0:
+                cell_rows = supplied[query_rows]
+                matrices, valid_cells, _ = _tetrahedron_matrices(
+                    self.node_coordinates_mm, self.tetrahedra[cell_rows]
                 )
-                if inside:
-                    indices[query_index] = cell
-                    weights[query_index] = barycentric
-                    support[query_index] = True
-                    break
+                if np.any(valid_cells):
+                    active_queries = query_rows[valid_cells]
+                    active_cells = cell_rows[valid_cells]
+                    barycentric = _solve_tetrahedra(
+                        matrices[valid_cells], points[active_queries]
+                    )
+                    inside = np.all(
+                        (barycentric >= -self.containment_tolerance)
+                        & (barycentric <= 1.0 + self.containment_tolerance),
+                        axis=1,
+                    )
+                    hit_queries = active_queries[inside]
+                    indices[hit_queries] = self.tetrahedra[active_cells[inside]]
+                    weights[hit_queries] = barycentric[inside]
+                    support[hit_queries] = True
         query_shape = self.query_points_mm.shape[:-1]
         return ObservationSamplingPlan(
             indices.reshape(query_shape + (4,)),
@@ -757,28 +831,106 @@ class ElectrodeObservationPlan:
         ).prepare()
 
 
-def _triangle_weights(
-    vertices: np.ndarray, point: np.ndarray, tolerance: float, /
-) -> np.ndarray | None:
-    first = vertices[1] - vertices[0]
-    second = vertices[2] - vertices[0]
-    delta = point - vertices[0]
-    gram = np.asarray(
-        [
-            [np.dot(first, first), np.dot(first, second)],
-            [np.dot(first, second), np.dot(second, second)],
-        ]
+def _triangle_frames(
+    nodes: np.ndarray, faces: np.ndarray, /
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Origins, edge vectors, 2x2 Gram matrices, validity mask, and vertices."""
+    vertices = nodes[faces]
+    v0 = vertices[:, 0, :]
+    first = vertices[:, 1, :] - v0
+    second = vertices[:, 2, :] - v0
+    g00 = np.sum(first * first, axis=1)
+    g01 = np.sum(first * second, axis=1)
+    g11 = np.sum(second * second, axis=1)
+    determinant = g00 * g11 - g01 * g01
+    valid = np.abs(determinant) > 64.0 * np.finfo(nodes.dtype).eps
+    gram = np.empty((faces.shape[0], 2, 2), dtype=nodes.dtype)
+    gram[:, 0, 0] = g00
+    gram[:, 0, 1] = g01
+    gram[:, 1, 0] = g01
+    gram[:, 1, 1] = g11
+    return v0, first, second, gram, valid, vertices
+
+
+def _solve_triangles(
+    v0: np.ndarray,
+    first: np.ndarray,
+    second: np.ndarray,
+    gram: np.ndarray,
+    points: np.ndarray,
+    /,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Vectorized barycentric weights and projection distances for non-singular triangles."""
+    delta = points - v0
+    rhs = np.stack(
+        (np.sum(first * delta, axis=1), np.sum(second * delta, axis=1)),
+        axis=1,
+    )[..., None]
+    coordinates = np.linalg.solve(gram, rhs)[..., 0]
+    projection = v0 + coordinates[:, 0:1] * first + coordinates[:, 1:2] * second
+    distance = np.linalg.norm(points - projection, axis=1)
+    barycentric = np.stack(
+        (
+            1.0 - (coordinates[:, 0] + coordinates[:, 1]),
+            coordinates[:, 0],
+            coordinates[:, 1],
+        ),
+        axis=1,
     )
-    determinant = float(gram[0, 0] * gram[1, 1] - gram[0, 1] * gram[1, 0])
-    if abs(determinant) <= 64.0 * np.finfo(vertices.dtype).eps:
-        return None
-    coordinates = np.linalg.solve(
-        gram, np.asarray([np.dot(first, delta), np.dot(second, delta)])
-    )
-    projection = vertices[0] + coordinates[0] * first + coordinates[1] * second
-    if float(np.linalg.norm(point - projection)) > tolerance:
-        return None
-    return np.asarray([1.0 - coordinates.sum(), coordinates[0], coordinates[1]])
+    return barycentric, distance
+
+
+def _locate_triangles(
+    nodes: np.ndarray, faces: np.ndarray, points: np.ndarray, tolerance: float, /
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Lowest containing triangle index and barycentric weights per query point."""
+    query_count = points.shape[0]
+    face_count = faces.shape[0]
+    best_face = np.full((query_count,), face_count, dtype=np.int64)
+    weights = np.zeros((query_count, 3), dtype=np.float64)
+    if query_count == 0 or face_count == 0:
+        return best_face, weights, np.zeros((query_count,), dtype=np.bool_)
+    v0, first, second, gram, valid_faces, face_vertices = _triangle_frames(nodes, faces)
+    valid_indices = np.flatnonzero(valid_faces)
+    if valid_indices.size == 0:
+        return best_face, weights, np.zeros((query_count,), dtype=np.bool_)
+    active_vertices = face_vertices[valid_indices]
+    face_min = np.min(active_vertices, axis=1)
+    face_max = np.max(active_vertices, axis=1)
+    eps = float(np.finfo(nodes.dtype).eps)
+    bary_pad = 64.0 * eps
+    scale = np.maximum(1.0, np.max(np.abs(active_vertices), axis=(1, 2)))[:, None]
+    margin = tolerance + 4.0 * bary_pad * (face_max - face_min) + 256.0 * eps * scale
+    query_bvh = prepare_bvh(points, points, dtype=np.float64)
+    face_bvh = prepare_bvh(face_min - margin, face_max + margin, dtype=np.float64)
+    for q_block, local_f_block in bvh_overlap_pair_blocks(
+        query_bvh, face_bvh, include_touching=True
+    ):
+        f_block = valid_indices[local_f_block]
+        keep = f_block < best_face[q_block]
+        if not np.any(keep):
+            continue
+        q_block = q_block[keep]
+        f_block = f_block[keep]
+        barycentric, distance = _solve_triangles(
+            v0[f_block], first[f_block], second[f_block], gram[f_block], points[q_block]
+        )
+        barycentric_tolerance = 64.0 * np.finfo(barycentric.dtype).eps
+        inside = (
+            (distance <= tolerance)
+            & np.all(barycentric >= -barycentric_tolerance, axis=1)
+            & np.all(barycentric <= 1.0 + barycentric_tolerance, axis=1)
+        )
+        if not np.any(inside):
+            continue
+        hit_q = q_block[inside]
+        hit_f = f_block[inside]
+        hit_w = barycentric[inside]
+        winner_q, winner_f, winner_rows = _lowest_index_hits(hit_q, hit_f)
+        best_face[winner_q] = winner_f
+        weights[winner_q] = hit_w[winner_rows]
+    support = best_face < face_count
+    return best_face, weights, support
 
 
 @dataclass(frozen=True, slots=True)
@@ -847,33 +999,45 @@ class SurfaceObservationPlan:
 
     def prepare(self) -> PreparedObservationOperator:
         points = self.query_points_mm.reshape((-1, 3))
-        supplied = None if self.face_indices is None else self.face_indices.reshape((-1,))
         indices = np.zeros((points.shape[0], 3), dtype=np.int32)
-        weights = np.zeros((points.shape[0], 3), dtype=np.float64)
-        support = np.zeros((points.shape[0],), dtype=np.bool_)
-        for query_index, point in enumerate(points):
-            candidates = (
-                range(self.triangles.shape[0])
-                if supplied is None
-                else (int(supplied[query_index]),)
+        if self.face_indices is None:
+            matched_faces, weights, support = _locate_triangles(
+                self.node_coordinates_mm,
+                self.triangles,
+                points,
+                self.containment_tolerance_mm,
             )
-            for face_index in candidates:
-                if face_index < 0:
-                    continue
-                face = self.triangles[face_index]
-                barycentric = _triangle_weights(
-                    self.node_coordinates_mm[face], point, self.containment_tolerance_mm
+            indices[support] = self.triangles[matched_faces[support]]
+        else:
+            supplied = self.face_indices.reshape((-1,))
+            weights = np.zeros((points.shape[0], 3), dtype=np.float64)
+            support = np.zeros((points.shape[0],), dtype=np.bool_)
+            query_rows = np.flatnonzero(supplied >= 0)
+            if query_rows.size > 0:
+                face_rows = supplied[query_rows]
+                v0, first, second, gram, valid_faces, _ = _triangle_frames(
+                    self.node_coordinates_mm, self.triangles[face_rows]
                 )
-                if barycentric is None:
-                    continue
-                barycentric_tolerance = 64.0 * np.finfo(barycentric.dtype).eps
-                if np.all(barycentric >= -barycentric_tolerance) and np.all(
-                    barycentric <= 1.0 + barycentric_tolerance
-                ):
-                    indices[query_index] = face
-                    weights[query_index] = barycentric
-                    support[query_index] = True
-                    break
+                if np.any(valid_faces):
+                    active_queries = query_rows[valid_faces]
+                    active_faces = face_rows[valid_faces]
+                    barycentric, distance = _solve_triangles(
+                        v0[valid_faces],
+                        first[valid_faces],
+                        second[valid_faces],
+                        gram[valid_faces],
+                        points[active_queries],
+                    )
+                    barycentric_tolerance = 64.0 * np.finfo(barycentric.dtype).eps
+                    inside = (
+                        (distance <= self.containment_tolerance_mm)
+                        & np.all(barycentric >= -barycentric_tolerance, axis=1)
+                        & np.all(barycentric <= 1.0 + barycentric_tolerance, axis=1)
+                    )
+                    hit_queries = active_queries[inside]
+                    indices[hit_queries] = self.triangles[active_faces[inside]]
+                    weights[hit_queries] = barycentric[inside]
+                    support[hit_queries] = True
         query_shape = self.query_points_mm.shape[:-1]
         return ObservationSamplingPlan(
             indices.reshape(query_shape + (3,)),

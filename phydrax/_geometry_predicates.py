@@ -36,7 +36,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from enum import IntEnum, StrEnum
 from types import ModuleType
-from typing import Any, Literal, TypeAlias
+from typing import Any, cast, Literal, TypeAlias
 
 import equinox as eqx
 import jax
@@ -554,19 +554,25 @@ def _host(spec: _Filter, values: tuple, mode: PredicateMode, /) -> PredicateResu
     if native_exact:
         load_meshcore()
     flat, leading = _host_points(values, spec.width)
-    with np.errstate(over="ignore", invalid="ignore", under="ignore"):
-        signs, certain = _filter(np, spec, flat, np.float64, 1.0)
-    if mode is PredicateMode.EXACT:
-        if native_exact:
-            signs[:] = _EXACT_ROUTES[spec.name](*flat)
-            certain[:] = True
-        else:
+    if native_exact:
+        signs = _EXACT_ROUTES[spec.name](*flat)
+        certain = np.ones((signs.shape[0],), dtype=np.bool_)
+    else:
+        with np.errstate(over="ignore", invalid="ignore", under="ignore"):
+            signs, certain = _filter(np, spec, flat, np.float64, 1.0)
+        if mode is PredicateMode.EXACT:
             unresolved = np.flatnonzero(~certain)
             if unresolved.size:
                 exact_signs, exact_certain = _exact_dyadic(spec, flat, unresolved)
                 signs[unresolved] = exact_signs
                 certain[unresolved] = exact_certain
-    return PredicateResult(signs.reshape(leading), certain.reshape(leading), mode)
+    # PredicateResult exposes Array for device callers while storing NumPy
+    # arrays on host modes (matching its runtime contract).
+    return PredicateResult(
+        cast(Array, signs.reshape(leading)),
+        cast(Array, certain.reshape(leading)),
+        mode,
+    )
 
 
 # ------------------------------------------------------------------ device route

@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Sequence
 from math import isfinite
 
@@ -18,6 +19,7 @@ from jax.typing import ArrayLike
 
 import phydrax.ein as ein
 
+from ..._compute import _quantum_domain as _native_quantum
 from ..._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from ..._strict import StrictModule
 from ..._trainable import NonTrainableState
@@ -294,46 +296,70 @@ class IFC3ModeVertexPlan(StrictModule, NonTrainableState):
         triplets = triplets[valid]
         translations = translations[valid]
         values = values[valid]
-        decay = np.zeros(
-            (qpoints, branches, qpoints, branches, branches),
-            dtype=np.result_type(values, vectors, np.complex64),
-        )
-        coalescence = np.zeros_like(decay)
-        normalization = 1.0 / np.sqrt(qpoints)
-        for q1 in range(qpoints):
-            first = modes[q1, triplets[:, 0]]
-            for q2 in range(qpoints):
-                q_decay = lookup[tuple(np.mod(indices[q1] - indices[q2], shape))]
-                q_coalescence = lookup[tuple(np.mod(indices[q1] + indices[q2], shape))]
-                decay_phase = np.exp(
-                    2.0j
-                    * np.pi
-                    * (translations[:, 0] @ q[q2] + translations[:, 1] @ q[q_decay])
-                )
-                coalescence_phase = np.exp(
-                    2.0j
-                    * np.pi
-                    * (translations[:, 0] @ q[q2] - translations[:, 1] @ q[q_coalescence])
-                )
-                second = modes[q2, triplets[:, 1]]
-                decay_third = modes[q_decay, triplets[:, 2]]
-                coalescence_third = modes[q_coalescence, triplets[:, 2]]
-                decay[q1, :, q2, :, :] = normalization * ein.contract(
-                    "eabc,eam,ebn,eco,e->mno",
-                    values,
-                    np.conj(first),
-                    second,
-                    decay_third,
-                    decay_phase,
-                )
-                coalescence[q1, :, q2, :, :] = normalization * ein.contract(
-                    "eabc,eam,ebn,eco,e->mno",
-                    values,
-                    first,
-                    second,
-                    np.conj(coalescence_third),
-                    coalescence_phase,
-                )
+        result_dtype = np.result_type(values, vectors, np.complex64)
+        if (
+            len(lookup) == int(np.prod(shape))
+            and _native_quantum.quantum_domain_compute_available()
+        ):
+            workers = min(4, os.cpu_count() or 1)
+            decay_c128, coal_c128 = _native_quantum.phonon_ifc3_vertices(
+                shape.astype(np.int32),
+                indices.astype(np.int32),
+                q.astype(np.float64),
+                modes.astype(np.complex128),
+                triplets.astype(np.int32),
+                translations.astype(np.float64),
+                values.astype(np.float64),
+                parallelism=workers,
+            )
+            decay = decay_c128.astype(result_dtype)
+            coalescence = coal_c128.astype(result_dtype)
+        else:
+            decay = np.zeros(
+                (qpoints, branches, qpoints, branches, branches),
+                dtype=result_dtype,
+            )
+            coalescence = np.zeros_like(decay)
+            normalization = 1.0 / np.sqrt(qpoints)
+            for q1 in range(qpoints):
+                first = modes[q1, triplets[:, 0]]
+                for q2 in range(qpoints):
+                    q_decay = lookup[tuple(np.mod(indices[q1] - indices[q2], shape))]
+                    q_coalescence = lookup[
+                        tuple(np.mod(indices[q1] + indices[q2], shape))
+                    ]
+                    decay_phase = np.exp(
+                        2.0j
+                        * np.pi
+                        * (translations[:, 0] @ q[q2] + translations[:, 1] @ q[q_decay])
+                    )
+                    coalescence_phase = np.exp(
+                        2.0j
+                        * np.pi
+                        * (
+                            translations[:, 0] @ q[q2]
+                            - translations[:, 1] @ q[q_coalescence]
+                        )
+                    )
+                    second = modes[q2, triplets[:, 1]]
+                    decay_third = modes[q_decay, triplets[:, 2]]
+                    coalescence_third = modes[q_coalescence, triplets[:, 2]]
+                    decay[q1, :, q2, :, :] = normalization * ein.contract(
+                        "eabc,eam,ebn,eco,e->mno",
+                        values,
+                        np.conj(first),
+                        second,
+                        decay_third,
+                        decay_phase,
+                    )
+                    coalescence[q1, :, q2, :, :] = normalization * ein.contract(
+                        "eabc,eam,ebn,eco,e->mno",
+                        values,
+                        first,
+                        second,
+                        np.conj(coalescence_third),
+                        coalescence_phase,
+                    )
         return ThreePhononModeVertices(
             decay,
             coalescence,
@@ -567,73 +593,93 @@ class ThreePhononRTAPlan(StrictModule, NonTrainableState):
         beta_hbar = self.units.reduced_planck_constant / (
             self.units.boltzmann_constant * self.temperature
         )
-        occupation = 1.0 / np.expm1(beta_hbar * frequency)
-        decay = np.zeros_like(frequency)
-        coalescence = np.zeros_like(frequency)
-        balance_numerator = 0.0
-        balance_denominator = 0.0
         width = self.broadening
-        gaussian_scale = 1.0 / (width * np.sqrt(2.0 * np.pi))
         weights = np.asarray(self.qpoint_weights)
-        for q1 in range(qpoints):
-            for q2 in range(qpoints):
-                q_decay = lookup[tuple(np.mod(addresses[q1] - addresses[q2], shape))]
-                q_coalescence = lookup[
-                    tuple(np.mod(addresses[q1] + addresses[q2], shape))
-                ]
-                for b1 in range(branches):
-                    omega1 = frequency[q1, b1]
-                    for b2 in range(branches):
-                        omega2 = frequency[q2, b2]
-                        for b3 in range(branches):
-                            omega_decay = frequency[q_decay, b3]
-                            delta_decay = gaussian_scale * np.exp(
-                                -0.5 * ((omega1 - omega2 - omega_decay) / width) ** 2
-                            )
-                            amplitude_decay = abs(decay_vertices[q1, b1, q2, b2, b3]) ** 2
-                            decay[q1, b1] += (
-                                0.5
-                                * weights[q2]
-                                * amplitude_decay
-                                * (occupation[q2, b2] + occupation[q_decay, b3] + 1.0)
-                                * delta_decay
-                            )
-                            omega_coalescence = frequency[q_coalescence, b3]
-                            delta_coalescence = gaussian_scale * np.exp(
-                                -0.5
-                                * ((omega1 + omega2 - omega_coalescence) / width) ** 2
-                            )
-                            amplitude_coalescence = (
-                                abs(coalescence_vertices[q1, b1, q2, b2, b3]) ** 2
-                            )
-                            population = (
-                                occupation[q2, b2] - occupation[q_coalescence, b3]
-                            )
-                            coalescence[q1, b1] += (
-                                weights[q2]
-                                * amplitude_coalescence
-                                * population
-                                * delta_coalescence
-                            )
-                            forward = (
-                                occupation[q1, b1]
-                                * occupation[q2, b2]
-                                * (occupation[q_coalescence, b3] + 1.0)
-                            )
-                            reverse = (
-                                (occupation[q1, b1] + 1.0)
-                                * (occupation[q2, b2] + 1.0)
-                                * occupation[q_coalescence, b3]
-                            )
-                            channel_weight = amplitude_coalescence * delta_coalescence
-                            balance_numerator = max(
-                                balance_numerator,
-                                channel_weight * abs(forward - reverse),
-                            )
-                            balance_denominator = max(
-                                balance_denominator,
-                                channel_weight * max(abs(forward), abs(reverse)),
-                            )
+        if _native_quantum.quantum_domain_compute_available():
+            workers = min(4, os.cpu_count() or 1)
+            rta_out = _native_quantum.phonon_rta_scatter(
+                shape.astype(np.int32),
+                addresses.astype(np.int32),
+                weights.astype(np.float64),
+                frequency,
+                decay_vertices.astype(np.complex128),
+                coalescence_vertices.astype(np.complex128),
+                beta_hbar=beta_hbar,
+                broadening=width,
+                parallelism=workers,
+            )
+            decay = rta_out.decay_rates
+            coalescence = rta_out.coalescence_rates
+            balance_numerator = rta_out.balance_numerator
+            balance_denominator = rta_out.balance_denominator
+        else:
+            occupation = 1.0 / np.expm1(beta_hbar * frequency)
+            decay = np.zeros_like(frequency)
+            coalescence = np.zeros_like(frequency)
+            balance_numerator = 0.0
+            balance_denominator = 0.0
+            gaussian_scale = 1.0 / (width * np.sqrt(2.0 * np.pi))
+            for q1 in range(qpoints):
+                for q2 in range(qpoints):
+                    q_decay = lookup[tuple(np.mod(addresses[q1] - addresses[q2], shape))]
+                    q_coalescence = lookup[
+                        tuple(np.mod(addresses[q1] + addresses[q2], shape))
+                    ]
+                    for b1 in range(branches):
+                        omega1 = frequency[q1, b1]
+                        for b2 in range(branches):
+                            omega2 = frequency[q2, b2]
+                            for b3 in range(branches):
+                                omega_decay = frequency[q_decay, b3]
+                                delta_decay = gaussian_scale * np.exp(
+                                    -0.5 * ((omega1 - omega2 - omega_decay) / width) ** 2
+                                )
+                                amplitude_decay = (
+                                    abs(decay_vertices[q1, b1, q2, b2, b3]) ** 2
+                                )
+                                decay[q1, b1] += (
+                                    0.5
+                                    * weights[q2]
+                                    * amplitude_decay
+                                    * (occupation[q2, b2] + occupation[q_decay, b3] + 1.0)
+                                    * delta_decay
+                                )
+                                omega_coalescence = frequency[q_coalescence, b3]
+                                delta_coalescence = gaussian_scale * np.exp(
+                                    -0.5
+                                    * ((omega1 + omega2 - omega_coalescence) / width) ** 2
+                                )
+                                amplitude_coalescence = (
+                                    abs(coalescence_vertices[q1, b1, q2, b2, b3]) ** 2
+                                )
+                                population = (
+                                    occupation[q2, b2] - occupation[q_coalescence, b3]
+                                )
+                                coalescence[q1, b1] += (
+                                    weights[q2]
+                                    * amplitude_coalescence
+                                    * population
+                                    * delta_coalescence
+                                )
+                                forward = (
+                                    occupation[q1, b1]
+                                    * occupation[q2, b2]
+                                    * (occupation[q_coalescence, b3] + 1.0)
+                                )
+                                reverse = (
+                                    (occupation[q1, b1] + 1.0)
+                                    * (occupation[q2, b2] + 1.0)
+                                    * occupation[q_coalescence, b3]
+                                )
+                                channel_weight = amplitude_coalescence * delta_coalescence
+                                balance_numerator = max(
+                                    balance_numerator,
+                                    channel_weight * abs(forward - reverse),
+                                )
+                                balance_denominator = max(
+                                    balance_denominator,
+                                    channel_weight * max(abs(forward), abs(reverse)),
+                                )
         prefactor = 2.0 * np.pi / self.units.reduced_planck_constant**2
         decay *= prefactor
         coalescence *= prefactor

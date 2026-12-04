@@ -11,6 +11,7 @@ Execution is modeled under an explicit `PhysicalLaw`. The package provides finit
 `AlmgrenChrissModel` with `solve_almgren_chriss_schedule` provides the stated linear-permanent/quadratic-temporary reference. `TransientPropagatorModel`, `transient_impact_path`, and `diagnose_transient_manipulation` retain causal kernel state and finite-grid manipulation evidence. `ObizhaevaWangModel` and `obizhaeva_wang_path` expose the block-book displacement assumptions. `MultiAssetTransientPropagator`, `solve_transient_execution_control` (supporting quadratic and concave `PowerCone` impact under box/participation limits), and `solve_partial_info_execution_control` (`CentralizedLQGProblem`) provide multi-asset optimal execution and partial-information tracking.
 
 Causal market-impact deconfounding (`estimate_impact_aipw`, `estimate_impact_tmle`, `estimate_impact_msm`, `estimate_impact_iv`, `evaluate_off_policy_execution`) separates drift confounding from execution impact under `PhysicalLaw`.
+Execution timestamps must fit in signed 64-bit nanoseconds. In `estimate_impact_msm`, an `uncensored` mask restricts the estimate to complete episodes; treatment weighting does not correct informative censoring.
 
 `HawkesOrderFlowModel` composes `phydrax.stochastic.ExponentialHawkesProcess` and `SumOfExponentialsHawkesProcess`; `hawkes_intensity_path` and `diagnose_hawkes_stability` run in pure JAX. `QueueReactiveModel`, `queue_reactive_jump_process`, and `diagnose_queue_intensities` are finite queue references, not exchange simulators.
 

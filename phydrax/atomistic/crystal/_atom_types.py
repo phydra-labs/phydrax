@@ -44,7 +44,9 @@ from collections.abc import Sequence
 from typing import assert_never, final, Literal, NamedTuple, TYPE_CHECKING, TypeAlias
 
 import equinox as eqx
+import numpy as np
 
+from ..._compute import _crystal as _native_crystal
 from ..._fingerprint import canonical_fingerprint
 from ..._strict import StrictModule
 from ..._validation import positive_integer
@@ -137,6 +139,48 @@ def labeled_graph(
     return LabeledGraph(labels, tuple(neighbors), tetrahedral, double_bonds)
 
 
+def _graph_buffers(graph: LabeledGraph, /) -> _native_crystal.CrystalGraphBuffers:
+    n_nodes = len(graph.labels)
+    label_width = len(graph.labels[0]) if n_nodes else 0
+    node_labels = np.asarray(graph.labels, dtype=np.int64).reshape((n_nodes, label_width))
+    adj_offsets = [0]
+    adj_neighbors: list[int] = []
+    adj_edge_labels: list[int] = []
+    for atom in range(n_nodes):
+        for neighbor, edge in sorted(graph.neighbors[atom].items()):
+            adj_neighbors.append(neighbor)
+            adj_edge_labels.append(edge)
+        adj_offsets.append(len(adj_neighbors))
+    tet_centers = np.asarray(list(graph.tetrahedral.keys()), dtype=np.int32)
+    tet_signs = np.asarray(
+        [sign for _, sign in graph.tetrahedral.values()], dtype=np.int32
+    )
+    db_a: list[int] = []
+    db_b: list[int] = []
+    db_c: list[int] = []
+    db_d: list[int] = []
+    db_signs: list[int] = []
+    for (b, c), (a, d, sign) in graph.double_bonds.items():
+        db_a.append(a)
+        db_b.append(b)
+        db_c.append(c)
+        db_d.append(d)
+        db_signs.append(sign)
+    return _native_crystal.CrystalGraphBuffers(
+        node_labels=node_labels,
+        adj_offsets=np.asarray(adj_offsets, dtype=np.int32),
+        adj_neighbors=np.asarray(adj_neighbors, dtype=np.int32),
+        adj_edge_labels=np.asarray(adj_edge_labels, dtype=np.int32),
+        tet_centers=tet_centers,
+        tet_signs=tet_signs,
+        db_a=np.asarray(db_a, dtype=np.int32),
+        db_b=np.asarray(db_b, dtype=np.int32),
+        db_c=np.asarray(db_c, dtype=np.int32),
+        db_d=np.asarray(db_d, dtype=np.int32),
+        db_signs=np.asarray(db_signs, dtype=np.int32),
+    )
+
+
 def refine_colors(graphs: Sequence[LabeledGraph], /) -> tuple[tuple[int, ...], ...]:
     """Jointly refine atom colors of graphs to their stable partition.
 
@@ -145,6 +189,39 @@ def refine_colors(graphs: Sequence[LabeledGraph], /) -> tuple[tuple[int, ...], .
     correspondence candidates.  Color refinement is coarser than or equal to the
     automorphism orbit partition; it never proves equivalence by itself.
     """
+    if graphs and _native_crystal.crystal_compute_available():
+        widths = {len(label) for graph in graphs for label in graph.labels}
+        total_nodes = sum(len(graph.labels) for graph in graphs)
+        if total_nodes > 0 and len(widths) == 1:
+            width = next(iter(widths))
+            if width > 0:
+                graph_offsets = [0]
+                labels_list: list[tuple[int, ...]] = []
+                adj_offsets = [0]
+                adj_neighbors: list[int] = []
+                adj_edge_labels: list[int] = []
+                for graph in graphs:
+                    base = len(labels_list)
+                    labels_list.extend(graph.labels)
+                    for atom in range(len(graph.labels)):
+                        for neighbor, edge in sorted(graph.neighbors[atom].items()):
+                            adj_neighbors.append(base + neighbor)
+                            adj_edge_labels.append(edge)
+                        adj_offsets.append(len(adj_neighbors))
+                    graph_offsets.append(len(labels_list))
+                colors_np = _native_crystal.refine_colors(
+                    np.asarray(graph_offsets, dtype=np.int64),
+                    np.asarray(labels_list, dtype=np.int64),
+                    np.asarray(adj_offsets, dtype=np.int64),
+                    np.asarray(adj_neighbors, dtype=np.int32),
+                    np.asarray(adj_edge_labels, dtype=np.int32),
+                )
+                return tuple(
+                    tuple(
+                        int(c) for c in colors_np[graph_offsets[i] : graph_offsets[i + 1]]
+                    )
+                    for i in range(len(graphs))
+                )
     distinct = sorted({label for graph in graphs for label in graph.labels})
     rank = {label: index for index, label in enumerate(distinct)}
     colors = [[rank[label] for label in graph.labels] for graph in graphs]
@@ -271,6 +348,31 @@ def _correspond(
         return _SearchOutcome((), "incompatible", 0)
     if count == 0:
         return _SearchOutcome(((),), "complete", 0)
+    if (
+        len(source.labels[0]) == len(target.labels[0])
+        and len(source.labels[0]) > 0
+        and _native_crystal.crystal_compute_available()
+    ):
+        native = _native_crystal.correspond(
+            _graph_buffers(source),
+            _graph_buffers(target),
+            fixed_src=-1 if fixed is None else fixed[0],
+            fixed_dst=-1 if fixed is None else fixed[1],
+            mirror=mirror,
+            max_mappings=max_mappings,
+            max_nodes=max_nodes,
+        )
+        status_map: tuple[CorrespondenceStatus, ...] = (
+            "complete",
+            "incompatible",
+            "mapping-limit",
+            "node-limit",
+        )
+        mappings = tuple(
+            tuple(int(v) for v in native.mappings[i])
+            for i in range(native.mappings.shape[0])
+        )
+        return _SearchOutcome(mappings, status_map[native.status], native.nodes_visited)
     source_colors, target_colors = refine_colors((source, target))
     if sorted(source_colors) != sorted(target_colors):
         return _SearchOutcome((), "incompatible", 0)
@@ -515,6 +617,20 @@ def _ring_through(
     neighbors: Sequence[dict[int, int]], path: tuple[int, ...], limit: int, /
 ) -> int | None:
     """Shortest cycle containing the simple ``path`` (BFS avoiding its interior)."""
+    if neighbors and len(path) >= 2 and _native_crystal.crystal_compute_available():
+        adj_offsets = [0]
+        adj_neighbors: list[int] = []
+        for adj in neighbors:
+            adj_neighbors.extend(sorted(adj))
+            adj_offsets.append(len(adj_neighbors))
+        ring_size = _native_crystal.ring_through(
+            len(neighbors),
+            np.asarray(adj_offsets, dtype=np.int32),
+            np.asarray(adj_neighbors, dtype=np.int32),
+            np.asarray(path, dtype=np.int32),
+            limit=limit,
+        )
+        return None if ring_size <= 0 else ring_size
     start, goal = path[-1], path[0]
     blocked = set(path[1:-1])
     distance = {start: 0}

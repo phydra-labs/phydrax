@@ -30,6 +30,11 @@ import numpy as np
 from jax import Array
 from jax.typing import ArrayLike, DTypeLike
 
+from .._bvh_native import (
+    bvh_sbr_keller_discover,
+    native_point_queries,
+    SbrKellerDiscovery,
+)
 from .._custom_root import custom_root
 from .._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from .._jax_config import x64_enabled
@@ -897,6 +902,119 @@ def _pack_candidates(
     )
 
 
+def _try_native_sbr_keller(
+    prepared: PreparedTriangleRayQuery,
+    geom: TriangleRayGeometryState,
+    tx: np.ndarray,
+    rx: np.ndarray,
+    policy: PathDiscoveryPolicy,
+    tri_verts: np.ndarray,
+    tri_normals: np.ndarray,
+    obj_ids: np.ndarray,
+    wedges: WedgeTopology | None,
+    *,
+    max_paths: int,
+) -> SbrKellerDiscovery | None:
+    if (
+        prepared.acceleration != "bvh"
+        or prepared.hit_mode != "closest"
+        or prepared.triangle_count < 1
+        or prepared.triangle_count > np.iinfo(np.int32).max // 3
+        or geom.triangle_vertices.dtype != jnp.float64
+        or not native_point_queries(prepared, geom)
+        or not bool(np.asarray(geom.successful))
+    ):
+        return None
+    if geom is prepared.reference_geometry:
+        item_min = np.asarray(prepared.bvh.item_bbox_min, dtype=np.float64)
+        item_max = np.asarray(prepared.bvh.item_bbox_max, dtype=np.float64)
+    else:
+        item_min = np.min(tri_verts, axis=1)
+        item_max = np.max(tri_verts, axis=1)
+    host_tree = (
+        np.asarray(geom.bbox_min, dtype=np.float64),
+        np.asarray(geom.bbox_max, dtype=np.float64),
+        np.asarray(prepared.bvh.left, dtype=np.int64),
+        np.asarray(prepared.bvh.right, dtype=np.int64),
+        np.asarray(prepared.bvh.leaf_id, dtype=np.int64),
+        np.asarray(prepared.bvh.leaf_items, dtype=np.int64),
+        item_min,
+        item_max,
+    )
+    flat_vertices = np.ascontiguousarray(tri_verts, dtype=np.float64).reshape((-1, 3))
+    flat_faces = np.arange(3 * prepared.triangle_count, dtype=np.int32).reshape(
+        (prepared.triangle_count, 3)
+    )
+    has_edges = (
+        policy.include_diffraction
+        and policy.max_bounces >= 1
+        and wedges is not None
+        and wedges.edge_count > 0
+    )
+    result = bvh_sbr_keller_discover(
+        host_tree,
+        flat_vertices,
+        flat_faces,
+        tx,
+        rx,
+        max_bounces=policy.max_bounces,
+        max_paths=max_paths,
+        num_rays=policy.num_rays,
+        include_los=policy.include_los,
+        include_specular=policy.include_specular,
+        include_diffraction=policy.include_diffraction,
+        visibility_tolerance=policy.visibility_tolerance,
+        entity_ids=np.asarray(prepared.entity_ids, dtype=np.int32),
+        face_object_ids=obj_ids,
+        face_normals=tri_normals,
+        stack_capacity=prepared.traversal_stack_capacity,
+        max_traversal_steps=prepared.max_traversal_steps,
+        determinant_tolerance=prepared.determinant_tolerance,
+        barycentric_tolerance=prepared.barycentric_tolerance,
+        forward_tolerance=prepared.forward_tolerance,
+        tie_tolerance=prepared.tie_tolerance,
+        edge_starts=(
+            np.asarray(wedges.edge_start, dtype=np.float64)
+            if has_edges and wedges is not None
+            else None
+        ),
+        edge_axes=(
+            np.asarray(wedges.edge_axis, dtype=np.float64)
+            if has_edges and wedges is not None
+            else None
+        ),
+        edge_lengths=(
+            np.asarray(wedges.edge_length, dtype=np.float64)
+            if has_edges and wedges is not None
+            else None
+        ),
+        edge_normal_zero=(
+            np.asarray(wedges.normal_zero, dtype=np.float64)
+            if has_edges and wedges is not None
+            else None
+        ),
+        edge_normal_n=(
+            np.asarray(wedges.normal_n, dtype=np.float64)
+            if has_edges and wedges is not None
+            else None
+        ),
+        edge_is_free=(
+            np.asarray(wedges.is_free_edge, dtype=np.uint8)
+            if has_edges and wedges is not None
+            else None
+        ),
+        edge_face_zero=(
+            np.asarray(wedges.face_zero_indices, dtype=np.int32)
+            if has_edges and wedges is not None
+            else None
+        ),
+    )
+    if result.unresolved_ray_status != 0:
+        reason = TriangleRayIntersectionStatus(result.unresolved_ray_status).name
+        raise RuntimeError(f"Path visibility could not be established: {reason}.")
+    return result
+
+
 @checked
 def discover_wave_paths(
     mesh: PreparedTriangleRayQuery | TriangleRayQueryPlan,
@@ -934,13 +1052,89 @@ def discover_wave_paths(
             )
 
     policy = plan.policy
-    any_query = _as_any_hit_query(prepared)
     tri_verts = np.asarray(geom.triangle_vertices, dtype=np.float64)
     tri_normals = np.asarray(geom.normals, dtype=np.float64)
-    candidates: dict[
-        tuple[int, tuple[int, ...], tuple[int, ...], tuple[int, ...]],
-        tuple[np.ndarray, np.ndarray, tuple[int, ...]],
-    ] = {}
+
+    native = _try_native_sbr_keller(
+        prepared,
+        geom,
+        tx,
+        rx,
+        policy,
+        tri_verts,
+        tri_normals,
+        obj_ids,
+        wedges,
+        max_paths=policy.max_paths,
+    )
+    if native is not None:
+        if plan.anchor_tx_positions is None:
+            return PathCandidateTopology(
+                vertices=jnp.asarray(native.vertices, dtype=jnp.float64),
+                normals=jnp.asarray(native.normals, dtype=jnp.float64),
+                face_indices=jnp.asarray(native.face_indices, dtype=jnp.int32),
+                edge_indices=jnp.asarray(native.edge_indices, dtype=jnp.int32),
+                interaction_kinds=jnp.asarray(native.interaction_kinds, dtype=jnp.int32),
+                object_indices=jnp.asarray(native.object_indices, dtype=jnp.int32),
+                valid_mask=jnp.asarray(native.valid_mask, dtype=jnp.bool_),
+                bounce_counts=jnp.asarray(native.bounce_counts, dtype=jnp.int32),
+                path_hashes=jnp.asarray(native.path_hashes, dtype=jnp.uint64),
+                valid_path_count=jnp.asarray(native.valid_path_count, dtype=jnp.int32),
+                total_discovered_count=jnp.asarray(
+                    native.total_discovered_count, dtype=jnp.int32
+                ),
+                discovery_overflow=jnp.asarray(
+                    native.discovery_overflow, dtype=jnp.bool_
+                ),
+                truncation_status=jnp.asarray(
+                    1 if native.discovery_overflow else 0, dtype=jnp.int32
+                ),
+                max_paths=policy.max_paths,
+                max_bounces=policy.max_bounces,
+            )
+        if native.discovery_overflow and native.total_discovered_count > policy.max_paths:
+            expanded = _try_native_sbr_keller(
+                prepared,
+                geom,
+                tx,
+                rx,
+                policy,
+                tri_verts,
+                tri_normals,
+                obj_ids,
+                wedges,
+                max_paths=native.total_discovered_count,
+            )
+            if expanded is not None:
+                native = expanded
+        candidates: dict[
+            tuple[int, tuple[int, ...], tuple[int, ...], tuple[int, ...]],
+            tuple[np.ndarray, np.ndarray, tuple[int, ...]],
+        ] = {}
+        _seed_anchor_candidates(
+            plan, tx, rx, tri_verts, tri_normals, wedges, obj_ids, candidates
+        )
+        for slot in range(native.valid_path_count):
+            b = int(native.bounce_counts[slot])
+            kinds = tuple(int(v) for v in native.interaction_kinds[slot, :b])
+            faces = tuple(int(v) for v in native.face_indices[slot, :b])
+            edges = tuple(int(v) for v in native.edge_indices[slot, :b])
+            objs = tuple(int(v) for v in native.object_indices[slot, :b])
+            pts = (
+                native.vertices[slot, 1 : b + 1].copy()
+                if b > 0
+                else np.zeros((0, 3), dtype=np.float64)
+            )
+            norms = (
+                native.normals[slot, :b].copy()
+                if b > 0
+                else np.zeros((0, 3), dtype=np.float64)
+            )
+            candidates[(b, kinds, faces, edges)] = (pts, norms, objs)
+        return _pack_candidates(tx, rx, policy, candidates)
+
+    any_query = _as_any_hit_query(prepared)
+    candidates = {}
 
     if policy.include_los:
         chain = np.vstack((tx[None, :], rx[None, :]))

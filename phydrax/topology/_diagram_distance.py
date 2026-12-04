@@ -10,6 +10,11 @@ import numpy as np
 import numpy.typing as npt
 from jax import Array
 
+from .._compute._tda import (
+    tda_bottleneck_distance,
+    tda_compute_available,
+    tda_wasserstein_distance,
+)
 from .._fingerprint import canonical_fingerprint
 from .._strict import StrictModule
 from .._trainable import NonTrainableState
@@ -77,9 +82,11 @@ def _point_cost(
 
 def _diagonal_cost(birth: float, death: float, order: float) -> float:
     persistence = abs(death - birth)
-    return float(
-        persistence / 2.0 if np.isinf(order) else persistence / (2.0 ** (1.0 / order))
-    )
+    if np.isinf(order):
+        return float(0.5 * persistence)
+    if order <= 1.0:
+        return float(persistence)
+    return float(persistence * (2.0 ** (1.0 / order - 1.0)))
 
 
 def _augmented_cost(
@@ -161,8 +168,7 @@ def diagram_wasserstein_distance(
     ground_ = float(ground_order)
     if order_ <= 0.0 or (ground_ <= 0.0 and not np.isinf(ground_)):
         raise ValueError("Diagram distance orders must be positive.")
-    costs, valid = _augmented_cost(source, target, ground_order=ground_, power=order_)
-    if costs.shape[0] == 0:
+    if source.interval_count == 0 and target.interval_count == 0:
         return DiagramDistanceResult(
             jnp.asarray(0.0),
             jnp.zeros((0,), dtype=jnp.int32),
@@ -171,6 +177,32 @@ def diagram_wasserstein_distance(
             source_diagram_id=source.diagram_id,
             target_diagram_id=target.diagram_id,
         )
+    if tda_compute_available():
+        if certification is not None and not isinstance(
+            certification, CombinatorialCertification
+        ):
+            raise TypeError("certification must be CombinatorialCertification or None.")
+        distance_value, assignment, is_valid = tda_wasserstein_distance(
+            np.asarray(source.degrees, dtype=np.int32),
+            np.asarray(source.birth_values, dtype=np.float64),
+            np.asarray(source.death_values, dtype=np.float64),
+            np.asarray(source.has_finite_death, dtype=np.bool_),
+            np.asarray(target.degrees, dtype=np.int32),
+            np.asarray(target.birth_values, dtype=np.float64),
+            np.asarray(target.death_values, dtype=np.float64),
+            np.asarray(target.has_finite_death, dtype=np.bool_),
+            order=order_,
+            ground_order=ground_,
+        )
+        return DiagramDistanceResult(
+            jnp.asarray(distance_value, dtype=jnp.float64),
+            jnp.asarray(assignment, dtype=jnp.int32),
+            jnp.asarray(is_valid, dtype=jnp.bool_),
+            method=f"diagram-wasserstein-{order_}",
+            source_diagram_id=source.diagram_id,
+            target_diagram_id=target.diagram_id,
+        )
+    costs, valid = _augmented_cost(source, target, ground_order=ground_, power=order_)
     space = BipartiteAssignmentSpace(costs.shape[0], costs.shape[1], valid=valid)
     problem = LinearCombinatorialProblem(
         space,
@@ -224,13 +256,7 @@ def diagram_bottleneck_distance(
     /,
 ) -> DiagramDistanceResult:
     """Compute exact represented L-infinity bottleneck threshold by matching."""
-    costs, base_valid = _augmented_cost(
-        source,
-        target,
-        ground_order=np.inf,
-        power=1.0,
-    )
-    if costs.shape[0] == 0:
+    if source.interval_count == 0 and target.interval_count == 0:
         return DiagramDistanceResult(
             jnp.asarray(0.0),
             jnp.zeros((0,), dtype=jnp.int32),
@@ -239,15 +265,50 @@ def diagram_bottleneck_distance(
             source_diagram_id=source.diagram_id,
             target_diagram_id=target.diagram_id,
         )
+    if tda_compute_available():
+        distance_value, assignment, is_valid = tda_bottleneck_distance(
+            np.asarray(source.degrees, dtype=np.int32),
+            np.asarray(source.birth_values, dtype=np.float64),
+            np.asarray(source.death_values, dtype=np.float64),
+            np.asarray(source.has_finite_death, dtype=np.bool_),
+            np.asarray(target.degrees, dtype=np.int32),
+            np.asarray(target.birth_values, dtype=np.float64),
+            np.asarray(target.death_values, dtype=np.float64),
+            np.asarray(target.has_finite_death, dtype=np.bool_),
+        )
+        return DiagramDistanceResult(
+            jnp.asarray(distance_value, dtype=jnp.float64),
+            jnp.asarray(assignment, dtype=jnp.int32),
+            jnp.asarray(is_valid, dtype=jnp.bool_),
+            method="diagram-bottleneck",
+            source_diagram_id=source.diagram_id,
+            target_diagram_id=target.diagram_id,
+        )
+    costs, base_valid = _augmented_cost(
+        source,
+        target,
+        ground_order=np.inf,
+        power=1.0,
+    )
     candidates = np.unique(costs[np.isfinite(costs) & base_valid])
-    assignment = None
+    assignment: npt.NDArray[np.int32] | None = None
     threshold = np.nan
-    for candidate in candidates:
-        resolved = _perfect_matching(base_valid & (costs <= candidate))
-        if resolved is not None:
-            assignment = resolved
-            threshold = float(candidate)
-            break
+    if candidates.size > 0:
+        hi = candidates.size - 1
+        hi_match = _perfect_matching(base_valid & (costs <= candidates[hi]))
+        if hi_match is not None:
+            lo = 0
+            assignment = hi_match
+            threshold = float(candidates[hi])
+            while lo < hi:
+                mid = (lo + hi) // 2
+                resolved = _perfect_matching(base_valid & (costs <= candidates[mid]))
+                if resolved is not None:
+                    assignment = resolved
+                    threshold = float(candidates[mid])
+                    hi = mid
+                else:
+                    lo = mid + 1
     valid = assignment is not None
     return DiagramDistanceResult(
         jnp.asarray(threshold),

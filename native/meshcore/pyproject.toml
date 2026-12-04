@@ -21,4 +21,4 @@ cmake.define.PHX_MC_BUILD_TESTS = "OFF"
 # extension, so one wheel serves every supported Python 3 version of a platform.
 wheel.py-api = "py3"
 wheel.packages = ["python/phydrax_meshcore"]
-sdist.include = ["CMakeLists.txt", "LICENSE", "NOTICE", "include", "src", "tests", "python"]
+sdist.include = ["CMakeLists.txt", "LICENSE", "NOTICE", "cmake", "include", "src", "tests", "python"]

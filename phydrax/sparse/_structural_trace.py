@@ -12,8 +12,12 @@ import numpy as np
 from jax import Array
 from jax.core import ShapedArray
 
+from .._compute._structural import (
+    NativeDependencyStore,
+    structural_compute_available,
+)
 from ._pattern import SparsePattern
-from ._structural_interpret import _prop_jaxpr
+from ._structural_interpret import _prop_jaxpr, _prop_jaxpr_native
 
 
 DerivativeKind = Literal["jacobian", "hessian"]
@@ -74,11 +78,34 @@ def trace_sparse_pattern(
         raise ValueError(
             f"Coordinate JAXPR has size {input_size}; expected {source_size}."
         )
-    input_dependencies = [[{index} for index in range(source_size)]]
     constants = {
         variable: np.asarray(value)
         for variable, value in zip(jaxpr.constvars, closed.consts, strict=True)
     }
+    if structural_compute_available():
+        with NativeDependencyStore() as store:
+            input_id = store.identity(source_size)
+            output_ids = _prop_jaxpr_native(jaxpr, [input_id], store, constants)
+            total_rows, rows_arr, cols_arr = store.to_coo(output_ids)
+        if total_rows != expected_shape[0]:
+            raise ValueError(
+                "Structural sparsity output size does not match the declared target space."
+            )
+        if symmetric and rows_arr.size > 0:
+            sym_rows = np.concatenate((rows_arr, cols_arr)).astype(np.int64)
+            sym_cols = np.concatenate((cols_arr, rows_arr)).astype(np.int64)
+            width = expected_shape[1]
+            keys = np.unique(sym_rows * width + sym_cols)
+            rows_arr = (keys // width).astype(np.int32)
+            cols_arr = (keys % width).astype(np.int32)
+        return SparsePattern.from_coo(
+            rows_arr,
+            cols_arr,
+            expected_shape,
+            symmetric=symmetric,
+            origin="structural",
+        )
+    input_dependencies = [[{index} for index in range(source_size)]]
     output_dependencies = _prop_jaxpr(jaxpr, input_dependencies, constants)
     flattened: list[set[int]] = []
     for output in output_dependencies:

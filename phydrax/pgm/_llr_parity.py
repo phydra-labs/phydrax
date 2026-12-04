@@ -19,6 +19,10 @@ import numpy as np
 from jax import Array
 from jax.typing import ArrayLike, DTypeLike
 
+from .._compute._coloring import (
+    color_hypergraph_natural,
+    coloring_compute_available,
+)
 from .._fingerprint import canonical_fingerprint
 from .._numerics._checkpointed_scan import checkpointed_scan, CheckpointedScanMode
 from .._strict import StrictModule
@@ -245,6 +249,34 @@ def _build_incidence_relations(
 def _greedy_disjoint_check_layers(
     check_lists: Sequence[Sequence[int]],
 ) -> tuple[tuple[int, ...], ...]:
+    num_checks = len(check_lists)
+    if num_checks == 0:
+        return ()
+    if coloring_compute_available():
+        offsets = np.empty((num_checks + 1,), dtype=np.int64)
+        offsets[0] = 0
+        flat_vars: list[int] = []
+        max_var = -1
+        for idx, vars_in_check in enumerate(check_lists):
+            for var in vars_in_check:
+                flat_vars.append(var)
+                if var > max_var:
+                    max_var = var
+            offsets[idx + 1] = len(flat_vars)
+        resources = np.asarray(flat_vars, dtype=np.int32)
+        num_resources = max_var + 1 if max_var >= 0 else 0
+        colors, num_colors = color_hypergraph_natural(
+            num_checks,
+            num_resources,
+            offsets,
+            resources,
+            max_colors=-1,
+        )
+        layers_native: list[list[int]] = [[] for _ in range(num_colors)]
+        for check_idx, color in enumerate(colors.tolist()):
+            layers_native[color].append(check_idx)
+        return tuple(tuple(layer) for layer in layers_native)
+
     layers: list[list[int]] = []
     layer_vars: list[set[int]] = []
     for check_idx, vars_in_check in enumerate(check_lists):

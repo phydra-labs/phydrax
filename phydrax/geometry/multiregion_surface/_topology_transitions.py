@@ -51,6 +51,11 @@ from scipy.sparse.csgraph import connected_components
 from ..._bvh import bvh_overlap_pair_blocks, refit_packed_bvh_bounds
 from ..._fingerprint import canonical_fingerprint
 from ..._geometry_predicates import PredicateMode
+from ..._meshcore._multiregion import (
+    multiregion_certify_diameter,
+    multiregion_find_neck_loops,
+    multiregion_triangle_distances,
+)
 from ..._strict import StrictModule
 from ..._trainable import NonTrainableState
 from ..._validation import (
@@ -147,6 +152,13 @@ def _certify_diameter(
     pairs (at most ``4 x 4`` points) are decided exactly. Decisions within the
     roundoff guard fail closed (not below). Returns the outcome and work.
     """
+    native = multiregion_certify_diameter(points, limit)
+    if native is not None:
+        below, examined = native
+        return (
+            _DiameterCertificate.BELOW if below else _DiameterCertificate.NOT_BELOW,
+            examined,
+        )
     order, starts, ends, lows, highs, children = _box_tree(points)
     bound = limit * limit
     pairs = [(0, 0)]
@@ -496,6 +508,18 @@ def propose_pinches(
     faces = topology.host_faces()
     points = np.asarray(state.positions[: topology.vertex_count], dtype=np.float64)
     ids = np.asarray(topology.vertex_global_ids[: topology.vertex_count], dtype=np.int64)
+    native_necks = multiregion_find_neck_loops(points, faces, limit)
+    if native_necks is not None:
+        loop_rows, perims = native_necks
+        proposals = [
+            PinchProposal(
+                ids[row].tolist(),
+                separation_fraction=separation_fraction,
+                priority=float(perim),
+            )
+            for row, perim in zip(loop_rows, perims, strict=True)
+        ]
+        return tuple(sorted(proposals, key=lambda p: (p.priority, p.loop_vertex_ids)))
     neighbors: list[set[int]] = [set() for _ in range(topology.vertex_count)]
     for row in faces.tolist():
         for vertex in row:
@@ -536,6 +560,9 @@ def _triangle_distances(
     = the largest coordinate magnitude of the pair, at least one) certifies a
     threshold decision whenever the computed distance lies outside it.
     """
+    native = multiregion_triangle_distances(first, second)
+    if native is not None:
+        return native
     # The contact package imports geometry; its kernels resolve lazily.
     from ...discretization.contact import edge_edge_distance, point_triangle_distance
 

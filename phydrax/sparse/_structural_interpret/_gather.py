@@ -3,6 +3,9 @@
 Naming: ``si_`` is short for ``start_indices``, the second input to ``lax.gather``.
 """
 
+import itertools
+import math
+
 import numpy as np
 from jax._src.core import JaxprEqn
 
@@ -14,6 +17,10 @@ from ._common import (
     _conservative_indices,
     _enumerate_bounded_patterns,
     _index_sets,
+    _MAX_ENUM_COMBINATIONS,
+    _native_get_id,
+    _native_set_id,
+    _native_store,
     _permute_indices,
     _position_map,
     _union_all,
@@ -150,10 +157,62 @@ def _prop_gather(
 
     https://docs.jax.dev/en/latest/_autosummary/jax.lax.gather.html
     """
-    operand_indices = _index_sets(state_indices, eqn.invars[0])
-    si_index_sets = _index_sets(state_indices, eqn.invars[1])
     operand_shape = _atom_shape(eqn.invars[0])
     out_size = _atom_numel(eqn.outvars[0])
+
+    store = _native_store(state_indices)
+    if store is not None:
+        if out_size == 0:
+            _native_set_id(state_indices, eqn.outvars[0], store.empty(0))
+            return
+        operand_id = _native_get_id(state_indices, eqn.invars[0])
+        si_id = _native_get_id(state_indices, eqn.invars[1])
+        concrete_indices = _atom_const_val(eqn.invars[1], state_consts)
+        if concrete_indices is not None:
+            flat_map = _gather_flat_map(concrete_indices, eqn, operand_shape).astype(
+                np.int64
+            )
+            _native_set_id(
+                state_indices, eqn.outvars[0], store.gather(operand_id, flat_map)
+            )
+            return
+        bounds = _atom_value_bounds(eqn.invars[1], state_consts, state_bounds)
+        if bounds is not None:
+            lo, hi = bounds
+            lo_flat, hi_flat = lo.flatten(), hi.flatten()
+            si_shape = _atom_shape(eqn.invars[1])
+            ranges = [
+                range(int(lo_flat[i]), int(hi_flat[i]) + 1) for i in range(len(lo_flat))
+            ]
+            if math.prod(len(r) for r in ranges) <= _MAX_ENUM_COMBINATIONS:
+                acc_id: int | None = None
+                for candidate_values in itertools.product(*ranges):
+                    candidate = np.array(candidate_values, dtype=lo.dtype).reshape(
+                        si_shape
+                    )
+                    cand_id = store.gather(
+                        operand_id,
+                        _gather_flat_map(candidate, eqn, operand_shape).astype(np.int64),
+                    )
+                    acc_id = (
+                        cand_id if acc_id is None else store.union_pair(acc_id, cand_id)
+                    )
+                if acc_id is not None:
+                    if store.any_nonempty(si_id):
+                        acc_id = store.union_pair(
+                            acc_id, store.conservative([si_id], out_size)
+                        )
+                    _native_set_id(state_indices, eqn.outvars[0], acc_id)
+                    return
+        _native_set_id(
+            state_indices,
+            eqn.outvars[0],
+            store.conservative([operand_id, si_id], out_size),
+        )
+        return
+
+    operand_indices = _index_sets(state_indices, eqn.invars[0])
+    si_index_sets = _index_sets(state_indices, eqn.invars[1])
 
     if out_size == 0:
         state_indices[eqn.outvars[0]] = []

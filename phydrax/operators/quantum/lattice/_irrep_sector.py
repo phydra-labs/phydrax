@@ -16,6 +16,7 @@ import numpy as np
 from jax import Array
 from jax.typing import ArrayLike
 
+from ...._compute import _quantum_domain as _native_quantum
 from ...._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from ...._limit_study import (
     run_scientific_limit_study,
@@ -159,6 +160,18 @@ class PreparedFiniteGroupIrrep(StrictModule):
 def _action_product_table(action: PreparedFiniteGroupAction, /) -> np.ndarray:
     permutations = np.asarray(action.permutations, dtype=np.int32)
     phases = np.asarray(action.phases, dtype=np.complex128)
+    if (
+        action.plan.basis.dimension > 0
+        and _native_quantum.quantum_domain_compute_available()
+    ):
+        table, unique_ok = _native_quantum.lattice_product_table(
+            permutations, phases, tolerance=action.character.tolerance
+        )
+        if not unique_ok:
+            raise ValueError(
+                "Prepared action does not have a unique multiplication table."
+            )
+        return table
     order = action.group_order
     table = np.empty((order, order), dtype=np.int32)
     for left in range(order):
@@ -233,57 +246,93 @@ def prepare_finite_group_irrep(
     matrix_table = np.stack(matrices, axis=0)
     multiplication = _action_product_table(action)
     order = action.group_order
-    cocycle = np.ones((order, order), dtype=np.complex128)
-    maximum_residual = 0.0
-    maximum_modulus_error = 0.0
-    for left in range(order):
-        for right in range(order):
-            product, flag = _compose_corepresentations(
-                matrix_table[left],
-                flags[left],
-                matrix_table[right],
-                flags[right],
-            )
-            target_index = multiplication[left, right]
-            if flag != flags[target_index]:
-                raise ValueError("Corepresentation antiunitary parity violates closure.")
-            target = matrix_table[target_index]
-            phase = np.trace(product @ target.conj().T) / irrep_plan.irrep_dimension
-            if abs(phase) <= irrep_plan.tolerance:
-                raise ValueError("Projective product has an indeterminate cocycle phase.")
-            phase /= abs(phase)
-            residual = float(np.linalg.norm(product - phase * target))
-            maximum_residual = max(maximum_residual, residual)
-            maximum_modulus_error = max(maximum_modulus_error, abs(abs(phase) - 1.0))
-            cocycle[left, right] = phase
-            if not irrep_plan.projective and (
-                residual > irrep_plan.tolerance or abs(phase - 1.0) > irrep_plan.tolerance
-            ):
-                raise ValueError(
-                    "Generator matrices do not define a linear group representation."
-                )
-            if irrep_plan.projective and residual > irrep_plan.tolerance:
-                raise ValueError(
-                    "Generator matrices do not define a projective representation."
-                )
-    cocycle_residual = 0.0
-    for first in range(order):
-        for second in range(order):
-            for third in range(order):
-                left = (
-                    cocycle[first, second] * cocycle[multiplication[first, second], third]
-                )
-                conjugated = (
-                    np.conj(cocycle[second, third])
-                    if flags[first]
-                    else cocycle[second, third]
-                )
-                right = conjugated * cocycle[first, multiplication[second, third]]
-                cocycle_residual = max(cocycle_residual, abs(left - right))
-    if cocycle_residual > 10.0 * irrep_plan.tolerance:
-        raise ValueError(
-            "Projective representation violates the twisted cocycle identity."
+    if _native_quantum.quantum_domain_compute_available():
+        coc_out = _native_quantum.lattice_irrep_cocycle(
+            multiplication,
+            matrix_table,
+            np.asarray(flags, dtype=np.bool_),
+            is_projective=irrep_plan.projective,
+            tolerance=irrep_plan.tolerance,
         )
+        if coc_out.error_code == 1:
+            raise ValueError("Corepresentation antiunitary parity violates closure.")
+        if coc_out.error_code == 2:
+            raise ValueError("Projective product has an indeterminate cocycle phase.")
+        if coc_out.error_code == 3:
+            raise ValueError(
+                "Generator matrices do not define a linear group representation."
+            )
+        if coc_out.error_code == 4:
+            raise ValueError(
+                "Generator matrices do not define a projective representation."
+            )
+        if coc_out.error_code == 5:
+            raise ValueError(
+                "Projective representation violates the twisted cocycle identity."
+            )
+        cocycle = coc_out.cocycle
+        maximum_residual = coc_out.max_residual
+        maximum_modulus_error = coc_out.max_modulus_error
+        cocycle_residual = coc_out.cocycle_residual
+    else:
+        cocycle = np.ones((order, order), dtype=np.complex128)
+        maximum_residual = 0.0
+        maximum_modulus_error = 0.0
+        for left in range(order):
+            for right in range(order):
+                product, flag = _compose_corepresentations(
+                    matrix_table[left],
+                    flags[left],
+                    matrix_table[right],
+                    flags[right],
+                )
+                target_index = multiplication[left, right]
+                if flag != flags[target_index]:
+                    raise ValueError(
+                        "Corepresentation antiunitary parity violates closure."
+                    )
+                target = matrix_table[target_index]
+                phase = np.trace(product @ target.conj().T) / irrep_plan.irrep_dimension
+                phase_abs = float(abs(phase))
+                if not (phase_abs > irrep_plan.tolerance):
+                    raise ValueError(
+                        "Projective product has an indeterminate cocycle phase."
+                    )
+                maximum_modulus_error = max(maximum_modulus_error, abs(phase_abs - 1.0))
+                phase /= phase_abs
+                residual = float(np.linalg.norm(product - phase * target))
+                maximum_residual = max(maximum_residual, residual)
+                cocycle[left, right] = phase
+                if not irrep_plan.projective and (
+                    residual > irrep_plan.tolerance
+                    or abs(phase - 1.0) > irrep_plan.tolerance
+                ):
+                    raise ValueError(
+                        "Generator matrices do not define a linear group representation."
+                    )
+                if irrep_plan.projective and residual > irrep_plan.tolerance:
+                    raise ValueError(
+                        "Generator matrices do not define a projective representation."
+                    )
+        cocycle_residual = 0.0
+        for first in range(order):
+            for second in range(order):
+                for third in range(order):
+                    left = (
+                        cocycle[first, second]
+                        * cocycle[multiplication[first, second], third]
+                    )
+                    conjugated = (
+                        np.conj(cocycle[second, third])
+                        if flags[first]
+                        else cocycle[second, third]
+                    )
+                    right = conjugated * cocycle[first, multiplication[second, third]]
+                    cocycle_residual = max(cocycle_residual, abs(left - right))
+        if cocycle_residual > 10.0 * irrep_plan.tolerance:
+            raise ValueError(
+                "Projective representation violates the twisted cocycle identity."
+            )
     unitarity = np.asarray([_unitary_residual(matrix) for matrix in matrix_table])
     evidence_id = canonical_fingerprint(
         {
@@ -386,6 +435,19 @@ def _deterministic_projected_basis(
     /,
 ) -> tuple[np.ndarray, tuple[int, ...]]:
     dimension = projector.shape[0]
+    if (
+        dimension > 0
+        and multiplicity > 0
+        and _native_quantum.quantum_domain_compute_available()
+    ):
+        seeds, pivots_arr, found = _native_quantum.lattice_gram_schmidt(
+            projector, multiplicity=multiplicity, tolerance=tolerance
+        )
+        if found != multiplicity:
+            raise ValueError(
+                "Multiplicity projector does not admit the expected stable rank."
+            )
+        return seeds, tuple(int(p) for p in pivots_arr)
     vectors: list[np.ndarray] = []
     pivots: list[int] = []
     for pivot in range(dimension):

@@ -16,7 +16,9 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
+from importlib import import_module
 from numbers import Integral
+from types import ModuleType
 from typing import Literal, TypeAlias
 
 import equinox as eqx
@@ -28,6 +30,7 @@ from jax.typing import ArrayLike, DTypeLike
 
 from phydrax import ein
 
+from .._execution_device import device_platform
 from .._fingerprint import canonical_fingerprint
 from .._polynomial._orthogonal import legendre_rule_data
 from .._strict import StrictModule
@@ -37,7 +40,8 @@ from ..typing import checked, parse
 
 
 NonuniformFourierType: TypeAlias = Literal[1, 2]
-NonuniformFourierRoute: TypeAlias = Literal["direct", "chunked", "gridded"]
+NonuniformFourierRoute: TypeAlias = Literal["direct", "chunked", "gridded", "finufft"]
+NonuniformFourierType3Route: TypeAlias = Literal["gridded", "finufft"]
 
 _OVERSAMPLING = 2.0
 # Width 16 is the widest ES kernel; it reaches double-precision roundoff.
@@ -148,9 +152,13 @@ def _requested_tolerance(value: float, /) -> float:
     return tolerance
 
 
-def _validate_precision(tolerance: float, dtype: jnp.dtype, /) -> None:
+def _roundoff_floor(dtype: jnp.dtype, /) -> float:
     # Spreading, FFT and deconvolution accumulate roundoff of about 100 ulps.
-    if tolerance < 100.0 * float(jnp.finfo(dtype).eps):
+    return 100.0 * float(jnp.finfo(dtype).eps)
+
+
+def _validate_precision(tolerance: float, dtype: jnp.dtype, /) -> None:
+    if tolerance < _roundoff_floor(dtype):
         raise ValueError(
             f"Nonuniform Fourier tolerance {tolerance:g} is below the resolution "
             f"of prepared dtype {dtype.name}."
@@ -332,6 +340,279 @@ def _scale_modes(values: Array, corrections: tuple[Array, ...], /) -> Array:
     )
 
 
+def _prefer_cuda_nufft() -> bool:
+    devices = jax.devices()
+    return bool(devices) and device_platform(devices[0]) == "cuda"
+
+
+def _default_finufft_tolerance(real_dtype: jnp.dtype, /) -> float:
+    return max(1e-12, _roundoff_floor(real_dtype))
+
+
+def _finufft_type1(
+    points: Array,
+    strengths: Array,
+    *,
+    mode_shape: tuple[int, ...],
+    modes: tuple[Array, ...],
+    sign: int,
+    centered: bool,
+    tolerance: float,
+    provider: ModuleType,
+) -> Array:
+    from ..backends.nufft import execute_nufft_type1, execute_nufft_type2
+
+    dimension = len(mode_shape)
+    payload = strengths.shape[1:]
+    if points.shape[0] == 0:
+        return jnp.zeros((*mode_shape, *payload), dtype=strengths.dtype)
+
+    def raw_type1(pts: Array, vals: Array) -> Array:
+        out_spec = jax.ShapeDtypeStruct((*mode_shape, *vals.shape[1:]), vals.dtype)
+        return jax.pure_callback(
+            lambda p, v: execute_nufft_type1(
+                np.asarray(p),
+                np.asarray(v),
+                mode_shape=mode_shape,
+                sign=sign,
+                centered=centered,
+                tolerance=tolerance,
+                provider=provider,
+            ),
+            out_spec,
+            pts,
+            vals,
+            vmap_method="sequential",
+        )
+
+    def raw_type2(pts: Array, coeffs: Array) -> Array:
+        out_spec = jax.ShapeDtypeStruct(
+            (pts.shape[0], *coeffs.shape[dimension:]), coeffs.dtype
+        )
+        return jax.pure_callback(
+            lambda p, v: execute_nufft_type2(
+                np.asarray(p),
+                np.asarray(v),
+                mode_shape=mode_shape,
+                sign=sign,
+                centered=centered,
+                tolerance=tolerance,
+                provider=provider,
+            ),
+            out_spec,
+            pts,
+            coeffs,
+            vmap_method="sequential",
+        )
+
+    def linear_type1(pts: Array, vals: Array) -> Array:
+        return jax.custom_derivatives.linear_call(raw_type1, raw_type2, pts, vals)
+
+    @jax.custom_jvp
+    def apply(pts: Array, vals: Array) -> Array:
+        return raw_type1(pts, vals)
+
+    @apply.defjvp
+    def apply_jvp(
+        primals: tuple[Array, Array], tangents: tuple[Array, Array]
+    ) -> tuple[Array, Array]:
+        pts, vals = primals
+        d_pts, d_vals = tangents
+        primal_out = raw_type1(pts, vals)
+        expanded_d_pts = d_pts.reshape((pts.shape[0], *(1,) * len(payload), dimension))
+        weighted_d_pts = vals[..., None] * expanded_d_pts.astype(vals.dtype)
+        stacked = jnp.concatenate((d_vals[..., None], weighted_d_pts), axis=-1)
+        transformed = linear_type1(pts, stacked)
+        tangent_out = transformed[..., 0]
+        imaginary_sign = jnp.asarray(1j * sign, dtype=vals.dtype)
+        for axis, mode in enumerate(modes):
+            broadcast_shape = (
+                (1,) * axis
+                + (mode_shape[axis],)
+                + (1,) * (dimension - axis - 1 + len(payload))
+            )
+            factor = imaginary_sign * mode.astype(vals.dtype).reshape(broadcast_shape)
+            tangent_out = tangent_out + factor * transformed[..., axis + 1]
+        return primal_out, tangent_out
+
+    return apply(points, strengths)
+
+
+def _finufft_type2(
+    points: Array,
+    coefficients: Array,
+    *,
+    mode_shape: tuple[int, ...],
+    modes: tuple[Array, ...],
+    sign: int,
+    centered: bool,
+    tolerance: float,
+    provider: ModuleType,
+) -> Array:
+    from ..backends.nufft import execute_nufft_type1, execute_nufft_type2
+
+    dimension = len(mode_shape)
+    payload = coefficients.shape[dimension:]
+    if points.shape[0] == 0:
+        return jnp.zeros((0, *payload), dtype=coefficients.dtype)
+
+    def raw_type2(pts: Array, coeffs: Array) -> Array:
+        out_spec = jax.ShapeDtypeStruct(
+            (pts.shape[0], *coeffs.shape[dimension:]), coeffs.dtype
+        )
+        return jax.pure_callback(
+            lambda p, v: execute_nufft_type2(
+                np.asarray(p),
+                np.asarray(v),
+                mode_shape=mode_shape,
+                sign=sign,
+                centered=centered,
+                tolerance=tolerance,
+                provider=provider,
+            ),
+            out_spec,
+            pts,
+            coeffs,
+            vmap_method="sequential",
+        )
+
+    def raw_type1(pts: Array, vals: Array) -> Array:
+        out_spec = jax.ShapeDtypeStruct((*mode_shape, *vals.shape[1:]), vals.dtype)
+        return jax.pure_callback(
+            lambda p, v: execute_nufft_type1(
+                np.asarray(p),
+                np.asarray(v),
+                mode_shape=mode_shape,
+                sign=sign,
+                centered=centered,
+                tolerance=tolerance,
+                provider=provider,
+            ),
+            out_spec,
+            pts,
+            vals,
+            vmap_method="sequential",
+        )
+
+    def linear_type2(pts: Array, coeffs: Array) -> Array:
+        return jax.custom_derivatives.linear_call(raw_type2, raw_type1, pts, coeffs)
+
+    @jax.custom_jvp
+    def apply(pts: Array, coeffs: Array) -> Array:
+        return raw_type2(pts, coeffs)
+
+    @apply.defjvp
+    def apply_jvp(
+        primals: tuple[Array, Array], tangents: tuple[Array, Array]
+    ) -> tuple[Array, Array]:
+        pts, coeffs = primals
+        d_pts, d_coeffs = tangents
+        imaginary_sign = jnp.asarray(1j * sign, dtype=coeffs.dtype)
+        mode_terms = [coeffs]
+        for axis, mode in enumerate(modes):
+            broadcast_shape = (
+                (1,) * axis
+                + (mode_shape[axis],)
+                + (1,) * (dimension - axis - 1 + len(payload))
+            )
+            factor = imaginary_sign * mode.astype(coeffs.dtype).reshape(broadcast_shape)
+            mode_terms.append(factor * coeffs)
+        primal_stacked = raw_type2(pts, jnp.stack(mode_terms, axis=-1))
+        primal_out = primal_stacked[..., 0]
+        coord_jacobian = primal_stacked[..., 1:]
+        expanded_d_pts = d_pts.reshape((pts.shape[0], *(1,) * len(payload), dimension))
+        tangent_out = linear_type2(pts, d_coeffs) + jnp.sum(
+            coord_jacobian * expanded_d_pts.astype(coeffs.dtype), axis=-1
+        )
+        return primal_out, tangent_out
+
+    return apply(points, coefficients)
+
+
+def _finufft_type3(
+    sources: Array,
+    strengths: Array,
+    targets: Array,
+    *,
+    sign: int,
+    tolerance: float,
+    prefer_gpu: bool,
+) -> Array:
+    from ..backends.nufft import execute_nufft_type3
+
+    dimension = sources.shape[1]
+    payload = strengths.shape[1:]
+    if sources.shape[0] == 0 or targets.shape[0] == 0:
+        return jnp.zeros((targets.shape[0], *payload), dtype=strengths.dtype)
+
+    def raw_type3(src: Array, vals: Array, tgt: Array) -> Array:
+        out_spec = jax.ShapeDtypeStruct((tgt.shape[0], *vals.shape[1:]), vals.dtype)
+        return jax.pure_callback(
+            lambda s, v, t: execute_nufft_type3(
+                np.asarray(s),
+                np.asarray(v),
+                np.asarray(t),
+                sign=sign,
+                tolerance=tolerance,
+                prefer_gpu=prefer_gpu,
+            ),
+            out_spec,
+            src,
+            vals,
+            tgt,
+            vmap_method="sequential",
+        )
+
+    def linear_type3(pair: tuple[Array, Array], vals: Array) -> Array:
+        return jax.custom_derivatives.linear_call(
+            lambda res, u: raw_type3(res[0], u, res[1]),
+            lambda res, v: raw_type3(res[1], v, res[0]),
+            pair,
+            vals,
+        )
+
+    @jax.custom_jvp
+    def apply(src: Array, vals: Array, tgt: Array) -> Array:
+        return raw_type3(src, vals, tgt)
+
+    @apply.defjvp
+    def apply_jvp(
+        primals: tuple[Array, Array, Array], tangents: tuple[Array, Array, Array]
+    ) -> tuple[Array, Array]:
+        src, vals, tgt = primals
+        d_src, d_vals, d_tgt = tangents
+        imaginary_sign = jnp.asarray(1j * sign, dtype=vals.dtype)
+        expanded_src = src.reshape((src.shape[0], *(1,) * len(payload), dimension))
+        primal_input = jnp.concatenate(
+            (vals[..., None], vals[..., None] * expanded_src.astype(vals.dtype)),
+            axis=-1,
+        )
+        primal_stacked = raw_type3(src, primal_input, tgt)
+        primal_out = primal_stacked[..., 0]
+        target_jacobian = imaginary_sign * primal_stacked[..., 1:]
+
+        expanded_d_src = d_src.reshape((src.shape[0], *(1,) * len(payload), dimension))
+        linear_input = jnp.concatenate(
+            (d_vals[..., None], vals[..., None] * expanded_d_src.astype(vals.dtype)),
+            axis=-1,
+        )
+        linear_out = linear_type3((src, tgt), linear_input)
+
+        expanded_tgt = tgt.reshape((tgt.shape[0], *(1,) * len(payload), dimension))
+        expanded_d_tgt = d_tgt.reshape((tgt.shape[0], *(1,) * len(payload), dimension))
+        tangent_out = (
+            linear_out[..., 0]
+            + jnp.sum(
+                imaginary_sign * expanded_tgt.astype(vals.dtype) * linear_out[..., 1:],
+                axis=-1,
+            )
+            + jnp.sum(target_jacobian * expanded_d_tgt.astype(vals.dtype), axis=-1)
+        )
+        return primal_out, tangent_out
+
+    return apply(sources, strengths, targets)
+
+
 class NonuniformFourierPlan(StrictModule):
     """Static Type-1/2 nonuniform Fourier convention, route, and resource policy.
 
@@ -416,6 +697,10 @@ class NonuniformFourierPlan(StrictModule):
                 )
                 fine_shape = tuple(kernel.periodic_fine_size(size) for size in shape)
                 _refuse_grid(math.prod(fine_shape), capacity)
+            case "finufft":
+                requested = None if tolerance is None else _requested_tolerance(tolerance)
+                kernel = None
+                fine_shape = None
             case _:
                 raise ValueError(f"Unsupported nonuniform Fourier route {route!r}.")
         self.mode_shape = shape
@@ -451,6 +736,7 @@ class PreparedNonuniformFourier(StrictModule, NonTrainableState):
     corrections: tuple[Array, ...]
     plan: NonuniformFourierPlan = eqx.field(static=True)
     evidence: NonuniformFourierGridEvidence | None = eqx.field(static=True)
+    provider_name: str | None = eqx.field(static=True)
 
     @checked
     def __init__(
@@ -473,11 +759,30 @@ class PreparedNonuniformFourier(StrictModule, NonTrainableState):
         kernel = plan.kernel
         fine_shape = plan.fine_shape
         requested = plan.tolerance
-        if kernel is None or fine_shape is None or requested is None:
+        if plan.route == "finufft":
+            effective = (
+                _default_finufft_tolerance(resolved_dtype)
+                if requested is None
+                else requested
+            )
+            _validate_precision(effective, resolved_dtype)
+            from ..backends.nufft import resolve_nufft_module
+
+            provider, _ = resolve_nufft_module(
+                f"spectral.nufft.type{plan.transform_type}",
+                prefer_gpu=_prefer_cuda_nufft(),
+            )
+            self.provider_name = provider.__name__
+            self.fine_indices = ()
+            self.corrections = ()
+            self.evidence = None
+        elif kernel is None or fine_shape is None or requested is None:
+            self.provider_name = None
             self.fine_indices = ()
             self.corrections = ()
             self.evidence = None
         else:
+            self.provider_name = None
             _validate_precision(requested, resolved_dtype)
             rule = _KernelTransformRule(kernel, resolved_dtype)
             self.fine_indices = tuple(
@@ -514,7 +819,7 @@ class PreparedNonuniformFourier(StrictModule, NonTrainableState):
             zip(self.modes, points.T, strict=True)
         ):
             angle = self.plan.sign * coordinate[:, None] * mode[None, :]
-            phase = jnp.exp(imaginary_unit * angle)
+            phase = jnp.exp(imaginary_unit * angle.astype(dtype))
             result = (
                 ein.contract("mk,k...->m...", phase, result)
                 if position == 0
@@ -545,6 +850,27 @@ class PreparedNonuniformFourier(StrictModule, NonTrainableState):
             self.plan.chunk_size,
         )
 
+    def _type2_finufft(self, points: Array, values: Array, /) -> Array:
+        if self.provider_name is None:
+            raise RuntimeError("Missing prepared NUFFT provider.")
+        dtype = _complex_dtype(points, values, *self.modes)
+        real_dtype = jnp.finfo(dtype).dtype
+        tolerance = (
+            _default_finufft_tolerance(real_dtype)
+            if self.plan.tolerance is None
+            else self.plan.tolerance
+        )
+        return _finufft_type2(
+            points.astype(real_dtype),
+            values.astype(dtype),
+            mode_shape=self.plan.mode_shape,
+            modes=tuple(mode.astype(real_dtype) for mode in self.modes),
+            sign=self.plan.sign,
+            centered=self.plan.centered,
+            tolerance=tolerance,
+            provider=import_module(self.provider_name),
+        )
+
     def type2(self, coordinates: ArrayLike, coefficients: ArrayLike, /) -> Array:
         if self.plan.transform_type != 2:
             raise ValueError("Prepared plan is not Type 2.")
@@ -564,6 +890,8 @@ class PreparedNonuniformFourier(StrictModule, NonTrainableState):
                 return self._type2_direct(points, values)
             case "gridded":
                 return self._type2_gridded(points, values)
+            case "finufft":
+                return self._type2_finufft(points, values)
             case "chunked":
                 if point_count == 0:
                     return self._type2_direct(points, values)
@@ -580,13 +908,16 @@ class PreparedNonuniformFourier(StrictModule, NonTrainableState):
 
     def _type1_direct(self, points: Array, values: Array, /) -> Array:
         dtype = _complex_dtype(points, values, *self.modes)
-        result = values.astype(dtype)
+        payload = values.shape[1:]
+        result = values.astype(dtype).reshape((points.shape[0], math.prod(payload)))
         imaginary_unit = jnp.asarray(1j, dtype=dtype)
         for axis, mode in enumerate(self.modes):
             angle = self.plan.sign * points[:, axis, None] * mode[None, :]
-            phase = jnp.exp(imaginary_unit * angle)
-            result = ein.contract("m...,mk->m...k", result, phase)
-        return ein.contract("m...->...", result)
+            phase = jnp.exp(imaginary_unit * angle.astype(dtype))
+            result = ein.contract("m...p,mk->m...kp", result, phase)
+        return ein.contract("m...p->...p", result).reshape(
+            (*self.plan.mode_shape, *payload)
+        )
 
     def _type1_gridded(self, points: Array, values: Array, /) -> Array:
         kernel, fine_shape = self._gridding()
@@ -608,6 +939,27 @@ class PreparedNonuniformFourier(StrictModule, NonTrainableState):
         )
         return _scale_modes(grid[jnp.ix_(*self.fine_indices)], self.corrections)
 
+    def _type1_finufft(self, points: Array, values: Array, /) -> Array:
+        if self.provider_name is None:
+            raise RuntimeError("Missing prepared NUFFT provider.")
+        dtype = _complex_dtype(points, values, *self.modes)
+        real_dtype = jnp.finfo(dtype).dtype
+        tolerance = (
+            _default_finufft_tolerance(real_dtype)
+            if self.plan.tolerance is None
+            else self.plan.tolerance
+        )
+        return _finufft_type1(
+            points.astype(real_dtype),
+            values.astype(dtype),
+            mode_shape=self.plan.mode_shape,
+            modes=tuple(mode.astype(real_dtype) for mode in self.modes),
+            sign=self.plan.sign,
+            centered=self.plan.centered,
+            tolerance=tolerance,
+            provider=import_module(self.provider_name),
+        )
+
     def type1(self, coordinates: ArrayLike, strengths: ArrayLike, /) -> Array:
         if self.plan.transform_type != 1:
             raise ValueError("Prepared plan is not Type 1.")
@@ -628,6 +980,8 @@ class PreparedNonuniformFourier(StrictModule, NonTrainableState):
                 return self._type1_direct(points, values)
             case "gridded":
                 return self._type1_gridded(points, values)
+            case "finufft":
+                return self._type1_finufft(points, values)
             case "chunked":
                 if points.shape[0] == 0:
                     return self._type1_direct(points, values)
@@ -665,11 +1019,12 @@ class NonuniformFourierType3Plan(StrictModule):
     target_center: tuple[float, ...] = eqx.field(static=True)
     target_half_width: tuple[float, ...] = eqx.field(static=True)
     sign: int = eqx.field(static=True)
+    route: NonuniformFourierType3Route = eqx.field(static=True)
     chunk_size: int = eqx.field(static=True)
     tolerance: float = eqx.field(static=True)
-    kernel: NonuniformFourierKernel = eqx.field(static=True)
-    fine_shape: tuple[int, ...] = eqx.field(static=True)
-    inner: NonuniformFourierPlan = eqx.field(static=True)
+    kernel: NonuniformFourierKernel | None = eqx.field(static=True)
+    fine_shape: tuple[int, ...] | None = eqx.field(static=True)
+    inner: NonuniformFourierPlan | None = eqx.field(static=True)
     maximum_grid_points: int = eqx.field(static=True)
     plan_id: str = eqx.field(static=True)
 
@@ -683,6 +1038,7 @@ class NonuniformFourierType3Plan(StrictModule):
         *,
         tolerance: float,
         sign: int = 1,
+        route: NonuniformFourierType3Route = "gridded",
         chunk_size: int = 256,
         maximum_grid_points: int = 2**24,
     ) -> None:
@@ -706,6 +1062,7 @@ class NonuniformFourierType3Plan(StrictModule):
         exponent_sign = _static_int(sign, "Nonuniform Fourier sign")
         if exponent_sign not in (-1, 1):
             raise ValueError("Nonuniform Fourier sign must be -1 or 1.")
+        route = parse(route, NonuniformFourierType3Route, "route")
         chunk = _static_int(chunk_size, "Nonuniform Fourier chunk_size")
         if chunk < 1:
             raise ValueError("Nonuniform Fourier chunk_size must be positive.")
@@ -715,68 +1072,87 @@ class NonuniformFourierType3Plan(StrictModule):
         if capacity < 1:
             raise ValueError("Nonuniform Fourier maximum_grid_points must be positive.")
         requested = _requested_tolerance(tolerance)
-        # The spreading and inner Type-2 stages each receive half the budget;
-        # this kernel equals the one the inner plan selects.
-        kernel = NonuniformFourierKernel(
-            _TOLERANCE_MARGIN * (0.5 * requested) / dimension
-        )
-        margin = kernel.width + 1
-        fine_shape = tuple(
-            _smooth_even_size(
-                max(
-                    2.0 * kernel.oversampling * source * target / math.pi + margin,
-                    2 * margin,
+        match route:
+            case "gridded":
+                # The spreading and inner Type-2 stages each receive half the budget;
+                # this kernel equals the one the inner plan selects.
+                kernel: NonuniformFourierKernel | None = NonuniformFourierKernel(
+                    _TOLERANCE_MARGIN * (0.5 * requested) / dimension
                 )
-            )
-            for source, target in zip(source_widths, target_widths, strict=True)
-        )
-        _refuse_grid(math.prod(fine_shape), capacity)
-        inner = NonuniformFourierPlan(
-            fine_shape,
-            2,
-            sign=exponent_sign,
-            centered=True,
-            route="gridded",
-            chunk_size=chunk,
-            tolerance=0.5 * requested,
-            maximum_grid_points=capacity,
-        )
-        inner_shape = inner.fine_shape
-        if inner_shape is None:
-            raise ValueError("Type-3 inner transform must be gridded.")
-        _refuse_grid(math.prod(fine_shape) + math.prod(inner_shape), capacity)
+                margin = kernel.width + 1
+                fine_shape: tuple[int, ...] | None = tuple(
+                    _smooth_even_size(
+                        max(
+                            2.0 * kernel.oversampling * source * target / math.pi
+                            + margin,
+                            2 * margin,
+                        )
+                    )
+                    for source, target in zip(source_widths, target_widths, strict=True)
+                )
+                _refuse_grid(math.prod(fine_shape), capacity)
+                inner: NonuniformFourierPlan | None = NonuniformFourierPlan(
+                    fine_shape,
+                    2,
+                    sign=exponent_sign,
+                    centered=True,
+                    route="gridded",
+                    chunk_size=chunk,
+                    tolerance=0.5 * requested,
+                    maximum_grid_points=capacity,
+                )
+                inner_shape = inner.fine_shape
+                if inner_shape is None:
+                    raise ValueError("Type-3 inner transform must be gridded.")
+                _refuse_grid(math.prod(fine_shape) + math.prod(inner_shape), capacity)
+            case "finufft":
+                kernel = None
+                fine_shape = None
+                inner = None
+            case _:
+                raise ValueError(
+                    f"Unsupported Type-3 nonuniform Fourier route {route!r}."
+                )
         self.source_center = sources
         self.source_half_width = source_widths
         self.target_center = targets
         self.target_half_width = target_widths
         self.sign = exponent_sign
+        self.route = route
         self.chunk_size = chunk
         self.tolerance = requested
         self.kernel = kernel
         self.fine_shape = fine_shape
         self.inner = inner
         self.maximum_grid_points = capacity
-        self.plan_id = canonical_fingerprint(
-            {
-                "kind": "nonuniform-fourier-type3-plan",
-                "source_center": sources,
-                "source_half_width": source_widths,
-                "target_center": targets,
-                "target_half_width": target_widths,
-                "sign": exponent_sign,
-                "chunk_size": chunk,
-                "tolerance": requested,
-                "fine_shape": fine_shape,
-            }
-        )
+        fingerprint_payload: dict[str, object] = {
+            "kind": "nonuniform-fourier-type3-plan",
+            "source_center": sources,
+            "source_half_width": source_widths,
+            "target_center": targets,
+            "target_half_width": target_widths,
+            "sign": exponent_sign,
+            "chunk_size": chunk,
+            "tolerance": requested,
+            "fine_shape": fine_shape,
+        }
+        if route != "gridded":
+            fingerprint_payload["route"] = route
+        self.plan_id = canonical_fingerprint(fingerprint_payload)
 
     @property
     def spacings(self) -> tuple[float, ...]:
+        if self.fine_shape is None:
+            raise ValueError("Type-3 spacings are only defined for the gridded route.")
         return tuple(_TWO_PI / size for size in self.fine_shape)
 
     @property
     def source_scales(self) -> tuple[float, ...]:
         """Fine-grid cells per source unit, ``1 / (gamma h)``."""
+        if self.kernel is None:
+            raise ValueError(
+                "Type-3 source_scales are only defined for the gridded route."
+            )
         return tuple(
             self.kernel.oversampling * width / math.pi for width in self.target_half_width
         )
@@ -784,6 +1160,10 @@ class NonuniformFourierType3Plan(StrictModule):
     @property
     def target_scales(self) -> tuple[float, ...]:
         """Kernel frequency per target unit, ``gamma = n / (2 sigma S)``."""
+        if self.kernel is None or self.fine_shape is None:
+            raise ValueError(
+                "Type-3 target_scales are only defined for the gridded route."
+            )
         return tuple(
             size / (2.0 * self.kernel.oversampling * width)
             for size, width in zip(self.fine_shape, self.target_half_width, strict=True)
@@ -807,10 +1187,10 @@ class PreparedNonuniformFourierType3(StrictModule, NonTrainableState):
 
     source_center: Array
     target_center: Array
-    kernel_rule: _KernelTransformRule
-    inner: PreparedNonuniformFourier
+    kernel_rule: _KernelTransformRule | None
+    inner: PreparedNonuniformFourier | None
     plan: NonuniformFourierType3Plan = eqx.field(static=True)
-    evidence: NonuniformFourierGridEvidence = eqx.field(static=True)
+    evidence: NonuniformFourierGridEvidence | None = eqx.field(static=True)
 
     @checked
     def __init__(self, plan: NonuniformFourierType3Plan, /, *, dtype: DTypeLike) -> None:
@@ -818,21 +1198,36 @@ class PreparedNonuniformFourierType3(StrictModule, NonTrainableState):
         _validate_precision(plan.tolerance, resolved_dtype)
         self.source_center = jnp.asarray(plan.source_center, dtype=resolved_dtype)
         self.target_center = jnp.asarray(plan.target_center, dtype=resolved_dtype)
-        self.kernel_rule = _KernelTransformRule(plan.kernel, resolved_dtype)
-        self.inner = PreparedNonuniformFourier(plan.inner, dtype=resolved_dtype)
-        inner_evidence = self.inner.evidence
-        if inner_evidence is None:
-            raise ValueError("Type-3 inner transform must be gridded.")
         self.plan = plan
-        self.evidence = _grid_evidence(
-            plan.tolerance,
-            plan.kernel,
-            plan.fine_shape,
-            math.prod(plan.fine_shape) + inner_evidence.grid_points,
-            plan.maximum_grid_points,
-            plan.chunk_size,
-            resolved_dtype,
-        )
+        match plan.route:
+            case "gridded":
+                if plan.kernel is None or plan.fine_shape is None or plan.inner is None:
+                    raise ValueError("Gridded Type-3 plan is missing grid geometry.")
+                self.kernel_rule = _KernelTransformRule(plan.kernel, resolved_dtype)
+                self.inner = PreparedNonuniformFourier(plan.inner, dtype=resolved_dtype)
+                inner_evidence = self.inner.evidence
+                if inner_evidence is None:
+                    raise ValueError("Type-3 inner transform must be gridded.")
+                self.evidence = _grid_evidence(
+                    plan.tolerance,
+                    plan.kernel,
+                    plan.fine_shape,
+                    math.prod(plan.fine_shape) + inner_evidence.grid_points,
+                    plan.maximum_grid_points,
+                    plan.chunk_size,
+                    resolved_dtype,
+                )
+            case "finufft":
+                from ..backends.nufft import resolve_nufft_module
+
+                resolve_nufft_module("spectral.nufft.type3", prefer_gpu=False)
+                self.kernel_rule = None
+                self.inner = None
+                self.evidence = None
+            case _:
+                raise ValueError(
+                    f"Unsupported Type-3 nonuniform Fourier route {plan.route!r}."
+                )
 
     def apply(
         self,
@@ -842,7 +1237,7 @@ class PreparedNonuniformFourierType3(StrictModule, NonTrainableState):
         /,
     ) -> NonuniformFourierType3Result:
         plan = self.plan
-        dimension = len(plan.fine_shape)
+        dimension = len(plan.source_center)
         source_points = jnp.asarray(sources)
         values = jnp.asarray(strengths)
         target_points = jnp.asarray(targets)
@@ -863,46 +1258,6 @@ class PreparedNonuniformFourierType3(StrictModule, NonTrainableState):
             target_points.astype(real_dtype)
             - self.target_center.astype(real_dtype)[None, :]
         )
-        # s.x = D.C + D.(x - C) + (s - D).x splits the target-center phase
-        # onto sources and the source-center phase onto targets.
-        source_phase = jnp.exp(
-            1j
-            * (
-                plan.sign * (source_offsets @ self.target_center.astype(real_dtype))
-            ).astype(dtype)
-        )
-        grid = _spread(
-            source_offsets,
-            ein.contract("j,j...->j...", source_phase, values.astype(dtype)),
-            plan.source_scales,
-            tuple(0.5 * size for size in plan.fine_shape),
-            plan.fine_shape,
-            plan.kernel,
-            plan.chunk_size,
-        )
-        spacings = plan.spacings
-        kernel_frequencies = (
-            target_offsets * jnp.asarray(plan.target_scales, dtype=real_dtype)[None, :]
-        )
-        grid_values = self.inner.type2(
-            kernel_frequencies * jnp.asarray(spacings, dtype=real_dtype)[None, :],
-            grid.reshape((*plan.fine_shape, *values.shape[1:])),
-        )
-        deconvolution = jnp.ones(target_points.shape[:1], dtype=real_dtype)
-        for axis, spacing in enumerate(spacings):
-            deconvolution = deconvolution * (
-                spacing / self.kernel_rule.transform(kernel_frequencies[:, axis], spacing)
-            )
-        target_phase = jnp.exp(
-            1j
-            * (
-                plan.sign
-                * (
-                    target_points.astype(real_dtype)
-                    @ self.source_center.astype(real_dtype)
-                )
-            ).astype(dtype)
-        )
         sources_supported = jnp.all(
             jnp.abs(source_offsets)
             <= jnp.asarray(plan.source_half_width, dtype=real_dtype)[None, :]
@@ -912,14 +1267,81 @@ class PreparedNonuniformFourierType3(StrictModule, NonTrainableState):
             <= jnp.asarray(plan.target_half_width, dtype=real_dtype)[None, :],
             axis=1,
         )
-        return NonuniformFourierType3Result(
-            ein.contract(
-                "k,k...->k...",
-                target_phase * deconvolution.astype(dtype),
-                grid_values,
-            ),
-            targets_supported & sources_supported,
-        )
+        supported = targets_supported & sources_supported
+        match plan.route:
+            case "finufft":
+                transformed = _finufft_type3(
+                    source_points.astype(real_dtype),
+                    values.astype(dtype),
+                    target_points.astype(real_dtype),
+                    sign=plan.sign,
+                    tolerance=plan.tolerance,
+                    prefer_gpu=False,
+                )
+                return NonuniformFourierType3Result(transformed, supported)
+            case "gridded":
+                if (
+                    plan.fine_shape is None
+                    or plan.kernel is None
+                    or self.inner is None
+                    or self.kernel_rule is None
+                ):
+                    raise ValueError("Gridded Type-3 plan is missing grid geometry.")
+                # s.x = D.C + D.(x - C) + (s - D).x splits the target-center phase
+                # onto sources and the source-center phase onto targets.
+                source_phase = jnp.exp(
+                    1j
+                    * (
+                        plan.sign
+                        * (source_offsets @ self.target_center.astype(real_dtype))
+                    ).astype(dtype)
+                )
+                grid = _spread(
+                    source_offsets,
+                    ein.contract("j,j...->j...", source_phase, values.astype(dtype)),
+                    plan.source_scales,
+                    tuple(0.5 * size for size in plan.fine_shape),
+                    plan.fine_shape,
+                    plan.kernel,
+                    plan.chunk_size,
+                )
+                spacings = plan.spacings
+                kernel_frequencies = (
+                    target_offsets
+                    * jnp.asarray(plan.target_scales, dtype=real_dtype)[None, :]
+                )
+                grid_values = self.inner.type2(
+                    kernel_frequencies * jnp.asarray(spacings, dtype=real_dtype)[None, :],
+                    grid.reshape((*plan.fine_shape, *values.shape[1:])),
+                )
+                deconvolution = jnp.ones(target_points.shape[:1], dtype=real_dtype)
+                for axis, spacing in enumerate(spacings):
+                    deconvolution = deconvolution * (
+                        spacing
+                        / self.kernel_rule.transform(kernel_frequencies[:, axis], spacing)
+                    )
+                target_phase = jnp.exp(
+                    1j
+                    * (
+                        plan.sign
+                        * (
+                            target_points.astype(real_dtype)
+                            @ self.source_center.astype(real_dtype)
+                        )
+                    ).astype(dtype)
+                )
+                return NonuniformFourierType3Result(
+                    ein.contract(
+                        "k,k...->k...",
+                        target_phase * deconvolution.astype(dtype),
+                        grid_values,
+                    ),
+                    supported,
+                )
+            case _:
+                raise ValueError(
+                    f"Unsupported Type-3 nonuniform Fourier route {plan.route!r}."
+                )
 
 
 __all__ = [
@@ -931,6 +1353,7 @@ __all__ = [
     "NonuniformFourierType",
     "NonuniformFourierType3Plan",
     "NonuniformFourierType3Result",
+    "NonuniformFourierType3Route",
     "PreparedNonuniformFourier",
     "PreparedNonuniformFourierType3",
 ]

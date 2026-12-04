@@ -18,6 +18,7 @@ import numpy as np
 from jax import Array
 from jax.typing import ArrayLike
 
+from ..._compute import _secondary as _native_secondary
 from ..._fingerprint import canonical_fingerprint
 from ..._strict import StrictModule
 
@@ -804,63 +805,159 @@ def solve_common_information_game(
     stage_costs = _host(game.stage_costs)
     type_transitions = _host(game.type_transition_probabilities)
     observation_transitions = _host(game.observation_transition_probabilities)
+    use_native = _native_secondary.secondary_compute_available()
+    if use_native:
+        type_counts_np = np.asarray(game.private_type_counts, dtype=np.int32)
+        action_counts_np = np.asarray(game.action_counts, dtype=np.int32)
+        joint_types_np = np.asarray(game.joint_private_types, dtype=np.int32)
+        candidate_count = profile_actions.shape[0]
+        presc_offsets_list = [0]
+        flat_presc_parts: list[np.ndarray] = []
+        for presc in prescriptions:
+            flat_presc_parts.append(presc.reshape((-1,)))
+            presc_offsets_list.append(presc_offsets_list[-1] + presc.size)
+        flat_presc_np = np.concatenate(flat_presc_parts).astype(np.int32)
+        presc_offsets_np = np.asarray(presc_offsets_list, dtype=np.int32)
+        common_beliefs_host = _host(game.common_beliefs)
+
     for stage in range(game.horizon - 1, -1, -1):
         for common_state in range(game.num_common_states):
-            q_values = np.empty(
-                (
-                    game.num_joint_private_types,
-                    game.num_joint_actions,
-                    game.num_players,
-                ),
-                dtype=costs,
-            )
-            for current_type in range(game.num_joint_private_types):
-                for joint_action in range(game.num_joint_actions):
-                    continuation = np.zeros(game.num_players, dtype=costs)
-                    for next_type in range(game.num_joint_private_types):
-                        type_probability = type_transitions[
-                            stage,
-                            common_state,
-                            current_type,
-                            joint_action,
-                            next_type,
-                        ]
-                        if type_probability == 0.0:
-                            continue
-                        for next_state in range(game.num_common_states):
-                            probability = (
-                                type_probability
-                                * observation_transitions[
-                                    stage,
-                                    common_state,
-                                    current_type,
-                                    joint_action,
-                                    next_type,
-                                    next_state,
-                                ]
-                            )
-                            continuation += (
-                                probability * values[stage + 1, next_state, next_type]
-                            )
-                    q_values[current_type, joint_action] = (
-                        stage_costs[stage, common_state, current_type, joint_action]
-                        + continuation
-                    )
-            if not np.all(np.isfinite(q_values)):
-                raise FloatingPointError(
-                    f"Nonfinite backward values at stage {stage}, common state {common_state}."
+            if use_native:
+                native_stage = _native_secondary.common_info_stage_eval(
+                    type_counts_np,
+                    action_counts_np,
+                    joint_types_np,
+                    common_beliefs_host[stage, common_state],
+                    common_beliefs_host[stage + 1],
+                    stage_costs[stage, common_state],
+                    values[stage + 1],
+                    type_transitions[stage, common_state],
+                    observation_transitions[stage, common_state],
+                    flat_presc_np,
+                    presc_offsets_np,
+                    profile_actions,
+                    incentive_tol=incentive_tolerance_,
+                    bayes_tol=bayes_tolerance_,
                 )
+                if not native_stage.q_finite:
+                    raise FloatingPointError(
+                        f"Nonfinite backward values at stage {stage}, common state {common_state}."
+                    )
+                q_values = native_stage.q_values.astype(costs, copy=False)
+                cond_list: list[np.ndarray] = []
+                gain_list: list[np.ndarray] = []
+                priv_list: list[np.ndarray] = []
+                priv_sup_list: list[np.ndarray] = []
+                c_off = 0
+                g_off = 0
+                p_off = 0
+                belief_dtype = common_beliefs_host.dtype
+                for tc, ac in zip(
+                    game.private_type_counts, game.action_counts, strict=True
+                ):
+                    c_sz = candidate_count * tc
+                    g_sz = candidate_count * tc * ac
+                    cond_list.append(
+                        native_stage.cond_costs_flat[c_off : c_off + c_sz]
+                        .reshape((candidate_count, tc))
+                        .astype(costs, copy=False)
+                    )
+                    gain_list.append(
+                        native_stage.inc_gains_flat[g_off : g_off + g_sz]
+                        .reshape((candidate_count, tc, ac))
+                        .astype(costs, copy=False)
+                    )
+                    pp = native_stage.priv_probs_flat[p_off : p_off + tc].astype(
+                        belief_dtype, copy=False
+                    )
+                    priv_list.append(pp)
+                    priv_sup_list.append(pp > 0.0)
+                    c_off += c_sz
+                    g_off += g_sz
+                    p_off += tc
+                nash_indices = np.flatnonzero(native_stage.nash).astype(np.int32)
+                equilibrium_indices = np.flatnonzero(
+                    native_stage.nash & native_stage.bayes_consistent
+                ).astype(np.int32)
+                equilibria = CommonInformationStageEquilibria(
+                    prescriptions=tuple(jnp.asarray(value) for value in prescriptions),
+                    conditional_costs=tuple(jnp.asarray(value) for value in cond_list),
+                    incentive_gains=tuple(jnp.asarray(value) for value in gain_list),
+                    private_type_probabilities=tuple(
+                        jnp.asarray(value) for value in priv_list
+                    ),
+                    private_type_support=tuple(
+                        jnp.asarray(value) for value in priv_sup_list
+                    ),
+                    expected_costs=jnp.asarray(
+                        native_stage.expected_costs.astype(costs, copy=False)
+                    ),
+                    nash_indices=jnp.asarray(nash_indices),
+                    equilibrium_indices=jnp.asarray(equilibrium_indices),
+                    bayes_consistency_residuals=jnp.asarray(
+                        native_stage.bayes_consistency
+                    ),
+                    bayes_consistent=jnp.asarray(native_stage.bayes_consistent),
+                    stage=stage,
+                    common_state=common_state,
+                    candidate_count=candidate_count,
+                )
+            else:
+                q_values = np.empty(
+                    (
+                        game.num_joint_private_types,
+                        game.num_joint_actions,
+                        game.num_players,
+                    ),
+                    dtype=costs,
+                )
+                for current_type in range(game.num_joint_private_types):
+                    for joint_action in range(game.num_joint_actions):
+                        continuation = np.zeros(game.num_players, dtype=costs)
+                        for next_type in range(game.num_joint_private_types):
+                            type_probability = type_transitions[
+                                stage,
+                                common_state,
+                                current_type,
+                                joint_action,
+                                next_type,
+                            ]
+                            if type_probability == 0.0:
+                                continue
+                            for next_state in range(game.num_common_states):
+                                probability = (
+                                    type_probability
+                                    * observation_transitions[
+                                        stage,
+                                        common_state,
+                                        current_type,
+                                        joint_action,
+                                        next_type,
+                                        next_state,
+                                    ]
+                                )
+                                continuation += (
+                                    probability * values[stage + 1, next_state, next_type]
+                                )
+                        q_values[current_type, joint_action] = (
+                            stage_costs[stage, common_state, current_type, joint_action]
+                            + continuation
+                        )
+                if not np.all(np.isfinite(q_values)):
+                    raise FloatingPointError(
+                        f"Nonfinite backward values at stage {stage}, common state {common_state}."
+                    )
 
-            equilibria = _stage_equilibria(
-                game,
-                stage,
-                common_state,
-                q_values,
-                prescriptions,
-                profile_actions,
-                incentive_tolerance_,
-                bayes_tolerance_,
-            )
+                equilibria = _stage_equilibria(
+                    game,
+                    stage,
+                    common_state,
+                    q_values,
+                    prescriptions,
+                    profile_actions,
+                    incentive_tolerance_,
+                    bayes_tolerance_,
+                )
             nash_count = equilibria.nash_indices.shape[0]
             equilibrium_count = equilibria.equilibrium_indices.shape[0]
             if equilibrium_count == 0:

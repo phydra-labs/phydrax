@@ -14,6 +14,7 @@ import numpy as np
 from jax import Array
 from jax.typing import ArrayLike
 
+from ..._compute import _secondary as _native_secondary
 from ..._dtype_names import inexact_result_type
 from ..._interpolation import linear_interpolate
 from ..._strict import StrictModule
@@ -436,85 +437,115 @@ def recurrence_quantification(
     states = np.asarray(data.states).reshape((case_count, samples, -1))
     sample_valid = np.asarray(data.sample_valid).reshape((case_count, samples))
     radii = np.asarray(radius_value).reshape((case_count,))
-    recurrence = np.zeros((case_count, samples, samples), dtype=np.bool_)
-    eligible = np.zeros_like(recurrence)
-    distances = np.full((case_count, samples, samples), np.nan)
-    scalar_outputs = [np.full((case_count,), np.nan) for _ in range(10)]
-    diagonal_histogram = np.zeros((case_count, samples + 1), dtype=np.int32)
-    vertical_histogram = np.zeros((case_count, samples + 1), dtype=np.int32)
-    valid_output = np.zeros((case_count,), dtype=np.bool_)
-    status = np.full((case_count,), CHAOS_DIAGNOSTIC_INSUFFICIENT_SAMPLES, dtype=np.int32)
-    index = np.arange(samples)
-    theiler_mask = np.abs(index[:, None] - index[None, :]) > theiler
-    for case in range(case_count):
-        distance_matrix = _distance_matrix(states[case], metric)
-        pair_valid = sample_valid[case, :, None] & sample_valid[case, None, :]
-        eligible_case = pair_valid & theiler_mask
-        recurrence_case = eligible_case & (distance_matrix <= radii[case])
-        distances[case] = np.where(pair_valid, distance_matrix, np.nan)
-        eligible[case] = eligible_case
-        recurrence[case] = recurrence_case
-        recurrence_points = int(np.sum(recurrence_case))
-        eligible_points = int(np.sum(eligible_case))
-        diagonal_lengths: list[int] = []
-        for offset in range(-samples + 1, samples):
-            if abs(offset) <= theiler:
-                continue
-            diagonal_lengths.extend(_runs(np.diag(recurrence_case, k=offset)))
-        vertical_lengths: list[int] = []
-        for column in range(samples):
-            vertical_lengths.extend(_runs(recurrence_case[:, column]))
-        for length in diagonal_lengths:
-            diagonal_histogram[case, length] += 1
-        for length in vertical_lengths:
-            vertical_histogram[case, length] += 1
-        long_diagonal = [
-            length for length in diagonal_lengths if length >= minimum_diagonal
-        ]
-        long_vertical = [
-            length for length in vertical_lengths if length >= minimum_vertical
-        ]
-        diagonal_points = sum(long_diagonal)
-        vertical_points = sum(long_vertical)
-        recurrence_rate = (
-            recurrence_points / eligible_points if eligible_points else np.nan
+    if (
+        case_count > 0
+        and samples > 0
+        and states.shape[2] > 0
+        and _native_secondary.secondary_compute_available()
+    ):
+        rqa_out = _native_secondary.chaos_rqa(
+            states.astype(np.float64, copy=False),
+            sample_valid.astype(np.bool_, copy=False),
+            radii.astype(np.float64, copy=False),
+            metric=metric,
+            theiler_window=theiler,
+            min_diag_len=minimum_diagonal,
+            min_vert_len=minimum_vertical,
         )
-        determinism = diagonal_points / recurrence_points if recurrence_points else np.nan
-        laminarity = vertical_points / recurrence_points if recurrence_points else np.nan
-        average_diagonal = np.mean(long_diagonal) if long_diagonal else np.nan
-        longest_diagonal = max(long_diagonal, default=0)
-        if long_diagonal:
-            counts = np.bincount(long_diagonal)
-            probabilities = counts[counts > 0] / len(long_diagonal)
-            entropy = -np.sum(probabilities * np.log(probabilities))
-        else:
-            entropy = np.nan
-        trapping = np.mean(long_vertical) if long_vertical else np.nan
-        longest_vertical = max(long_vertical, default=0)
-        divergence = 1.0 / longest_diagonal if longest_diagonal else np.nan
-        values = (
-            recurrence_rate,
-            determinism,
-            laminarity,
-            average_diagonal,
-            float(longest_diagonal),
-            entropy,
-            trapping,
-            float(longest_vertical),
-            divergence,
-            float(recurrence_points),
+        recurrence = rqa_out.recurrence
+        eligible = rqa_out.eligible
+        distances = rqa_out.distances
+        scalar_outputs = [rqa_out.scalars[:, idx] for idx in range(10)]
+        diagonal_histogram = rqa_out.diagonal_histogram
+        vertical_histogram = rqa_out.vertical_histogram
+        valid_output = rqa_out.valid
+        status = rqa_out.status
+    else:
+        recurrence = np.zeros((case_count, samples, samples), dtype=np.bool_)
+        eligible = np.zeros_like(recurrence)
+        distances = np.full((case_count, samples, samples), np.nan)
+        scalar_outputs = [np.full((case_count,), np.nan) for _ in range(10)]
+        diagonal_histogram = np.zeros((case_count, samples + 1), dtype=np.int32)
+        vertical_histogram = np.zeros((case_count, samples + 1), dtype=np.int32)
+        valid_output = np.zeros((case_count,), dtype=np.bool_)
+        status = np.full(
+            (case_count,), CHAOS_DIAGNOSTIC_INSUFFICIENT_SAMPLES, dtype=np.int32
         )
-        for output, value in zip(scalar_outputs, values, strict=True):
-            output[case] = value
-        # Rate statistics require at least one recurrence. Line-conditional
-        # statistics (mean lengths, entropy, trapping time, divergence) are
-        # undefined, not invalid, when no line reaches its minimum length.
-        valid_output[case] = eligible_points > 0 and recurrence_points > 0
-        status[case] = (
-            CHAOS_DIAGNOSTIC_SUCCESS
-            if valid_output[case]
-            else CHAOS_DIAGNOSTIC_INSUFFICIENT_SAMPLES
-        )
+        index = np.arange(samples)
+        theiler_mask = np.abs(index[:, None] - index[None, :]) > theiler
+        for case in range(case_count):
+            distance_matrix = _distance_matrix(states[case], metric)
+            pair_valid = sample_valid[case, :, None] & sample_valid[case, None, :]
+            eligible_case = pair_valid & theiler_mask
+            recurrence_case = eligible_case & (distance_matrix <= radii[case])
+            distances[case] = np.where(pair_valid, distance_matrix, np.nan)
+            eligible[case] = eligible_case
+            recurrence[case] = recurrence_case
+            recurrence_points = int(np.sum(recurrence_case))
+            eligible_points = int(np.sum(eligible_case))
+            diagonal_lengths: list[int] = []
+            for offset in range(-samples + 1, samples):
+                if abs(offset) <= theiler:
+                    continue
+                diagonal_lengths.extend(_runs(np.diag(recurrence_case, k=offset)))
+            vertical_lengths: list[int] = []
+            for column in range(samples):
+                vertical_lengths.extend(_runs(recurrence_case[:, column]))
+            for length in diagonal_lengths:
+                diagonal_histogram[case, length] += 1
+            for length in vertical_lengths:
+                vertical_histogram[case, length] += 1
+            long_diagonal = [
+                length for length in diagonal_lengths if length >= minimum_diagonal
+            ]
+            long_vertical = [
+                length for length in vertical_lengths if length >= minimum_vertical
+            ]
+            diagonal_points = sum(long_diagonal)
+            vertical_points = sum(long_vertical)
+            recurrence_rate = (
+                recurrence_points / eligible_points if eligible_points else np.nan
+            )
+            determinism = (
+                diagonal_points / recurrence_points if recurrence_points else np.nan
+            )
+            laminarity = (
+                vertical_points / recurrence_points if recurrence_points else np.nan
+            )
+            average_diagonal = np.mean(long_diagonal) if long_diagonal else np.nan
+            longest_diagonal = max(long_diagonal, default=0)
+            if long_diagonal:
+                counts = np.bincount(long_diagonal)
+                probabilities = counts[counts > 0] / len(long_diagonal)
+                entropy = -np.sum(probabilities * np.log(probabilities))
+            else:
+                entropy = np.nan
+            trapping = np.mean(long_vertical) if long_vertical else np.nan
+            longest_vertical = max(long_vertical, default=0)
+            divergence = 1.0 / longest_diagonal if longest_diagonal else np.nan
+            values = (
+                recurrence_rate,
+                determinism,
+                laminarity,
+                average_diagonal,
+                float(longest_diagonal),
+                entropy,
+                trapping,
+                float(longest_vertical),
+                divergence,
+                float(recurrence_points),
+            )
+            for output, value in zip(scalar_outputs, values, strict=True):
+                output[case] = value
+            # Rate statistics require at least one recurrence. Line-conditional
+            # statistics (mean lengths, entropy, trapping time, divergence) are
+            # undefined, not invalid, when no line reaches its minimum length.
+            valid_output[case] = eligible_points > 0 and recurrence_points > 0
+            status[case] = (
+                CHAOS_DIAGNOSTIC_SUCCESS
+                if valid_output[case]
+                else CHAOS_DIAGNOSTIC_INSUFFICIENT_SAMPLES
+            )
     output_shape = data.case_shape
 
     def shaped(values: np.ndarray) -> Array:
@@ -760,17 +791,40 @@ def correlation_dimension(
     pair_count = np.zeros((cases,), dtype=np.int64)
     result_valid = np.zeros((cases,), dtype=np.bool_)
     statuses = np.full((cases,), CHAOS_DIAGNOSTIC_INSUFFICIENT_SAMPLES, dtype=np.int32)
-    row, column = np.triu_indices(samples, k=1)
-    separated = np.abs(row - column) > theiler
+    use_native = (
+        cases > 0
+        and samples > 0
+        and states.shape[2] > 0
+        and _native_secondary.secondary_compute_available()
+    )
+    if use_native:
+        native_pair_counts, native_corr_sum = _native_secondary.chaos_corr_sum(
+            states.astype(np.float64, copy=False),
+            sample_valid.astype(np.bool_, copy=False),
+            radius_values,
+            metric=metric,
+            theiler_window=theiler,
+        )
+    else:
+        row, column = np.triu_indices(samples, k=1)
+        separated = np.abs(row - column) > theiler
     for case in range(cases):
-        distances = _distance_matrix(states[case], metric)[row, column]
-        eligible = separated & sample_valid[case, row] & sample_valid[case, column]
-        pair_distances = distances[eligible]
-        pair_distances = pair_distances[np.isfinite(pair_distances)]
-        pair_count[case] = pair_distances.size
-        if pair_distances.size < 3:
-            continue
-        sums = np.asarray([np.mean(pair_distances <= radius) for radius in radius_values])
+        if use_native:
+            pair_count[case] = native_pair_counts[case]
+            if pair_count[case] < 3:
+                continue
+            sums = native_corr_sum[case]
+        else:
+            distances = _distance_matrix(states[case], metric)[row, column]
+            eligible = separated & sample_valid[case, row] & sample_valid[case, column]
+            pair_distances = distances[eligible]
+            pair_distances = pair_distances[np.isfinite(pair_distances)]
+            pair_count[case] = pair_distances.size
+            if pair_distances.size < 3:
+                continue
+            sums = np.asarray(
+                [np.mean(pair_distances <= radius) for radius in radius_values]
+            )
         correlation_sum[case] = sums
         finite = (sums > 0.0) & (sums < 1.0)
         selected = finite.copy()

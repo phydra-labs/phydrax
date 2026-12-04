@@ -203,6 +203,7 @@ class _File:
     arena: bytes = b""
     param_offsets: np.ndarray | None = None
     param_lengths: np.ndarray | None = None
+    bulk_param_reals: dict[int, np.ndarray] | None = None
 
     def raw_param_text(self, flat_index: int, /) -> str | None:
         if self.param_offsets is None or self.param_lengths is None:
@@ -244,25 +245,45 @@ def _units(values: list[_Parameter]) -> tuple[int, Fraction]:
     return flag, _UNITS[flag][1]
 
 
-def _decode(data: bytes | bytearray | memoryview) -> _File:
-    from .._meshcore import iges_parse_native
+_BSPLINE_REAL_START: dict[int, int] = {126: 6, 128: 9}
 
-    ast = iges_parse_native(memoryview(data), validate_graph=False)
-    if not ast.ok:
-        label = (
-            f"D{ast.error_de_pointer}"
-            if ast.error_de_pointer > 0
-            else f"line {ast.error_line_number}"
-        )
-        chain = tuple(f"D{p}" for p in ast.error_chain)
-        # IgesErrorKind: 4=kUnsupportedFormat, 20=kDanglingReference, 21=kCyclicReference
-        if ast.error_kind == 4:
-            raise refuse("unsupported-entity", label, ast.error_message, chain)
-        if ast.error_kind == 20:
-            raise refuse("dangling-reference", label, ast.error_message, chain)
-        if ast.error_kind == 21:
-            raise refuse("cyclic-reference", label, ast.error_message, chain)
-        raise refuse("malformed", label, ast.error_message, chain)
+
+def _decode(data: bytes | bytearray | memoryview) -> _File:
+    from .._meshcore import NativeIgesDocument
+    from .._meshcore._cad_brep import NativeEntityInputError
+
+    bulk_reals: dict[int, np.ndarray] = {}
+    with NativeIgesDocument(memoryview(data), validate_graph=False) as doc:
+        ast = doc.export_ast()
+        if not ast.ok:
+            label = (
+                f"D{ast.error_de_pointer}"
+                if ast.error_de_pointer > 0
+                else f"line {ast.error_line_number}"
+            )
+            chain = tuple(f"D{p}" for p in ast.error_chain)
+            # IgesErrorKind: 4=kUnsupportedFormat, 20=kDanglingReference, 21=kCyclicReference
+            if ast.error_kind == 4:
+                raise refuse("unsupported-entity", label, ast.error_message, chain)
+            if ast.error_kind == 20:
+                raise refuse("dangling-reference", label, ast.error_message, chain)
+            if ast.error_kind == 21:
+                raise refuse("cyclic-reference", label, ast.error_message, chain)
+            raise refuse("malformed", label, ast.error_message, chain)
+        for entity_type, start_param in _BSPLINE_REAL_START.items():
+            try:
+                extracted = doc.extract_param_reals(
+                    entity_type=entity_type,
+                    start_param=start_param,
+                    param_count=0,
+                )
+            except NativeEntityInputError:
+                continue
+            des = extracted.de_pointers.tolist()
+            offs = extracted.offsets.tolist()
+            vals = extracted.values
+            for idx, de_ptr in enumerate(des):
+                bulk_reals[de_ptr] = vals[offs[idx] : offs[idx + 1]]
 
     arena = ast.arena
     params_arr = ast.params
@@ -334,17 +355,32 @@ def _decode(data: bytes | bytearray | memoryview) -> _File:
     e_offs = ast.entries["param_offset"].tolist()
     e_cnts = ast.entries["param_count"].tolist()
     e_labels = ast.entries["label"]
+    p_kinds_arr = params_arr["kind"]
     for row_idx in range(len(de_ptrs)):
         de_ptr = de_ptrs[row_idx]
+        entity_type = e_types[row_idx]
         off = e_offs[row_idx]
         cnt = e_cnts[row_idx]
         label_bytes = bytes(e_labels[row_idx]).split(b"\x00", 1)[0]
+        start_real = _BSPLINE_REAL_START.get(entity_type)
+        fast_tail = bulk_reals.get(de_ptr) if start_real is not None else None
+        if (
+            start_real is not None
+            and fast_tail is not None
+            and cnt >= start_real
+            and fast_tail.size == cnt - start_real
+            and bool(np.all(p_kinds_arr[off + start_real : off + cnt] == 2))
+        ):
+            head = tuple(_materialize_param(i) for i in range(off, off + start_real))
+            params_tuple: tuple[_Parameter, ...] = head + tuple(fast_tail.tolist())
+        else:
+            params_tuple = tuple(_materialize_param(i) for i in range(off, off + cnt))
         entries[de_ptr] = _Entry(
             de_ptr,
-            e_types[row_idx],
+            entity_type,
             e_transforms[row_idx],
             e_forms[row_idx],
-            tuple(_materialize_param(i) for i in range(off, off + cnt)),
+            params_tuple,
             label_bytes.decode("ascii").strip(),
             param_offset=off,
         )
@@ -357,4 +393,5 @@ def _decode(data: bytes | bytearray | memoryview) -> _File:
         arena,
         p_offs_arr,
         p_lens_arr,
+        bulk_reals if bulk_reals else None,
     )

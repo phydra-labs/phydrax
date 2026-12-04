@@ -16,7 +16,7 @@ Phydrax finance is a mathematical substrate, not a data service, venue gateway, 
 - **Execution** owns order-flow semantics, impact, market-making and control policies. Its models do not establish venue access or achievable fills.
 - **Arbitrage** owns static-arbitrage diagnostics, multi-marginal martingale transport candidates, Lasserre Moment–SOS bounds, and discrete Hodge-flow graph arbitrage witnesses.
 - **Deployment** owns thin static-ABI compilation (`stablehlo`, `iree`, `tensorrt`) with mandatory parity certificates and latency-budgeted multi-stage pipeline execution (`live_trading=False`, `trade_emission=False`).
-- **Qualification and interchange** own exact support evidence, DP reusable holdouts, archives, deterministic records/tables, and the narrow FpML boundary.
+- **Qualification and interchange** own exact support evidence, research-only reusable holdout accounting, archives, deterministic records/tables, and the narrow FpML boundary.
 
 ## P, Q, and stress are not interchangeable
 
@@ -45,7 +45,7 @@ A route follows its own definition → resolved input → plan → prepared stat
 
 `benchmarks/finance_native.py` provides synthetic `valuation`, `econometrics`, `portfolio`, `exposure`, `execution`, and `advanced` suites. Four additional synthetic institutional-scale benchmarks validate the frontier quant stack with strict phase separation (preparation, first solve, warm solve, replay, working-set bytes) and `live_trading=False`:
 
-- `benchmarks/finance_differentiable_portfolio.py`: 2,000-asset sparse factor + PowerCone compilation and 400-asset Clarabel solve, differentiable KKT decision-focused optimization, CPCV/PBO/DSR/e-process validation, and DP reusable holdout + RIE covariance cleaning.
+- `benchmarks/finance_differentiable_portfolio.py`: 2,000-asset sparse factor + PowerCone compilation and 400-asset Clarabel solve, differentiable KKT decision-focused optimization, CPCV/PBO/DSR/e-process validation, and research holdout accounting + RIE covariance cleaning.
 - `benchmarks/finance_options_desk_pipeline.py`: joint index–volatility Signature-Vol cubature calibration, 3-expiry incremental factor-graph quote updates, IFT calibrated-quote Greeks, Lasserre Moment–SOS bounds + Hodge graph arbitrage, chromatic sparse-JAXPR book Cross-Greeks + batched COS Fourier strip pricing, and compiled StableHLO/IREE deployment pipelines.
 - `benchmarks/finance_crb_crowding_retis.py`: causal impact deconfounding (AIPW + TMLE), multi-asset transient power-impact execution, multi-desk crowding Nash vs centralized risk book (CRB) Price of Anarchy, and RETIS rare-event tail probability + committor estimation.
 - `benchmarks/finance_high_dim_exotics.py`: Tchakaloff-recombined Wiener cubature + AAD Cross-Gamma, QTT/AMEn multi-asset PDE valuation, 5D primal–dual Bermudan bounds, and adaptive conformal coverage under synthetic regime shift.

@@ -69,6 +69,7 @@ from ..meshing._organization import (
 from ..meshing._scope import MeshingEntityKind, MeshingScope
 from ..typing import parse
 from ..units import CENTIMETER, FOOT, INCH, METER, MILLIMETER, UnitDefinition
+from ._mesh_exodus import _match_mesh_facets
 from ._mesh_table import NativeCellBlock, NativeMeshData
 from ._report import (
     _AdapterDirection,
@@ -3223,19 +3224,30 @@ def _decode_zone_bcs(
     point_to_vertex[corner_point_indices] = np.arange(
         corner_point_indices.size, dtype=np.int64
     )
-    facet_gids, facet_loops = _facet_vertices_for_mesh(mesh)
-    facet_gid_by_key = {
-        tuple(sorted(loop)): int(fgid)
-        for fgid, loop in zip(facet_gids.tolist(), facet_loops, strict=True)
-    }
     cgns_elem_to_facet_gid: dict[int, int] = {}
-    for eid, raw_verts in boundary_elements.items():
-        mapped = point_to_vertex[raw_verts]
-        if np.any(mapped < 0):
-            continue
-        fgid = facet_gid_by_key.get(tuple(sorted(int(v) for v in mapped.tolist())))
-        if fgid is not None:
-            cgns_elem_to_facet_gid[eid] = fgid
+    if boundary_elements:
+        q_eids: list[int] = []
+        q_off_list = [0]
+        q_vert_parts: list[np.ndarray] = []
+        for eid, raw_verts in boundary_elements.items():
+            mapped = point_to_vertex[raw_verts]
+            if np.any(mapped < 0):
+                continue
+            q_eids.append(eid)
+            mapped_i32 = np.asarray(mapped, dtype=np.int32)
+            q_vert_parts.append(mapped_i32)
+            q_off_list.append(q_off_list[-1] + mapped_i32.size)
+        if q_eids:
+            matched_fids = _match_mesh_facets(
+                mesh,
+                np.asarray(q_off_list, dtype=np.int64),
+                np.concatenate(q_vert_parts),
+                mode=0,
+                not_found_id=-1,
+            )
+            for eid, fgid in zip(q_eids, matched_fids.tolist(), strict=True):
+                if fgid >= 0:
+                    cgns_elem_to_facet_gid[eid] = fgid
 
     bc_meta = {} if zone_meta is None else zone_meta.get("bc_patch_meta", {})
     mesh_vids = np.asarray(mesh.vertex_global_ids, dtype=np.int64)

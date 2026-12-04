@@ -339,7 +339,7 @@ def _group_contains(
     dimension = linear_plan.dimension
     identity = jnp.eye(dimension, dtype=links.dtype)
     gram = jax.vmap(lambda value: _matmul(_adjoint(value), value))(links)
-    unitary = jnp.all(jnp.abs(gram - identity) <= 2e-5)
+    unitary = jnp.all(jnp.abs(gram - identity[None, :, :]) <= 2e-5)
     finite = jnp.all(jnp.isfinite(links))
     determinant = determinant_small_linear(linear_plan, links)
     special = jnp.all(jnp.abs(determinant - 1.0) <= 2e-5)
@@ -406,7 +406,12 @@ def _su2_quaternion(matrix: Array, /) -> Array:
 
 def _quaternion_su2(value: Array, /) -> Array:
     a0, a1, a2, a3 = value
-    return jnp.asarray([[a0 + 1j * a3, a2 + 1j * a1], [-a2 + 1j * a1, a0 - 1j * a3]])
+    return jnp.asarray(
+        [
+            [jax.lax.complex(a0, a3), jax.lax.complex(a2, a1)],
+            [jax.lax.complex(-a2, a1), jax.lax.complex(a0, -a3)],
+        ]
+    )
 
 
 def _project_su2(plan: SmallLinearSolvePlan, matrix: Array, /) -> tuple[Array, Array]:
@@ -466,7 +471,11 @@ def _u1_update(
         angle, success, used = _sample_von_mises(
             key, mean, prepared.coupling * magnitude, prepared.rejection_attempts
         )
-    proposal = jnp.exp(1j * angle).reshape((1, 1)).astype(link.dtype)
+    proposal = (
+        jnp.exp(jax.lax.complex(jnp.zeros_like(angle), angle))
+        .reshape((1, 1))
+        .astype(link.dtype)
+    )
     return jnp.where(success, proposal, link), success, used
 
 
@@ -531,6 +540,267 @@ def _local_log_weight(
     )
 
 
+type _LocalRecord = tuple[Array, Array, Array, Array, Array, Array, Array, Array, Array]
+
+_SU3_SUBGROUP_PAIRS: tuple[tuple[int, int], ...] = ((0, 1), (0, 2), (1, 2))
+
+
+def _stack_records(records: tuple[_LocalRecord, ...], /) -> _LocalRecord:
+    return (
+        jnp.stack(tuple(record[0] for record in records)),
+        jnp.stack(tuple(record[1] for record in records)),
+        jnp.stack(tuple(record[2] for record in records)),
+        jnp.stack(tuple(record[3] for record in records)),
+        jnp.stack(tuple(record[4] for record in records)),
+        jnp.stack(tuple(record[5] for record in records)),
+        jnp.stack(tuple(record[6] for record in records)),
+        jnp.stack(tuple(record[7] for record in records)),
+        jnp.stack(tuple(record[8] for record in records)),
+    )
+
+
+def _concat_records(records: tuple[_LocalRecord, ...], /) -> _LocalRecord:
+    return (
+        jnp.concatenate(tuple(record[0] for record in records), axis=0),
+        jnp.concatenate(tuple(record[1] for record in records), axis=0),
+        jnp.concatenate(tuple(record[2] for record in records), axis=0),
+        jnp.concatenate(tuple(record[3] for record in records), axis=0),
+        jnp.concatenate(tuple(record[4] for record in records), axis=0),
+        jnp.concatenate(tuple(record[5] for record in records), axis=0),
+        jnp.concatenate(tuple(record[6] for record in records), axis=0),
+        jnp.concatenate(tuple(record[7] for record in records), axis=0),
+        jnp.concatenate(tuple(record[8] for record in records), axis=0),
+    )
+
+
+def _flatten_records(record: _LocalRecord, /) -> _LocalRecord:
+    return (
+        record[0].reshape((-1,)),
+        record[1].reshape((-1,)),
+        record[2].reshape((-1,)),
+        record[3].reshape((-1,)),
+        record[4].reshape((-1,)),
+        record[5].reshape((-1,)),
+        record[6].reshape((-1,)),
+        record[7].reshape((-1,)),
+        record[8].reshape((-1,)),
+    )
+
+
+def _single_local_update(
+    prepared: PreparedGaugeUpdate,
+    key: PRNGKey,
+    sweep_base: Array,
+    sweep: Array,
+    color: int,
+    edge: Array,
+    old: Array,
+    staple: Array,
+    overrelax: bool,
+    subgroup_pass: Array,
+    subgroup_index: int,
+    pair: tuple[int, int],
+) -> tuple[Array, _LocalRecord]:
+    local_key = derive_key(
+        key,
+        _UPDATE_ADDRESS,
+        sweep_base,
+        sweep,
+        color,
+        edge,
+        int(overrelax),
+        subgroup_pass,
+        subgroup_index,
+    )
+    if prepared.group == "u1":
+        proposed, accepted, used = _u1_update(prepared, old, staple, local_key, overrelax)
+    elif prepared.group == "su2":
+        proposed, accepted, used = _su2_update(
+            prepared, old, staple, local_key, overrelax
+        )
+    else:
+        proposed, accepted, used = _su3_subgroup_update(
+            prepared, old, staple, local_key, overrelax, pair
+        )
+    before = _local_log_weight(prepared.group, prepared.coupling, old, staple)
+    after = _local_log_weight(prepared.group, prepared.coupling, proposed, staple)
+    log_target_ratio = after - before
+    log_proposal_ratio = (
+        jnp.zeros_like(log_target_ratio) if overrelax else -log_target_ratio
+    )
+    exact_correction = (
+        jnp.abs(log_target_ratio) <= 2e-5
+        if overrelax
+        else jnp.asarray(True, dtype=jnp.bool_)
+    )
+    proposed_member = _group_contains(
+        prepared.small_group_linalg,
+        prepared.group,
+        proposed[None],
+    )
+    committed = accepted & exact_correction & proposed_member
+    updated = jnp.where(committed, proposed, old)
+    exhausted = jnp.asarray(False, dtype=jnp.bool_) if overrelax else ~accepted
+    status = jnp.where(
+        ~proposed_member,
+        GaugeUpdateStatus.GROUP_MEMBERSHIP_FAILURE,
+        jnp.where(
+            ~exact_correction,
+            GaugeUpdateStatus.MICROCANONICAL_INVARIANCE_FAILURE,
+            jnp.where(
+                exhausted,
+                GaugeUpdateStatus.REJECTION_CAPACITY_EXHAUSTED,
+                GaugeUpdateStatus.SUCCESS,
+            ),
+        ),
+    ).astype(jnp.int32)
+    record: _LocalRecord = (
+        edge,
+        committed,
+        log_proposal_ratio,
+        log_target_ratio,
+        used,
+        exhausted,
+        proposed_member,
+        exact_correction,
+        status,
+    )
+    return updated, record
+
+
+def _edge_mode_updates(
+    prepared: PreparedGaugeUpdate,
+    key: PRNGKey,
+    sweep_base: Array,
+    sweep: Array,
+    color: int,
+    edge: Array,
+    link: Array,
+    staple: Array,
+    overrelax: bool,
+) -> tuple[Array, _LocalRecord]:
+    if prepared.group != "su3":
+        updated, record = _single_local_update(
+            prepared,
+            key,
+            sweep_base,
+            sweep,
+            color,
+            edge,
+            link,
+            staple,
+            overrelax,
+            jnp.asarray(0, dtype=jnp.int32),
+            0,
+            (0, 0),
+        )
+        return updated, _stack_records((record,))
+
+    def subgroup_pass_body(
+        current: Array, subgroup_pass: Array
+    ) -> tuple[Array, _LocalRecord]:
+        step_records: list[_LocalRecord] = []
+        value = current
+        for subgroup_index, pair in enumerate(_SU3_SUBGROUP_PAIRS):
+            value, rec = _single_local_update(
+                prepared,
+                key,
+                sweep_base,
+                sweep,
+                color,
+                edge,
+                value,
+                staple,
+                overrelax,
+                subgroup_pass,
+                subgroup_index,
+                pair,
+            )
+            step_records.append(rec)
+        return value, _stack_records(tuple(step_records))
+
+    updated, pass_records = jax.lax.scan(
+        subgroup_pass_body,
+        link,
+        jnp.arange(prepared.su3_subgroup_passes, dtype=jnp.int32),
+    )
+    return updated, _flatten_records(pass_records)
+
+
+def _edge_all_updates(
+    prepared: PreparedGaugeUpdate,
+    key: PRNGKey,
+    sweep_base: Array,
+    sweep: Array,
+    color: int,
+    edge: Array,
+    link: Array,
+    staple: Array,
+) -> tuple[Array, _LocalRecord]:
+    chunks: list[_LocalRecord] = []
+    current = link
+    if prepared.update in ("heatbath", "mixed"):
+        current, heatbath_records = _edge_mode_updates(
+            prepared,
+            key,
+            sweep_base,
+            sweep,
+            color,
+            edge,
+            current,
+            staple,
+            False,
+        )
+        chunks.append(heatbath_records)
+    if prepared.update in ("overrelaxation", "mixed"):
+
+        def overrelax_body(value: Array, _: None) -> tuple[Array, _LocalRecord]:
+            return _edge_mode_updates(
+                prepared,
+                key,
+                sweep_base,
+                sweep,
+                color,
+                edge,
+                value,
+                staple,
+                True,
+            )
+
+        current, overrelax_records = jax.lax.scan(
+            overrelax_body,
+            current,
+            xs=None,
+            length=prepared.overrelaxation_passes,
+        )
+        chunks.append(_flatten_records(overrelax_records))
+    if len(chunks) == 1:
+        return current, chunks[0]
+    return current, _concat_records(tuple(chunks))
+
+
+def _color_sweep_step(
+    prepared: PreparedGaugeUpdate,
+    key: PRNGKey,
+    sweep_base: Array,
+    sweep: Array,
+    color: int,
+    edge_indices: Array,
+    links: Array,
+) -> tuple[Array, _LocalRecord]:
+    staples = jax.vmap(lambda edge: prepared.staple_plan.staple(links, edge))(
+        edge_indices
+    )
+    old_links = links[edge_indices]
+    new_links, color_records = jax.vmap(
+        lambda edge, old, staple: _edge_all_updates(
+            prepared, key, sweep_base, sweep, color, edge, old, staple
+        )
+    )(edge_indices, old_links, staples)
+    updated_links = links.at[edge_indices].set(new_links)
+    return updated_links, _flatten_records(color_records)
+
+
 def gauge_update_sweeps(
     prepared: PreparedGaugeUpdate,
     state: GaugeUpdateState,
@@ -545,111 +815,44 @@ def gauge_update_sweeps(
         raise TypeError("state must be GaugeUpdateState.")
     if state.prepared_id != prepared.prepared_id:
         raise ValueError("Gauge state belongs to another prepared update.")
-    links = state.links
-    records: list[
-        tuple[Array, Array, Array, Array, Array, Array, Array, Array, Array]
-    ] = []
-    operation = 0
-    pairs = ((0, 1), (0, 2), (1, 2))
-    for sweep in range(prepared.num_sweeps):
-        for color, indices in enumerate(prepared.color_classes):
-            for edge in indices:
-                modes = (
-                    (False,)
-                    if prepared.update == "heatbath"
-                    else (True,) * prepared.overrelaxation_passes
-                    if prepared.update == "overrelaxation"
-                    else (False,) + (True,) * prepared.overrelaxation_passes
-                )
-                for overrelax in modes:
-                    subgroup_iterations = (
-                        prepared.su3_subgroup_passes if prepared.group == "su3" else 1
-                    )
-                    for subgroup_pass in range(subgroup_iterations):
-                        subgroup_pairs = pairs if prepared.group == "su3" else ((0, 0),)
-                        for subgroup_index, pair in enumerate(subgroup_pairs):
-                            staple = prepared.staple_plan.staple(links, edge)
-                            old = links[edge]
-                            local_key = derive_key(
-                                key,
-                                _UPDATE_ADDRESS,
-                                state.sweep_index,
-                                sweep,
-                                color,
-                                edge,
-                                int(overrelax),
-                                subgroup_pass,
-                                subgroup_index,
-                            )
-                            if prepared.group == "u1":
-                                proposed, accepted, used = _u1_update(
-                                    prepared, old, staple, local_key, overrelax
-                                )
-                            elif prepared.group == "su2":
-                                proposed, accepted, used = _su2_update(
-                                    prepared, old, staple, local_key, overrelax
-                                )
-                            else:
-                                proposed, accepted, used = _su3_subgroup_update(
-                                    prepared, old, staple, local_key, overrelax, pair
-                                )
-                            before = _local_log_weight(
-                                prepared.group, prepared.coupling, old, staple
-                            )
-                            after = _local_log_weight(
-                                prepared.group, prepared.coupling, proposed, staple
-                            )
-                            log_target_ratio = after - before
-                            log_proposal_ratio = (
-                                -log_target_ratio if not overrelax else jnp.asarray(0.0)
-                            )
-                            exact_correction = jnp.where(
-                                overrelax,
-                                jnp.abs(log_target_ratio) <= 2e-5,
-                                jnp.asarray(True),
-                            )
-                            proposed_member = _group_contains(
-                                prepared.small_group_linalg,
-                                prepared.group,
-                                proposed[None],
-                            )
-                            committed = accepted & exact_correction & proposed_member
-                            links = links.at[edge].set(
-                                jnp.where(committed, proposed, old)
-                            )
-                            exhausted = (~accepted) & ~jnp.asarray(overrelax)
-                            status = jnp.where(
-                                ~proposed_member,
-                                GaugeUpdateStatus.GROUP_MEMBERSHIP_FAILURE,
-                                jnp.where(
-                                    ~exact_correction,
-                                    GaugeUpdateStatus.MICROCANONICAL_INVARIANCE_FAILURE,
-                                    jnp.where(
-                                        exhausted,
-                                        GaugeUpdateStatus.REJECTION_CAPACITY_EXHAUSTED,
-                                        GaugeUpdateStatus.SUCCESS,
-                                    ),
-                                ),
-                            ).astype(jnp.int32)
-                            records.append(
-                                (
-                                    jnp.asarray(edge, dtype=jnp.int32),
-                                    committed,
-                                    log_proposal_ratio,
-                                    log_target_ratio,
-                                    used,
-                                    exhausted,
-                                    proposed_member,
-                                    exact_correction,
-                                    status,
-                                )
-                            )
-                            operation += 1
-    if operation > prepared.maximum_local_updates:
-        raise RuntimeError("Prepared gauge update capacity was exceeded.")
-    stacked = tuple(
-        jnp.stack(tuple(record[index] for record in records)) for index in range(9)
+    local_factor = 3 * prepared.su3_subgroup_passes if prepared.group == "su3" else 1
+    update_factor = (
+        1
+        if prepared.update == "heatbath"
+        else prepared.overrelaxation_passes
+        if prepared.update == "overrelaxation"
+        else 1 + prepared.overrelaxation_passes
     )
+    total_operations = (
+        prepared.num_sweeps
+        * sum(len(indices) for indices in prepared.color_classes)
+        * local_factor
+        * update_factor
+    )
+    if total_operations > prepared.maximum_local_updates:
+        raise RuntimeError("Prepared gauge update capacity was exceeded.")
+    color_arrays = tuple(
+        jnp.asarray(indices, dtype=jnp.int32) for indices in prepared.color_classes
+    )
+
+    def sweep_body(current_links: Array, sweep: Array) -> tuple[Array, _LocalRecord]:
+        links_ = current_links
+        color_chunks: list[_LocalRecord] = []
+        for color, edge_indices in enumerate(color_arrays):
+            links_, color_records = _color_sweep_step(
+                prepared, key, state.sweep_index, sweep, color, edge_indices, links_
+            )
+            color_chunks.append(color_records)
+        if len(color_chunks) == 1:
+            return links_, color_chunks[0]
+        return links_, _concat_records(tuple(color_chunks))
+
+    links, sweep_records = jax.lax.scan(
+        sweep_body,
+        state.links,
+        jnp.arange(prepared.num_sweeps, dtype=jnp.int32),
+    )
+    stacked = _flatten_records(sweep_records)
     valid = (
         state.valid
         & _group_contains(prepared.small_group_linalg, prepared.group, links)

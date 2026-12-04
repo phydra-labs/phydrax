@@ -343,6 +343,37 @@ def _fine_scale(hierarchy: CanonicalPatchHierarchy, level: int) -> int:
     )
 
 
+def _unpack_native_amr_2d_vertices(
+    native_cell: Any, max_level: int, subdivision: int, /
+) -> list[_Vertex2D]:
+    vertices: list[_Vertex2D] = []
+    for idx in range(native_cell.vertex_points.shape[0]):
+        grid = native_cell.vertex_grid_keys[idx]
+        if native_cell.vertex_is_cut[idx]:
+            first = ("grid", int(grid[0]), int(grid[1]), max_level, subdivision)
+            second = ("grid", int(grid[3]), int(grid[4]), max_level, subdivision)
+            key: tuple[Any, ...] = (
+                "edge",
+                first,
+                second,
+                round(float(native_cell.vertex_edge_frac[idx]), 15),
+            )
+            phi_val = 0.0
+        else:
+            key = ("grid", int(grid[0]), int(grid[1]), max_level, subdivision)
+            phi_val = 1.0
+        vertices.append(
+            _Vertex2D(
+                key,
+                native_cell.vertex_references[idx],
+                native_cell.vertex_points[idx],
+                phi_val,
+                int(native_cell.vertex_body_tags[idx]),
+            )
+        )
+    return vertices
+
+
 def _oriented_cut_cell_edges(
     component_edges: list[tuple[_Edge2D, ...]], face_capacity: int, /
 ) -> list[tuple[int, int, _Edge2D]]:
@@ -487,6 +518,88 @@ class MultivaluedCutCell2DPlan(StrictModule, NonTrainableState):
             minimum_margin = min(minimum_margin, float(np.min(np.abs(phi))))
             if np.any(np.abs(phi) <= tolerance):
                 raise ValueError("2-D cut predicate lies within its declared tolerance.")
+            from ..._meshcore._wave2_meshing import amr_cut_cell_2d
+
+            native_cell = amr_cut_cell_2d(
+                np.asarray(cell_coordinate, dtype=np.int64),
+                divisions,
+                lower,
+                upper,
+                tolerance,
+                references,
+                physical,
+                np.asarray(phi, dtype=np.float64),
+                np.asarray(tags, dtype=np.int32),
+            )
+            if native_cell is not None:
+                comp_count = native_cell.comp_measures.shape[0]
+                if comp_count > self.resources.maximum_components_per_cell:
+                    raise ValueError("2-D cut cell exceeds component capacity.")
+                full_area = native_cell.full_measure
+                fluid_area = native_cell.fluid_measure
+                if fluid_area < full_area - tolerance**2 and fluid_area > tolerance**2:
+                    cut_count += 1
+                if comp_count > 1:
+                    multivalued_count += 1
+                local_verts = _unpack_native_amr_2d_vertices(
+                    native_cell, len(self.hierarchy.levels) - 1, self.subdivision
+                )
+                cell_key = (level_index, cell_coordinate)
+                for slot in range(comp_count):
+                    f0 = int(native_cell.comp_face_offsets[slot])
+                    f1 = int(native_cell.comp_face_offsets[slot + 1])
+                    shell_native: list[_Edge2D] = []
+                    for f_idx in range(f0, f1):
+                        fv0 = int(native_cell.face_vertex_offsets[f_idx])
+                        edge = _Edge2D(
+                            local_verts[int(native_cell.face_vertices[fv0])],
+                            local_verts[int(native_cell.face_vertices[fv0 + 1])],
+                            int(native_cell.face_kinds[f_idx]),
+                            int(native_cell.face_axes[f_idx]),
+                            int(native_cell.face_sides[f_idx]),
+                            int(native_cell.face_body_tags[f_idx]),
+                        )
+                        if edge.kind == _FACE_PHYSICAL:
+                            aperture_key = cell_key + (edge.axis, edge.side)
+                            aperture_count = (
+                                physical_aperture_counts.get(aperture_key, 0) + 1
+                            )
+                            if aperture_count > self.resources.maximum_apertures_per_face:
+                                raise ValueError(
+                                    "2-D cut cell exceeds its local physical-face aperture capacity."
+                                )
+                            physical_aperture_counts[aperture_key] = aperture_count
+                        elif edge.kind == _FACE_EMBEDDED:
+                            embedded_count = embedded_face_counts.get(cell_key, 0) + 1
+                            if (
+                                embedded_count
+                                > self.resources.maximum_embedded_faces_per_cell
+                            ):
+                                raise ValueError(
+                                    "2-D cut cell exceeds its local embedded-face capacity."
+                                )
+                            embedded_face_counts[cell_key] = embedded_count
+                        shell_native.append(edge)
+                    s0 = int(native_cell.comp_simplex_offsets[slot])
+                    s1 = int(native_cell.comp_simplex_offsets[slot + 1])
+                    tri_tuple = tuple(
+                        (
+                            (float(tri[0, 0]), float(tri[0, 1])),
+                            (float(tri[1, 0]), float(tri[1, 1])),
+                            (float(tri[2, 0]), float(tri[2, 1])),
+                        )
+                        for tri in native_cell.simplex_points[s0:s1]
+                    )
+                    comp_area = float(native_cell.comp_measures[slot])
+                    component_edges.append(tuple(shell_native))
+                    component_triangles.append(tri_tuple)
+                    levels.append(level_index)
+                    coordinates.append(cell_coordinate)
+                    slots.append(slot)
+                    areas.append(comp_area)
+                    centers.append(native_cell.comp_centroids[slot].copy())
+                    fractions.append(comp_area / full_area)
+                continue
             lookup = {index: position for position, index in enumerate(indices)}
             sample = {
                 index: _Vertex2D(

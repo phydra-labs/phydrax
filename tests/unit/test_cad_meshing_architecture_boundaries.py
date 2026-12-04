@@ -38,12 +38,9 @@ set(PHX_GEOM_BASE_HEADERS
   include/phx_geom_base.h
   src/base.hpp
 )
-set(PHX_CADCORE_SOURCES
-  src/cad.cpp
-)
+set(PHX_CADCORE_SOURCES)
 set(PHX_CADCORE_HEADERS
   include/phx_cadcore.h
-  src/cad.hpp
 )
 set(PHX_MESHCORE_SOURCES
   src/mesh.cpp
@@ -52,6 +49,17 @@ set(PHX_MESHCORE_HEADERS
   include/phx_meshcore.h
   include/phydrax_meshcore.h
   src/mesh.hpp
+)
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/cad.cmake")
+""",
+    )
+    _write(
+        root,
+        "native/meshcore/cmake/cad.cmake",
+        """\
+list(APPEND PHX_CADCORE_SOURCES src/cad.cpp)
+list(APPEND PHX_CADCORE_HEADERS
+  src/cad.hpp
 )
 """,
     )
@@ -161,6 +169,15 @@ def test_cpp_layer_boundary_rejects_upward_include(tmp_path: Path) -> None:
     _write(tmp_path, "native/meshcore/include/phx_cadcore.h", "#include <stdint.h>\n")
     assert cad_meshing_cpp_boundary_errors(tmp_path) == (
         "cad-meshing-cpp-boundary:native/meshcore/include/phx_cadcore.h:1:missing-include:phx_geom_base.h",
+    )
+
+
+def test_cpp_layer_boundary_rejects_missing_cmake_fragment(tmp_path: Path) -> None:
+    _seed_valid_cpp_fixture(tmp_path)
+    (tmp_path / "native/meshcore/cmake/cad.cmake").unlink()
+    assert (
+        "cad-meshing-cpp-boundary:native/meshcore/cmake/cad.cmake:1:missing-cmake-fragment"
+        in cad_meshing_cpp_boundary_errors(tmp_path)
     )
 
 

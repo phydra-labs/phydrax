@@ -71,3 +71,27 @@ and endpoint linkage. It can validate a partial prefix without claiming that
 the target is reachable. `verify_polynomial_branch_membership` additionally
 checks one exactly specified root at a covered parameter; it does not classify
 approximate points or enumerate other roots.
+
+## Native certification filters, wide-integer SNF, and optional FLINT
+
+- **Filtered directed-interval certification (`phydrax[meshcore]`):** When
+  `phydrax-meshcore` is installed, `smale_alpha_certificate`,
+  `krawczyk_certificate`, and `track_polynomial_branch` continuation-tube checks
+  run a fast directed-rounding IEEE-754 interval filter first. Whenever an
+  interval test proves inclusion or refutation, the certificate is returned
+  directly; whenever the floating-point filter is inconclusive, Phydrax falls
+  back transparently to exact arbitrary-precision rational arithmetic without
+  weakening proof soundness.
+- **Checked `wide_integer` Smith normal form (`phydrax[meshcore]`):** Exact
+  integer matrix Smith normal form reductions attempt native multi-limb
+  (`wide_integer`) elimination in `phydrax-meshcore` while metering every
+  `phydrax.linalg.ExactProofResources` bit-length, workspace-entry, and
+  operation bound; overflow or budget exhaustion falls back or raises
+  `phydrax.linalg.ExactProofResourceError` under the same exact contract.
+- **Optional runtime-only FLINT (`phydrax[flint]`):** Installing
+  `python-flint` (LGPL-3.0, runtime-only, never bundled in Phydrax wheels)
+  accelerates exact integer rank/determinant/Smith invariant factors, exact
+  rational linear solves, univariate GCD/square-free/resultant/discriminant, and
+  real-root isolation, and exposes `FLINTBackend` (`prepare_flint_symbolic` /
+  `execute_flint_symbolic`) for `ExactSymbolicPlan`. When absent, native
+  pure-Python exact arithmetic remains canonical.

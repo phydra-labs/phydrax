@@ -15,7 +15,22 @@ from jax import Array
 from jax.typing import ArrayLike
 from scipy.spatial import Delaunay
 
+from .._compute._runtime import ComputeStatus
+from .._compute._tda import (
+    tda_cech_simplices,
+    tda_compute_available,
+    tda_fp_matmul,
+    tda_fp_rank,
+    tda_rips_simplices,
+)
 from .._fingerprint import canonical_fingerprint
+from .._meshcore import (
+    delaunay_2d,
+    delaunay_3d,
+    exact_incircle,
+    exact_insphere,
+    meshcore_available,
+)
 from .._strict import StrictModule
 from .._trainable import NonTrainableState
 from ..discretization import CellComplexTopology, OrientedIncidence
@@ -26,6 +41,11 @@ from ._resources import TopologyResourcePolicy
 
 
 def _rank_mod(matrix: np.ndarray, modulus: int, /) -> int:
+    if tda_compute_available():
+        rank, _, _ = tda_fp_rank(
+            np.asarray(matrix, dtype=np.int64), modulus, return_rref=False
+        )
+        return rank
     value = np.asarray(matrix, dtype=np.int64).copy() % modulus
     rows, columns = value.shape
     rank = 0
@@ -164,6 +184,33 @@ def vietoris_rips_complex(
     radius_ = float(radius)
     if radius_ <= 0.0:
         raise ValueError("Vietoris-Rips radius must be positive.")
+    if tda_compute_available():
+        status, simplices, margins_arr = tda_rips_simplices(
+            cloud.astype(np.float64, copy=False),
+            radius_,
+            policy_.maximum_dimension,
+            policy_.maximum_simplices,
+            policy_.predicate_tolerance,
+        )
+        if status is ComputeStatus.UNRESOLVED:
+            raise ValueError(
+                "Vietoris-Rips edge predicate is ambiguous within tolerance."
+            )
+        if status is ComputeStatus.CAPACITY_EXCEEDED:
+            raise ValueError("Vietoris-Rips complex exceeds maximum_simplices.")
+        if status is ComputeStatus.INVALID_INPUT:
+            raise ValueError("Point-cloud complexes reject duplicate points.")
+        topology = _point_cloud_topology(
+            simplices, cloud, radius_, policy_, "vietoris-rips"
+        )
+        return PointCloudComplexResult(
+            topology,
+            simplices,
+            margins_arr,
+            ambiguous=False,
+            certified=True,
+            family="vietoris-rips",
+        )
     distances = np.linalg.norm(cloud[:, None, :] - cloud[None, :, :], axis=-1)
     maximal = []
     margins = []
@@ -241,6 +288,31 @@ def cech_complex(
     radius_ = float(radius)
     if radius_ <= 0.0:
         raise ValueError("Cech radius must be positive.")
+    if tda_compute_available():
+        status, simplices, margins_arr = tda_cech_simplices(
+            cloud.astype(np.float64, copy=False),
+            radius_,
+            policy_.maximum_dimension,
+            policy_.maximum_simplices,
+            policy_.predicate_tolerance,
+        )
+        if status is ComputeStatus.UNRESOLVED:
+            raise ValueError("Cech nerve predicate is ambiguous within tolerance.")
+        if status is ComputeStatus.CAPACITY_EXCEEDED:
+            raise ValueError("Cech complex exceeds maximum_simplices.")
+        if status is ComputeStatus.DEGENERATE_INPUT:
+            raise ValueError("Smallest-enclosing-ball predicate could not be certified.")
+        if status is ComputeStatus.INVALID_INPUT:
+            raise ValueError("Point-cloud complexes reject duplicate points.")
+        topology = _point_cloud_topology(simplices, cloud, radius_, policy_, "cech")
+        return PointCloudComplexResult(
+            topology,
+            simplices,
+            margins_arr,
+            ambiguous=False,
+            certified=True,
+            family="cech",
+        )
     accepted = []
     margins = []
     for size in range(1, min(policy_.maximum_dimension + 2, cloud.shape[0] + 1)):
@@ -320,6 +392,135 @@ def _circumsphere(points: np.ndarray, tolerance: float, /) -> tuple[np.ndarray, 
     return center, radius
 
 
+def _alpha_meshcore_values(
+    cloud: np.ndarray,
+    projected: np.ndarray,
+    rank: int,
+    tolerance: float,
+    /,
+) -> tuple[tuple[np.ndarray, ...], list[dict[tuple[int, ...], float]]]:
+    """Compute Delaunay simplices and alpha radii via meshcore exact predicates."""
+    if cloud.shape[0] == rank + 1:
+        raw_top = np.arange(cloud.shape[0], dtype=np.int32)[None, :]
+        has_adjacent_check = False
+    elif rank == 2:
+        raw_top, _ = delaunay_2d(projected)
+        has_adjacent_check = True
+    else:
+        raw_top, _ = delaunay_3d(projected, parallelism=1)
+        has_adjacent_check = True
+
+    maximal = tuple(
+        sorted({tuple(sorted(int(value) for value in simplex)) for simplex in raw_top})
+    )
+    candidates = _closed_simplices(maximal, rank)
+
+    # Precompute circumspheres of top-dimensional Delaunay simplices and verify
+    # exact cocircularity / cosphericity and tolerance margins against adjacent cofaces.
+    top_centers: list[np.ndarray] = []
+    top_radii: list[float] = []
+    for simplex_row in raw_top:
+        center, radius = _circumsphere(cloud[simplex_row], tolerance)
+        top_centers.append(center)
+        top_radii.append(radius)
+
+    if has_adjacent_check and raw_top.shape[0] > 1:
+        face_owners: dict[tuple[int, ...], list[tuple[int, int]]] = {}
+        for top_idx, simplex_row in enumerate(raw_top):
+            verts = tuple(int(v) for v in simplex_row.tolist())
+            for omit in range(rank + 1):
+                face = tuple(sorted(verts[:omit] + verts[omit + 1 :]))
+                face_owners.setdefault(face, []).append((top_idx, verts[omit]))
+
+        test_simplices: list[np.ndarray] = []
+        test_points: list[np.ndarray] = []
+        for owners in face_owners.values():
+            if len(owners) != 2:
+                continue
+            (t0, opp0), (t1, opp1) = owners
+            for tid, opp in ((t0, opp1), (t1, opp0)):
+                if (
+                    abs(
+                        float(np.linalg.norm(cloud[opp] - top_centers[tid]))
+                        - top_radii[tid]
+                    )
+                    <= tolerance
+                ):
+                    raise ValueError(
+                        "Alpha Delaunay predicate is ambiguous within tolerance."
+                    )
+                test_simplices.append(projected[raw_top[tid]])
+                test_points.append(projected[opp])
+
+        if test_simplices:
+            stacked = np.asarray(test_simplices, dtype=np.float64)
+            opp_pts = np.asarray(test_points, dtype=np.float64)
+            if rank == 2:
+                signs = exact_incircle(
+                    stacked[:, 0, :], stacked[:, 1, :], stacked[:, 2, :], opp_pts
+                )
+            else:
+                signs = exact_insphere(
+                    stacked[:, 0, :],
+                    stacked[:, 1, :],
+                    stacked[:, 2, :],
+                    stacked[:, 3, :],
+                    opp_pts,
+                )
+            if np.any(signs >= 0):
+                raise ValueError(
+                    "Alpha Delaunay predicate is ambiguous within tolerance."
+                )
+
+    # Map each lower simplex to the opposite vertices of its incident (degree + 1)-cofaces.
+    coface_opposites: list[dict[tuple[int, ...], list[int]]] = [
+        {} for _ in range(len(candidates))
+    ]
+    for degree in range(len(candidates) - 1, 0, -1):
+        for raw_coface in candidates[degree]:
+            coface = tuple(int(v) for v in raw_coface.tolist())
+            for omit in range(degree + 1):
+                face = coface[:omit] + coface[omit + 1 :]
+                coface_opposites[degree - 1].setdefault(face, []).append(coface[omit])
+
+    alpha_values: list[dict[tuple[int, ...], float]] = [
+        {} for _ in range(len(candidates))
+    ]
+    top_radius_by_sorted = {
+        tuple(sorted(int(v) for v in raw_top[idx].tolist())): top_radii[idx]
+        for idx in range(raw_top.shape[0])
+    }
+    for degree in range(len(candidates) - 1, -1, -1):
+        for raw_simplex in candidates[degree]:
+            simplex = tuple(int(v) for v in raw_simplex.tolist())
+            if degree == rank:
+                value = top_radius_by_sorted[simplex]
+            elif degree == 0:
+                value = 0.0
+            else:
+                center, intrinsic_radius = _circumsphere(
+                    cloud[np.asarray(simplex)], tolerance
+                )
+                opposites = coface_opposites[degree].get(simplex, ())
+                intrinsic_empty = not any(
+                    float(np.linalg.norm(cloud[w] - center))
+                    < intrinsic_radius - tolerance
+                    for w in opposites
+                )
+                inherited = alpha_values[degree].get(simplex, np.inf)
+                value = min(inherited, intrinsic_radius) if intrinsic_empty else inherited
+            if not np.isfinite(value):
+                raise ValueError(
+                    "Alpha empty-circumsphere predicate could not be certified."
+                )
+            alpha_values[degree][simplex] = value
+            if degree:
+                for face in combinations(simplex, degree):
+                    inherited = alpha_values[degree - 1].get(face, np.inf)
+                    alpha_values[degree - 1][face] = min(inherited, value)
+    return candidates, alpha_values
+
+
 def alpha_complex(
     points: ArrayLike,
     radius: float,
@@ -340,42 +541,52 @@ def alpha_complex(
     if not np.isfinite(radius_) or radius_ <= 0.0:
         raise ValueError("Alpha radius must be finite and positive.")
 
-    candidates = _alpha_delaunay_simplices(cloud, policy_.predicate_tolerance)
-    alpha_values: list[dict[tuple[int, ...], float]] = [
-        {} for _ in range(len(candidates))
-    ]
-    for degree in range(len(candidates) - 1, -1, -1):
-        for raw_simplex in candidates[degree]:
-            simplex = tuple(raw_simplex)
-            center, intrinsic_radius = _circumsphere(
-                cloud[np.asarray(simplex)], policy_.predicate_tolerance
-            )
-            distances = np.linalg.norm(cloud - center, axis=1)
-            outside = np.ones((cloud.shape[0],), dtype=np.bool_)
-            outside[np.asarray(simplex)] = False
-            outside_distances = distances[outside]
-            if degree == len(candidates) - 1 and np.any(
-                np.abs(outside_distances - intrinsic_radius)
-                <= policy_.predicate_tolerance
-            ):
-                raise ValueError(
-                    "Alpha Delaunay predicate is ambiguous within tolerance."
+    centered = cloud - cloud[0]
+    scale = float(np.max(np.linalg.norm(centered, axis=1), initial=0.0))
+    _, singular_values, right_vectors = np.linalg.svd(centered, full_matrices=False)
+    rank = int(
+        np.count_nonzero(singular_values > policy_.predicate_tolerance * max(1.0, scale))
+    )
+    if meshcore_available() and rank in (2, 3):
+        projected = centered @ right_vectors[:rank].T
+        candidates, alpha_values = _alpha_meshcore_values(
+            cloud, projected, rank, policy_.predicate_tolerance
+        )
+    else:
+        candidates = _alpha_delaunay_simplices(cloud, policy_.predicate_tolerance)
+        alpha_values = [{} for _ in range(len(candidates))]
+        for degree in range(len(candidates) - 1, -1, -1):
+            for raw_simplex in candidates[degree]:
+                simplex = tuple(int(v) for v in raw_simplex.tolist())
+                center, intrinsic_radius = _circumsphere(
+                    cloud[np.asarray(simplex)], policy_.predicate_tolerance
                 )
-            intrinsic_empty = not np.any(
-                outside_distances < intrinsic_radius - policy_.predicate_tolerance
-            )
-            value = alpha_values[degree].get(simplex, np.inf)
-            if intrinsic_empty:
-                value = min(value, intrinsic_radius)
-            if not np.isfinite(value):
-                raise ValueError(
-                    "Alpha empty-circumsphere predicate could not be certified."
+                distances = np.linalg.norm(cloud - center, axis=1)
+                outside = np.ones((cloud.shape[0],), dtype=np.bool_)
+                outside[np.asarray(simplex)] = False
+                outside_distances = distances[outside]
+                if degree == len(candidates) - 1 and np.any(
+                    np.abs(outside_distances - intrinsic_radius)
+                    <= policy_.predicate_tolerance
+                ):
+                    raise ValueError(
+                        "Alpha Delaunay predicate is ambiguous within tolerance."
+                    )
+                intrinsic_empty = not np.any(
+                    outside_distances < intrinsic_radius - policy_.predicate_tolerance
                 )
-            alpha_values[degree][simplex] = value
-            if degree:
-                for face in combinations(simplex, degree):
-                    inherited = alpha_values[degree - 1].get(face, np.inf)
-                    alpha_values[degree - 1][face] = min(inherited, value)
+                value = alpha_values[degree].get(simplex, np.inf)
+                if intrinsic_empty:
+                    value = min(value, intrinsic_radius)
+                if not np.isfinite(value):
+                    raise ValueError(
+                        "Alpha empty-circumsphere predicate could not be certified."
+                    )
+                alpha_values[degree][simplex] = value
+                if degree:
+                    for face in combinations(simplex, degree):
+                        inherited = alpha_values[degree - 1].get(face, np.inf)
+                        alpha_values[degree - 1][face] = min(inherited, value)
 
     maximum_dimension = min(policy_.maximum_dimension, len(candidates) - 1)
     accepted: list[tuple[int, ...]] = []
@@ -656,25 +867,32 @@ def _generalized_rank(
         if blocks
         else np.zeros((0, total), dtype=np.int64)
     )
-    rref = constraint.copy()
-    pivots = []
-    row = 0
-    for column in range(total):
-        candidates = np.flatnonzero(rref[row:, column])
-        if candidates.size == 0:
-            continue
-        pivot = row + int(candidates[0])
-        rref[[row, pivot]] = rref[[pivot, row]]
-        rref[row] = (
-            rref[row] * pow(int(rref[row, column]), modulus - 2, modulus) % modulus
-        )
-        for other in range(rref.shape[0]):
-            if other != row and rref[other, column]:
-                rref[other] = (rref[other] - rref[other, column] * rref[row]) % modulus
-        pivots.append(column)
-        row += 1
-        if row == rref.shape[0]:
-            break
+    if tda_compute_available():
+        _, rref_opt, pivots_opt = tda_fp_rank(constraint, modulus, return_rref=True)
+        rref = constraint.copy() if rref_opt is None else rref_opt
+        pivots = [] if pivots_opt is None else [int(p) for p in pivots_opt.tolist()]
+    else:
+        rref = constraint.copy()
+        pivots = []
+        row = 0
+        for column in range(total):
+            candidates = np.flatnonzero(rref[row:, column])
+            if candidates.size == 0:
+                continue
+            pivot = row + int(candidates[0])
+            rref[[row, pivot]] = rref[[pivot, row]]
+            rref[row] = (
+                rref[row] * pow(int(rref[row, column]), modulus - 2, modulus) % modulus
+            )
+            for other in range(rref.shape[0]):
+                if other != row and rref[other, column]:
+                    rref[other] = (
+                        rref[other] - rref[other, column] * rref[row]
+                    ) % modulus
+            pivots.append(column)
+            row += 1
+            if row == rref.shape[0]:
+                break
     free = [column for column in range(total) if column not in pivots]
     kernel = np.zeros((total, len(free)), dtype=np.int64)
     for index, column in enumerate(free):
@@ -851,6 +1069,12 @@ def cup_product(
 
 
 def _matmul_mod(left: np.ndarray, right: np.ndarray, modulus: int, /) -> np.ndarray:
+    if tda_compute_available():
+        return tda_fp_matmul(
+            np.asarray(left, dtype=np.int64),
+            np.asarray(right, dtype=np.int64),
+            modulus,
+        )
     result = np.zeros((left.shape[0], right.shape[1]), dtype=np.int64)
     for index in range(left.shape[1]):
         result = (result + left[:, index, None] * right[index, None, :]) % modulus

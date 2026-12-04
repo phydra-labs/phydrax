@@ -247,7 +247,7 @@ def test_certified_planar_curving_preserves_parent_identities() -> None:
     assert curved.cell_result is not None
     assert (
         curved.evidence.evidence_id
-        == "6f75392dff554e8c2fbbc31f38b5d534490f0436964872dda78509238a5d2dc2"
+        == "7aaf90a48b9efeeb95f962d06aa81f3d2219bc100b0f6e791fb0a88af09603a7"
     )
     assert (
         curved.evidence.certificate.certificate_id
@@ -259,7 +259,7 @@ def test_certified_planar_curving_preserves_parent_identities() -> None:
     )
     assert (
         curved.cell_result.result_id
-        == "6a2f8068c20261336dabe75bdd31ccf3cec70de396e715fe7c2717517b62cb46"
+        == "9664c0489b25c0ac700a91d88935f3f4413797791a8ac4bbf773fe7ce79c99ff"
     )
 
 

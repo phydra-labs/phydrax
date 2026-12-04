@@ -2,7 +2,6 @@
 
 """Strict root and box-cover checks at the implicit discovery boundary."""
 
-from collections.abc import Iterator
 from types import SimpleNamespace
 
 import numpy as np
@@ -370,6 +369,8 @@ def test_nearest_scaffold_preserves_underflow_ties_before_sampled_row() -> None:
 def test_nearest_scaffold_reduces_unsorted_overlap_blocks(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from types import SimpleNamespace
+
     from phydrax.meshing.providers import _native_implicit as owner
 
     vertices = np.ones((100, 3), dtype=np.float64)
@@ -378,14 +379,17 @@ def test_nearest_scaffold_reduces_unsorted_overlap_blocks(
     carrier_vertices = np.zeros((1, 3), dtype=np.float64)
     carrier = np.zeros((1, 3), dtype=np.int64)
 
-    def blocks(
-        *args: object, **kwargs: object
-    ) -> Iterator[tuple[np.ndarray, np.ndarray]]:
-        assert kwargs["item_block"] == 4096
-        for row in (0, 4, 2):
-            yield np.asarray((0,), dtype=np.int64), np.asarray((row,), dtype=np.int64)
+    # Normal BVH nearest-item route picks the lowest tied scaffold row (2 < 4).
+    np.testing.assert_array_equal(
+        owner._nearest_scaffold_rows(vertices, scaffold, carrier_vertices, carrier),
+        np.asarray((2,), dtype=np.int64),
+    )
 
-    monkeypatch.setattr(owner, "bvh_overlap_pair_blocks", blocks)
+    # When BVH reports unresolved (-1), exhaustive fallback still picks lowest tied row (2).
+    def unresolved_nearest(*args: object, **kwargs: object) -> SimpleNamespace:
+        return SimpleNamespace(items=np.asarray(((-1,),), dtype=np.int64))
+
+    monkeypatch.setattr(owner, "bvh_nearest_items", unresolved_nearest)
     np.testing.assert_array_equal(
         owner._nearest_scaffold_rows(vertices, scaffold, carrier_vertices, carrier),
         np.asarray((2,), dtype=np.int64),

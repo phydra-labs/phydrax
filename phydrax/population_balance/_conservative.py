@@ -179,40 +179,32 @@ class ConservativeSectionalSolver:
             raise ValueError("Sectional state does not match population pivots.")
         bins = self.pivots.size
         loss = number * (self.aggregation_kernel @ number)
-        birth = jnp.zeros_like(number)
-        overflow_number_rate = jnp.asarray(0.0, dtype=number.dtype)
-        overflow_moment_rate = jnp.asarray(0.0, dtype=number.dtype)
-        for left in range(bins):
-            for right in range(bins):
-                product = self.pivots[left] + self.pivots[right]
-                event_rate = (
-                    0.5
-                    * self.aggregation_kernel[left, right]
-                    * number[left]
-                    * number[right]
-                )
-                is_overflow = product > self.pivots[-1]
-                upper = jnp.clip(
-                    jnp.searchsorted(self.pivots, product, side="left"),
-                    1,
-                    bins - 1,
-                )
-                lower = upper - 1
-                denominator = self.pivots[upper] - self.pivots[lower]
-                upper_weight = jnp.clip(
-                    (product - self.pivots[lower]) / denominator,
-                    0.0,
-                    1.0,
-                )
-                bounded = jnp.where(is_overflow, 0.0, event_rate)
-                birth = birth.at[lower].add((1.0 - upper_weight) * bounded)
-                birth = birth.at[upper].add(upper_weight * bounded)
-                overflow_number_rate = overflow_number_rate + jnp.where(
-                    is_overflow, event_rate, 0.0
-                )
-                overflow_moment_rate = overflow_moment_rate + jnp.where(
-                    is_overflow, product * event_rate, 0.0
-                )
+        product = self.pivots[:, None] + self.pivots[None, :]
+        event_rate = 0.5 * self.aggregation_kernel * number[:, None] * number[None, :]
+        is_overflow = product > self.pivots[-1]
+        upper = jnp.clip(
+            jnp.searchsorted(self.pivots, product, side="left"),
+            1,
+            bins - 1,
+        )
+        lower = upper - 1
+        denominator = self.pivots[upper] - self.pivots[lower]
+        upper_weight = jnp.clip(
+            (product - self.pivots[lower]) / denominator,
+            0.0,
+            1.0,
+        )
+        zero = jnp.asarray(0.0, dtype=event_rate.dtype)
+        bounded = jnp.where(is_overflow, zero, event_rate)
+        birth = (
+            jnp.zeros(number.shape, dtype=event_rate.dtype)
+            .at[lower]
+            .add((1.0 - upper_weight) * bounded)
+            .at[upper]
+            .add(upper_weight * bounded)
+        )
+        overflow_number_rate = jnp.sum(jnp.where(is_overflow, event_rate, zero))
+        overflow_moment_rate = jnp.sum(jnp.where(is_overflow, product * event_rate, zero))
 
         breaking = self.breakage_frequency_s_inv * number
         breakage_rate = self.daughter_number @ breaking - breaking

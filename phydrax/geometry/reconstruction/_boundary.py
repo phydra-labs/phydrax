@@ -8,14 +8,24 @@ from __future__ import annotations
 
 import heapq
 import math
+import threading
+import weakref
 from dataclasses import dataclass
 from fractions import Fraction
 from typing import final, TYPE_CHECKING
 
 import equinox as eqx
+import jax.numpy as jnp
 import numpy as np
 from jax.typing import ArrayLike
 
+from ..._bvh import BVHBuildPolicy, host_tree_arrays, prepare_bvh
+from ..._bvh_native import (
+    bvh_exact_triangle_distance_bounds,
+    EXACT_DIST_POINTS,
+    HostTree,
+)
+from ..._meshcore import meshcore_available, MeshcoreStatus
 from ..._strict import StrictModule
 from ..._trainable import NonTrainableState
 from ..._validation import finite_real_scalar
@@ -378,6 +388,43 @@ def _prove_domain_query(
     return query, domain_cover
 
 
+_NATIVE_BOUNDARY_TREES_LOCK = threading.Lock()
+_NATIVE_BOUNDARY_TREES: dict[int, tuple[HostTree, np.ndarray]] = {}
+
+
+def _release_native_boundary_tree(key: int, /) -> None:
+    with _NATIVE_BOUNDARY_TREES_LOCK:
+        _NATIVE_BOUNDARY_TREES.pop(key, None)
+
+
+def _native_boundary_tree(
+    source: ReconstructedTriangleBoundarySource, /
+) -> tuple[HostTree, np.ndarray]:
+    key = id(source)
+    with _NATIVE_BOUNDARY_TREES_LOCK:
+        existing = _NATIVE_BOUNDARY_TREES.get(key)
+        if existing is not None:
+            return existing
+    faces_i32 = np.ascontiguousarray(source._faces, dtype=np.int32)
+    surface = source._vertices[faces_i32]
+    tree = host_tree_arrays(
+        prepare_bvh(
+            np.min(surface, axis=1),
+            np.max(surface, axis=1),
+            policy=BVHBuildPolicy(leaf_size=_BVH_LEAF_SIZE),
+            dtype=jnp.float64,
+        )
+    )
+    entry = (tree, faces_i32)
+    with _NATIVE_BOUNDARY_TREES_LOCK:
+        existing = _NATIVE_BOUNDARY_TREES.get(key)
+        if existing is not None:
+            return existing
+        _NATIVE_BOUNDARY_TREES[key] = entry
+        weakref.finalize(source, _release_native_boundary_tree, key)
+        return entry
+
+
 @final
 class ReconstructedTriangleBoundarySource(StrictModule, NonTrainableState):
     """Exact continuous query over a reconstructed or authored triangle complex.
@@ -460,6 +507,35 @@ class ReconstructedTriangleBoundarySource(StrictModule, NonTrainableState):
         values = np.asarray(points, dtype=np.float64)
         if values.ndim != 2 or values.shape[1] != 3 or not np.all(np.isfinite(values)):
             raise ValueError("Boundary query points must be a finite (N, 3) array.")
+        if values.shape[0] == 0:
+            empty = np.empty((0,), dtype=np.float64)
+            return SourceBoundaryDistance(empty, empty.copy(), "certified")
+        if (
+            meshcore_available()
+            and self._vertices.shape[0] <= np.iinfo(np.int32).max
+            and np.all(np.isfinite(self._vertices))
+        ):
+            tree, faces_i32 = _native_boundary_tree(self)
+            native = bvh_exact_triangle_distance_bounds(
+                tree,
+                self._vertices,
+                faces_i32,
+                values,
+                query_mode=EXACT_DIST_POINTS,
+            )
+            lower = native.lower
+            upper = native.upper
+            escalate = np.flatnonzero(native.item_status != int(MeshcoreStatus.OK))
+            for row in escalate.tolist():
+                exact_point = _point(values[row])
+                squared = _nearest_triangle_distance_squared(
+                    exact_point,
+                    self._triangles,
+                    self._nodes,
+                    self._root_index,
+                )
+                lower[row], upper[row] = _sqrt_fraction_bounds(squared)
+            return SourceBoundaryDistance(lower, upper, "certified")
         lower = np.empty((values.shape[0],), dtype=np.float64)
         upper = np.empty_like(lower)
         for row in range(values.shape[0]):

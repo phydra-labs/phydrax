@@ -55,6 +55,7 @@ type CudaNativeComponentName = Literal[
     "cudss_mgmn",
     "graph_pipeline",
     "ray_trace",
+    "cusparse_precond",
 ]
 
 # This table owns target identity; Python callers use these same native names.
@@ -99,6 +100,12 @@ CUDA_NATIVE_HANDLERS: dict[CudaNativeComponentName, tuple[str, ...]] = {
     + ("phydrax_cudss_mgmn_release",),
     "graph_pipeline": ("phydrax_graph_pipeline_execute",),
     "ray_trace": ("phydrax_ray_trace_triangles",),
+    "cusparse_precond": tuple(
+        f"phydrax_cusparse_precond_{operation}_{dtype}"
+        for operation in ("analyze", "factor", "solve")
+        for dtype in ("f32", "f64", "c64", "c128")
+    )
+    + ("phydrax_cusparse_precond_release",),
 }
 _SETTINGS: dict[CudaNativeComponentName, LibrarySetting] = {
     "cudss": "cuda_cudss",
@@ -112,6 +119,7 @@ _SETTINGS: dict[CudaNativeComponentName, LibrarySetting] = {
     "cudss_mgmn": "cuda_cudss_mgmn",
     "graph_pipeline": "cuda_graph_pipeline",
     "ray_trace": "cuda_ray_trace",
+    "cusparse_precond": "cuda_cusparse_precond",
 }
 _GROUP_OWNED_COMPONENTS: frozenset[CudaNativeComponentName] = frozenset(
     ("collective", "cudecomp", "cudss_mgmn")
@@ -552,7 +560,15 @@ def load_cuda_component(name: CudaNativeComponentName, /) -> CudaNativeComponent
     name = parse(name, CudaNativeComponentName, "name")
     if sys.platform == "win32":
         match name:
-            case "cudss" | "amgx" | "quda" | "cutensor" | "graph_pipeline" | "ray_trace":
+            case (
+                "cudss"
+                | "amgx"
+                | "quda"
+                | "cutensor"
+                | "graph_pipeline"
+                | "ray_trace"
+                | "cusparse_precond"
+            ):
                 pass
             case "cutensornet" | "cuest" | "collective" | "cudecomp" | "cudss_mgmn":
                 raise _refuse(
@@ -652,6 +668,12 @@ def cuda_component_status(
     ]
     if component.name == "cudss":
         distribution = _NVIDIA_DISTRIBUTIONS["cudss"]
+        try:
+            versions.append((distribution, importlib.metadata.version(distribution)))
+        except importlib.metadata.PackageNotFoundError:
+            pass  # Development C ABI fixtures need no NVIDIA dependencies.
+    elif component.name == "cusparse_precond":
+        distribution = _NVIDIA_DISTRIBUTIONS["cusparse"]
         try:
             versions.append((distribution, importlib.metadata.version(distribution)))
         except importlib.metadata.PackageNotFoundError:

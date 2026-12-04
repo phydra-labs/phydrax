@@ -529,16 +529,13 @@ def _strictly_inside_tetrahedron(
     carrier_points: np.ndarray,
     /,
 ) -> bool:
-    for opposite in range(4):
-        face = tuple(index for index in range(4) if index != opposite)
-        a, b, c = carrier_points[tetrahedron[np.asarray(face, dtype=np.int64)]]
-        expected = int(
-            meshcore.exact_orient3d(a, b, c, carrier_points[tetrahedron[opposite]])
-        )
-        actual = int(meshcore.exact_orient3d(a, b, c, point))
-        if expected == 0 or actual * expected <= 0:
-            return False
-    return True
+    return bool(
+        meshcore.points_in_tetrahedra(
+            np.asarray(point, dtype=np.float64)[None, :],
+            carrier_points[tetrahedron][None, :, :],
+            strict_interior=True,
+        )[0]
+    )
 
 
 def _strictly_inside_power_cell(
@@ -596,16 +593,13 @@ def _in_tetrahedron_closure(
     carrier_points: np.ndarray,
     /,
 ) -> bool:
-    for opposite in range(4):
-        face = tuple(index for index in range(4) if index != opposite)
-        a, b, c = carrier_points[tetrahedron[np.asarray(face, dtype=np.int64)]]
-        expected = int(
-            meshcore.exact_orient3d(a, b, c, carrier_points[tetrahedron[opposite]])
-        )
-        actual = int(meshcore.exact_orient3d(a, b, c, point))
-        if expected == 0 or actual * expected < 0:
-            return False
-    return True
+    return bool(
+        meshcore.points_in_tetrahedra(
+            np.asarray(point, dtype=np.float64)[None, :],
+            carrier_points[tetrahedron][None, :, :],
+            strict_interior=False,
+        )[0]
+    )
 
 
 def _lloyd_relocation(
@@ -632,6 +626,8 @@ def _lloyd_relocation(
     multiplicity = np.bincount(cell_sites, minlength=sites.shape[0])
     protected = frozenset(protected_site_ids)
     result = np.array(sites, dtype=np.float64, copy=True)
+
+    candidates: list[tuple[int, np.ndarray, int]] = []
     for cell, site_value in enumerate(cell_sites):
         site = int(site_value)
         parent_id = site_parent_ids[site]
@@ -648,15 +644,40 @@ def _lloyd_relocation(
             candidate, site, regular_sites, regular_weights, neighbor_offsets, neighbors
         ):
             continue
-        region = cell_regions[cell]
-        if any(
-            carrier_regions[tet] == region
-            and _in_tetrahedron_closure(
-                candidate, carrier_tetrahedra[tet], carrier_points
-            )
-            for tet in range(carrier_tetrahedra.shape[0])
-        ):
-            result[site] = candidate
+        candidates.append((site, candidate, int(cell_regions[cell])))
+
+    if not candidates or carrier_tetrahedra.shape[0] == 0:
+        return result, False
+
+    tet_corners = carrier_points[carrier_tetrahedra]
+    tet_min = np.min(tet_corners, axis=1)
+    tet_max = np.max(tet_corners, axis=1)
+    pair_cand_indices: list[int] = []
+    pair_points: list[np.ndarray] = []
+    pair_tets: list[int] = []
+    for cand_idx, (_, candidate, region) in enumerate(candidates):
+        matching = np.flatnonzero(
+            (carrier_regions == region)
+            & np.all((candidate >= tet_min) & (candidate <= tet_max), axis=1)
+        )
+        for tet_idx in matching.tolist():
+            pair_cand_indices.append(cand_idx)
+            pair_points.append(candidate)
+            pair_tets.append(tet_idx)
+
+    if pair_tets:
+        inside = meshcore.points_in_tetrahedra(
+            np.asarray(pair_points, dtype=np.float64),
+            tet_corners[np.asarray(pair_tets, dtype=np.int64)],
+            strict_interior=False,
+        )
+        accepted = np.zeros((len(candidates),), dtype=np.bool_)
+        for pair_idx, is_in in enumerate(inside.tolist()):
+            if is_in:
+                accepted[pair_cand_indices[pair_idx]] = True
+        for cand_idx, (site, candidate, _) in enumerate(candidates):
+            if accepted[cand_idx]:
+                result[site] = candidate
     return result, not np.array_equal(result, sites)
 
 
@@ -677,27 +698,61 @@ def _refinement_candidates(
     parent_cells: list[int] = []
     piece_cells = np.asarray(restricted.piece_cells, dtype=np.int64)
     piece_volumes = np.asarray(restricted.piece_volumes, dtype=np.float64)
+    piece_moments = np.asarray(restricted.piece_moments, dtype=np.float64)
+    piece_tets = np.asarray(restricted.piece_tets, dtype=np.int64)
+    piece_sites = np.asarray(restricted.piece_sites, dtype=np.int64)
+
+    cell_piece_orders: list[tuple[int, int, np.ndarray]] = []
+    batch_pieces: list[int] = []
+    batch_points: list[np.ndarray] = []
+    batch_tets: list[int] = []
     for cell in oversized_cells:
-        native_cell = int(cell_order[int(cell)])
+        cell_idx = int(cell)
+        native_cell = int(cell_order[cell_idx])
         pieces = np.flatnonzero(piece_cells == native_cell)
         ordered = pieces[np.lexsort((pieces, -piece_volumes[pieces]))]
-        candidate = None
-        for piece in ordered:
-            candidate = _piece_centroid(
-                restricted,
-                int(piece),
-                carrier_points,
-                carrier_tetrahedra,
+        cell_piece_orders.append((cell_idx, native_cell, ordered))
+        for piece in ordered.tolist():
+            volume = float(piece_volumes[piece])
+            if not isfinite(volume) or volume <= 0.0:
+                continue
+            centroid = piece_moments[piece] / volume
+            if not np.all(np.isfinite(centroid)):
+                continue
+            batch_pieces.append(piece)
+            batch_points.append(centroid)
+            batch_tets.append(int(piece_tets[piece]))
+
+    valid_centroid_by_piece: dict[int, np.ndarray] = {}
+    if batch_pieces:
+        inside = meshcore.points_in_tetrahedra(
+            np.asarray(batch_points, dtype=np.float64),
+            carrier_points[carrier_tetrahedra[np.asarray(batch_tets, dtype=np.int64)]],
+            strict_interior=True,
+        )
+        for idx, is_in in enumerate(inside.tolist()):
+            if is_in:
+                valid_centroid_by_piece[batch_pieces[idx]] = batch_points[idx]
+
+    for cell_idx, native_cell, ordered in cell_piece_orders:
+        candidate: np.ndarray | None = None
+        for piece in ordered.tolist():
+            centroid = valid_centroid_by_piece.get(piece)
+            if centroid is None:
+                continue
+            if _strictly_inside_power_cell(
+                centroid,
+                int(piece_sites[piece]),
                 regular_sites,
                 regular_weights,
                 neighbor_offsets,
                 neighbors,
-            )
-            if candidate is not None:
+            ):
+                candidate = centroid
                 break
         if candidate is None:
             raise PolyhedralGenerationError(
-                "piece_geometry_unresolved", entities=(int(cell),)
+                "piece_geometry_unresolved", entities=(cell_idx,)
             )
         points.append(candidate)
         parents.append(int(restricted.cell_sites[native_cell]))

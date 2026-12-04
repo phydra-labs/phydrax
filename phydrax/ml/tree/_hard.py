@@ -13,9 +13,11 @@ import equinox as eqx
 import jax
 import jax.core as jax_core
 import jax.numpy as jnp
+import numpy as np
 from jax import Array
 from jax.typing import DTypeLike
 
+from ..._compute import _ml as _native_ml
 from ..._strict import StrictModule
 from ...typing import parse
 from .._batch import MLBatch
@@ -377,6 +379,102 @@ def _build_tree(
     ):
         raise ValueError("interaction_constraints contain an out-of-range feature.")
 
+    if (
+        x.shape[0] > 0
+        and feature_count > 0
+        and not jnp.iscomplexobj(x)
+        and not jnp.iscomplexobj(hessian if newton else weight)
+        and _native_ml.ml_compute_available()
+        and _native_ml.is_concrete_cpu(
+            x,
+            target,
+            hessian if newton else weight,
+            root_mask,
+        )
+    ):
+        key_words: tuple[int, int] | None = None
+        can_use_native = True
+        if key is not None:
+            raw_key = np.asarray(jax.random.key_data(key), dtype=np.uint32).reshape((-1,))
+            if raw_key.size == 2:
+                key_words = (int(raw_key[0]), int(raw_key[1]))
+            else:
+                can_use_native = False
+        elif split_search == "random" or selected_feature_count < feature_count:
+            can_use_native = False
+        if can_use_native:
+            kinds_arr = np.asarray(
+                [1 if k in {"categorical", "boolean"} else 0 for k in feature_kinds],
+                dtype=np.int8,
+            )
+            mono_arr = (
+                np.asarray(monotonic_constraints, dtype=np.int8)
+                if monotonic_constraints
+                else None
+            )
+            if interaction_constraints:
+                offsets_list = [0]
+                feats_list: list[int] = []
+                for group in interaction_constraints:
+                    feats_list.extend(group)
+                    offsets_list.append(len(feats_list))
+                inter_offsets: np.ndarray | None = np.asarray(
+                    offsets_list, dtype=np.int32
+                )
+                inter_features: np.ndarray | None = np.asarray(feats_list, dtype=np.int32)
+            else:
+                inter_offsets = None
+                inter_features = None
+            wh_arr = np.asarray(hessian if newton else weight, dtype=np.float64)
+            native_out = _native_ml.build_tree(
+                np.asarray(x, dtype=np.float64),
+                np.asarray(target),
+                wh_arr,
+                np.asarray(root_mask, dtype=np.bool_),
+                node_capacity=node_capacity,
+                max_depth=max_depth,
+                min_samples_split=min_samples_split,
+                min_samples_leaf=min_samples_leaf,
+                min_weight_leaf=min_weight_leaf,
+                min_gain=min_gain,
+                max_leaf_nodes=max_leaf_nodes,
+                selected_feature_count=selected_feature_count,
+                split_search=split_search,
+                max_bins=max_bins,
+                max_categories=max_categories,
+                feature_kinds=kinds_arr,
+                is_newton=newton,
+                threshold_is_f32=x.dtype == jnp.float32,
+                value_is_f32=target.real.dtype == jnp.float32,
+                l2_regularization=l2_regularization,
+                l1_regularization=l1_regularization,
+                gamma=gamma,
+                max_delta_step=max_delta_step,
+                monotonic_constraints=mono_arr,
+                interaction_offsets=inter_offsets,
+                interaction_features=inter_features,
+                key_words=key_words,
+            )
+            scalar_dtype = jnp.asarray(0.0).dtype
+            return {
+                "feature_index": jnp.asarray(native_out.feature_index, dtype=jnp.int32),
+                "threshold": jnp.asarray(native_out.threshold, dtype=x.dtype),
+                "left_child": jnp.asarray(native_out.left_child, dtype=jnp.int32),
+                "right_child": jnp.asarray(native_out.right_child, dtype=jnp.int32),
+                "default_left": jnp.asarray(native_out.default_left, dtype=jnp.bool_),
+                "split_kind": jnp.asarray(native_out.split_kind, dtype=jnp.int8),
+                "category_values": jnp.asarray(native_out.category_values, dtype=x.dtype),
+                "category_mask": jnp.asarray(native_out.category_mask, dtype=jnp.bool_),
+                "leaf_value": jnp.asarray(native_out.leaf_value, dtype=target.dtype),
+                "node_mask": jnp.asarray(native_out.node_mask, dtype=jnp.bool_),
+                "leaf_mask": jnp.asarray(native_out.leaf_mask, dtype=jnp.bool_),
+                "node_gain": jnp.asarray(native_out.node_gain, dtype=scalar_dtype),
+                "node_cover": jnp.asarray(native_out.node_cover, dtype=scalar_dtype),
+                "capacity_exhausted": jnp.asarray(
+                    native_out.capacity_exhausted, dtype=jnp.bool_
+                ),
+            }
+
     value_dtype = target.real.dtype
     queue: deque[tuple[int, Array, int, tuple[int, ...], Array, Array]] = deque(
         [
@@ -515,8 +613,11 @@ def _build_tree(
                     & jnp.isfinite(gain)
                 )
                 if monotonic != 0:
-                    ordering = left_value[:, 0] <= right_value[:, 0]
-                    valid = valid & (ordering if monotonic > 0 else ~ordering)
+                    valid = valid & (
+                        (left_value[:, 0] <= right_value[:, 0])
+                        if monotonic > 0
+                        else (left_value[:, 0] >= right_value[:, 0])
+                    )
                 scores = jnp.where(valid, gain, -jnp.inf)
                 local_index = jnp.argmax(scores)
                 local_gain = scores[local_index]

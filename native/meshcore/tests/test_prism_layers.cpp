@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "check.hpp"
+#include "phx_mesh_wave2.h"
 #include "phydrax_meshcore.h"
 
 namespace {
@@ -363,6 +364,102 @@ void graded_wall_large_triangle_crossing_grid_bounded() {
   PHX_CHECK(lowest_corner(r) > 0.0L);
 }
 
+void extended_quad_wall_open_rim_and_obstacles() {
+  // Open 2x2 quad patch on z = 0 growing in +z with obstacle ceiling at z = 0.05.
+  const double pts[27] = {0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.5, 0.0, 0.5, 0.5,
+                          0.0, 1.0, 0.5, 0.0, 0.0, 1.0, 0.0, 0.5, 1.0, 0.0, 1.0, 1.0, 0.0};
+  const int32_t faces[16] = {0, 1, 4, 3, 1, 2, 5, 4, 3, 4, 7, 6, 4, 5, 8, 7};
+  const uint8_t arity[4] = {4, 4, 4, 4};
+  const uint8_t fgrow[4] = {1, 1, 1, 1};
+  const double heights[3] = {0.02, 0.04, 0.08};
+  // Ceiling obstacle at z = 0.05
+  const double obs_v[12] = {-1.0, -1.0, 0.05, 2.0, -1.0, 0.05, 2.0, 2.0, 0.05, -1.0, 2.0, 0.05};
+  const int32_t obs_t[6] = {0, 1, 2, 0, 2, 3};
+
+  phx_mc_prism_layers_ext_request req{};
+  req.vertex_count = 9;
+  req.vertices = pts;
+  req.face_count = 4;
+  req.faces = faces;
+  req.face_arity = arity;
+  req.face_grow = fgrow;
+  req.layer_count = 3;
+  req.heights = heights;
+  req.feature_angle_degrees = 30.0;
+  req.minimum_scale = 0.1;
+  req.reduction_factor = 0.7;
+  req.smoothing_iterations = 0;
+  req.collision_policy = PHX_MC_PRISM_COLLISION_TERMINATE_LOCALLY;
+  req.corner_policy = PHX_MC_PRISM_CORNER_SMOOTH;
+  req.prove = 1;
+  req.obstacle_vertex_count = 4;
+  req.obstacle_vertices = obs_v;
+  req.obstacle_tri_count = 2;
+  req.obstacle_triangles = obs_t;
+
+  phx_mc_prism_layers_ext_result res{};
+  PHX_CHECK(phx_mc_prism_layers_extended(&req, &res) == PHX_MC_OK);
+  PHX_CHECK(res.column_count == 9);
+
+  std::vector<double> out_pts(static_cast<std::size_t>((req.layer_count + 1) * 9 * 3));
+  std::vector<int32_t> cvert(9);
+  std::vector<double> disp(27);
+  std::vector<double> scale(9);
+  std::vector<int32_t> active(9);
+  std::vector<uint8_t> vkind(9);
+  std::vector<double> stats(21);
+  res.column_capacity = 9;
+  res.points = out_pts.data();
+  res.column_vertex = cvert.data();
+  res.displacement = disp.data();
+  res.scale = scale.data();
+  res.active_layers = active.data();
+  res.vertex_kind = vkind.data();
+  res.stats = stats.data();
+  PHX_CHECK(phx_mc_prism_layers_extended(&req, &res) == PHX_MC_OK);
+  // Layer 3 (z=0.08) collides with z=0.05 ceiling -> locally terminated to at most 2 layers!
+  for (int v = 0; v < 9; ++v) {
+    PHX_CHECK(active[static_cast<std::size_t>(v)] == 2);
+  }
+  // Rim vertices should be classified as rim (3) while interior vertex 4 is smooth (0)
+  PHX_CHECK(vkind[4] == 0);
+  PHX_CHECK(vkind[0] == 3);
+}
+
+void certify_tri_collisions_detects_crossing_and_permits_sliding_rim() {
+  // Tri 0: horizontal (0,0,0)-(1,0,0)-(0,1,0)
+  // Tri 1: piercing (0.2,0.2,-0.5)-(0.2,0.2,0.5)-(0.8,0.2,0.0) -> intersects Tri 0!
+  // Tri 2: touching side sheet on z=0 plane (0,0,0)-(1,0,0)-(0.5,0,1) -> sliding contact!
+  const double pts[21] = {0.0,  0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.2, 0.2,
+                          -0.5, 0.2, 0.2, 0.5, 0.8, 0.2, 0.0, 0.5, 0.0, 1.0};
+  const int32_t tris[9] = {0, 1, 2, 3, 4, 5, 0, 1, 6};
+  const uint8_t warped[3] = {0, 0, 0};
+  const uint8_t side[3] = {0, 0, 1};
+  uint8_t bad[1] = {0};
+  int64_t hits = 0;
+  PHX_CHECK(phx_mc_prism_certify_tri_collisions(7, pts, 1, 3, 1, tris, warped, side, 2, bad,
+                                                &hits) == PHX_MC_OK);
+  PHX_CHECK(bad[0] == 1 && hits == 1);
+
+  // Without the piercing triangle (only tri 0 and sliding rim tri 2): clean!
+  const int32_t clean_tris[6] = {0, 1, 2, 0, 1, 6};
+  const uint8_t clean_side[2] = {0, 1};
+  bad[0] = 1;
+  hits = -1;
+  PHX_CHECK(phx_mc_prism_certify_tri_collisions(7, pts, 1, 2, 1, clean_tris, warped, clean_side, 2,
+                                                bad, &hits) == PHX_MC_OK);
+  PHX_CHECK(bad[0] == 0 && hits == 0);
+
+  // Welded identical faces (same 3 vertices in opposite winding, e.g. layer-0 base on wall): clean!
+  const int32_t welded_tris[6] = {0, 1, 2, 0, 2, 1};
+  const uint8_t welded_side[2] = {0, 0};
+  bad[0] = 1;
+  hits = -1;
+  PHX_CHECK(phx_mc_prism_certify_tri_collisions(7, pts, 1, 2, 1, welded_tris, warped, welded_side,
+                                                2, bad, &hits) == PHX_MC_OK);
+  PHX_CHECK(bad[0] == 0 && hits == 0);
+}
+
 }  // namespace
 
 int main() {
@@ -373,5 +470,7 @@ int main() {
   invalid_walls_are_refused();
   extreme_curvature_shape_operator_terminates_finitely();
   graded_wall_large_triangle_crossing_grid_bounded();
+  extended_quad_wall_open_rim_and_obstacles();
+  certify_tri_collisions_detects_crossing_and_permits_sliding_rim();
   return phx::mc::test::finish("test_prism_layers");
 }

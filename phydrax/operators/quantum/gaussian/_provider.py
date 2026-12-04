@@ -33,6 +33,7 @@ from ._integrals import (
     nuclear_repulsion_energy,
     overlap_matrix,
 )
+from ._libcint import LibcintIntegralPlan, PreparedLibcintIntegrals
 
 
 class MolecularOneElectronResult(StrictModule):
@@ -69,11 +70,17 @@ class MolecularJKResult(StrictModule):
 
 def molecular_integral_definition_id(
     basis: PreparedGaussianBasis,
-    source: FactorizedERITensor | PreparedDirectJK | CuestIntegralPlan | None = None,
+    source: (
+        FactorizedERITensor
+        | PreparedDirectJK
+        | CuestIntegralPlan
+        | LibcintIntegralPlan
+        | None
+    ) = None,
     /,
 ) -> str:
     """Bind an explicitly selected integral source to the canonical AO basis."""
-    if isinstance(source, CuestIntegralPlan):
+    if isinstance(source, (CuestIntegralPlan, LibcintIntegralPlan)):
         return source.definition_id(basis)
     plan = MolecularIntegralPlan(source)
     plan.validate_basis(basis)
@@ -87,7 +94,7 @@ def molecular_integral_definition_id(
 
 
 class MolecularIntegralPlan(StrictModule, NonTrainableState):
-    """Select exact dense, screened direct, fixed factors, or explicit cuEST DF.
+    """Select exact dense, screened direct, fixed factors, cuEST DF, or CPU libcint.
 
     Passing factors explicitly binds their AO ordering to the prepared basis at
     the consumer boundary; equal dimensions alone are not an identity claim.
@@ -95,13 +102,25 @@ class MolecularIntegralPlan(StrictModule, NonTrainableState):
     retains its own geometry validity test and does not imply exact response.
     """
 
-    source: FactorizedERITensor | PreparedDirectJK | CuestIntegralPlan | None
+    source: (
+        FactorizedERITensor
+        | PreparedDirectJK
+        | CuestIntegralPlan
+        | LibcintIntegralPlan
+        | None
+    )
     representation: str = eqx.field(static=True)
     plan_id: str = eqx.field(static=True)
 
     def __init__(
         self,
-        source: FactorizedERITensor | PreparedDirectJK | CuestIntegralPlan | None = None,
+        source: (
+            FactorizedERITensor
+            | PreparedDirectJK
+            | CuestIntegralPlan
+            | LibcintIntegralPlan
+            | None
+        ) = None,
         /,
     ) -> None:
         if source is None:
@@ -112,9 +131,12 @@ class MolecularIntegralPlan(StrictModule, NonTrainableState):
             representation, source_id = "direct", source.prepared_id
         elif isinstance(source, CuestIntegralPlan):
             representation, source_id = "density-fitting", source.plan_id
+        elif isinstance(source, LibcintIntegralPlan):
+            representation, source_id = f"libcint-{source.mode}", source.plan_id
         else:
             raise TypeError(
-                "Integral source must be fixed factors, prepared direct J/K, cuEST, or None."
+                "Integral source must be fixed factors, prepared direct J/K, "
+                "cuEST, libcint, or None."
             )
         self.source = source
         self.representation = representation
@@ -135,7 +157,7 @@ class MolecularIntegralPlan(StrictModule, NonTrainableState):
         elif isinstance(self.source, PreparedDirectJK):
             if self.source.basis.prepared_id != basis.prepared_id:
                 raise ValueError("Direct J/K belongs to another Gaussian basis.")
-        elif isinstance(self.source, CuestIntegralPlan):
+        elif isinstance(self.source, (CuestIntegralPlan, LibcintIntegralPlan)):
             self.source.validate_basis(basis)
 
     def definition_id(self, basis: PreparedGaussianBasis, /) -> str:
@@ -156,7 +178,7 @@ class MolecularIntegralPlan(StrictModule, NonTrainableState):
         self, basis: PreparedGaussianBasis, positions: ArrayLike, charges: ArrayLike, /
     ) -> MolecularOneElectronResult:
         positions, charges = jnp.asarray(positions), jnp.asarray(charges)
-        if isinstance(self.source, CuestIntegralPlan):
+        if isinstance(self.source, (CuestIntegralPlan, LibcintIntegralPlan)):
             return self.source.one_electron(basis, positions, charges)
         definition = self.definition_id(basis)
         overlap = overlap_matrix(basis, positions)
@@ -181,11 +203,11 @@ class MolecularIntegralPlan(StrictModule, NonTrainableState):
         self, basis: PreparedGaussianBasis, positions: ArrayLike, /
     ) -> Array | None:
         self.validate_basis(basis)
-        return (
-            electron_repulsion_tensor(basis, jnp.asarray(positions))
-            if self.source is None
-            else None
-        )
+        if self.source is None:
+            return electron_repulsion_tensor(basis, jnp.asarray(positions))
+        if isinstance(self.source, LibcintIntegralPlan):
+            return self.source.dense_tensor(basis, positions)
+        return None
 
     def jk(
         self,
@@ -198,6 +220,8 @@ class MolecularIntegralPlan(StrictModule, NonTrainableState):
         positions, density = jnp.asarray(positions), jnp.asarray(density)
         if isinstance(self.source, CuestIntegralPlan):
             return self.source.jk(basis, positions, density)
+        if isinstance(self.source, LibcintIntegralPlan):
+            return self.source.jk(basis, positions, density, dense)
         definition = self.definition_id(basis)
         if isinstance(self.source, FactorizedERITensor):
             coulomb = self.source.coulomb(density)
@@ -225,6 +249,7 @@ class PreparedMolecularIntegrals(StrictModule, NonTrainableState):
     plan: MolecularIntegralPlan
     basis: PreparedGaussianBasis
     vendor: PreparedCuestIntegrals | None
+    libcint: PreparedLibcintIntegrals | None
     definition_id: str = eqx.field(static=True)
 
     def __init__(
@@ -238,9 +263,16 @@ class PreparedMolecularIntegrals(StrictModule, NonTrainableState):
             if isinstance(plan.source, CuestIntegralPlan)
             else None
         )
+        self.libcint = (
+            plan.source.prepare(basis)
+            if isinstance(plan.source, LibcintIntegralPlan)
+            else None
+        )
         self.definition_id = (
             self.vendor.definition_id
             if self.vendor is not None
+            else self.libcint.definition_id
+            if self.libcint is not None
             else plan.definition_id(basis)
         )
 
@@ -249,9 +281,13 @@ class PreparedMolecularIntegrals(StrictModule, NonTrainableState):
     ) -> MolecularOneElectronResult:
         if self.vendor is not None:
             return self.vendor.bind_geometry(positions, charges).one_electron()
+        if self.libcint is not None:
+            return self.libcint.one_electron(positions, charges)
         return self.plan.one_electron(self.basis, positions, charges)
 
     def dense_tensor(self, positions: ArrayLike, /) -> Array | None:
+        if self.libcint is not None:
+            return self.libcint.dense_tensor(positions)
         return (
             electron_repulsion_tensor(self.basis, jnp.asarray(positions))
             if self.plan.source is None
@@ -272,6 +308,8 @@ class PreparedMolecularIntegrals(StrictModule, NonTrainableState):
             return self.vendor.bind_geometry(
                 coordinate, jnp.zeros((coordinate.shape[0],), dtype=jnp.float64)
             ).jk(density, factors=factors)
+        if self.libcint is not None:
+            return self.libcint.jk(positions, density, dense)
         return self.plan.jk(self.basis, positions, density, dense)
 
 

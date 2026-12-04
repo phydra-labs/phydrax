@@ -24,6 +24,11 @@ from jax import Array
 from jax.sharding import Mesh, NamedSharding, PartitionSpec
 from jax.typing import ArrayLike
 
+from .._compute._csr import (
+    csr_compute_available,
+    dist_partition_proposals,
+    dist_unweighted_cut,
+)
 from .._execution_runtime import ExecutionGroup
 from .._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from .._strict import StrictModule
@@ -1005,6 +1010,25 @@ def _candidate_proposals(
     offsets = np.asarray(graph.offsets, dtype=np.int64)
     ids = np.asarray(graph.entity_ids, dtype=np.int64)
     edge_weights = np.asarray(graph.edge_weights, dtype=np.int64)
+    if csr_compute_available():
+        flat_proposals, target_offsets = dist_partition_proposals(
+            len(loads),
+            offsets,
+            ids,
+            labels,
+            edge_labels,
+            edge_weights,
+            weights,
+            loads,
+            targets,
+            capacities,
+            protected_ids,
+        )
+        offs = target_offsets.tolist()
+        return tuple(
+            flat_proposals[offs[target] : offs[target + 1]]
+            for target in range(len(loads))
+        )
     proposals: list[list[tuple[int, int, int, int, int]]] = [
         [] for _ in range(len(loads))
     ]
@@ -1229,14 +1253,19 @@ def partition_graph_distributed(
         axis_name,
         rank,
     )
-    local_cut = 0
-    for row, identifier in enumerate(entity_ids):
-        start, stop = map(int, offsets[row : row + 2])
-        for edge in range(start, stop):
-            if int(identifier) < int(neighbors[edge]) and int(labels[row]) != int(
-                final_edge_labels[edge]
-            ):
-                local_cut += 1
+    if csr_compute_available():
+        local_cut = dist_unweighted_cut(
+            offsets, neighbors, entity_ids, labels, final_edge_labels
+        )
+    else:
+        local_cut = 0
+        for row, identifier in enumerate(entity_ids):
+            start, stop = map(int, offsets[row : row + 2])
+            for edge in range(start, stop):
+                if int(identifier) < int(neighbors[edge]) and int(labels[row]) != int(
+                    final_edge_labels[edge]
+                ):
+                    local_cut += 1
     cut_records = _group_allgather(
         np.asarray((local_cut,), dtype=np.int64), mesh, axis_name
     )

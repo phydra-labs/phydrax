@@ -49,7 +49,11 @@ def fit_marginal_structural_model(
     uncensored: ArrayLike | None = None,
     minimum_probability: float = 1.0e-4,
 ) -> MarginalStructuralModelResult:
-    """Fit a linear MSM with exact stabilized treatment/censoring weights."""
+    """Fit a linear MSM with stabilized treatment weights over complete cases.
+
+    An ``uncensored`` mask excludes incomplete cases; it does not estimate
+    censoring probabilities or adjust for informative censoring.
+    """
 
     matrix = jnp.asarray(design)
     response = jnp.asarray(outcome)
@@ -216,9 +220,12 @@ def aalen_johansen(
     *,
     cause_count: int,
 ) -> CompetingRiskResult:
-    """Aalen–Johansen survival and cause-specific cumulative incidence."""
-
-    times = np.asarray(event_times, dtype=np.float64)
+    """Estimate survival and cumulative incidence without rounding integer clocks."""
+    times = np.asarray(event_times)
+    if times.dtype.kind not in "fiu":
+        raise TypeError("Competing-risk times must be real-valued.")
+    if times.dtype.kind == "f":
+        times = times.astype(np.float64, copy=False)
     types = np.asarray(event_types, dtype=np.int64)
     if times.ndim != 1 or types.shape != times.shape or not np.all(np.isfinite(times)):
         raise ValueError("Competing-risk times/types must be aligned finite vectors.")

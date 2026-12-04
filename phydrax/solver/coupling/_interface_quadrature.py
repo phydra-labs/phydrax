@@ -31,6 +31,7 @@ from jax import Array
 
 import phydrax.ein as ein
 
+from ..._bvh import bvh_overlap_pair_blocks, prepare_bvh
 from ..._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from ..._strict import StrictModule
 from ..._trainable import NonTrainableState
@@ -379,21 +380,39 @@ def _candidate_pairs(
 ) -> tuple[np.ndarray, np.ndarray]:
     """Facet pairs whose bounding boxes overlap, in canonical (first, second) order."""
     (first_start, first_direction), (second_start, second_direction) = first, second
-    if first_start.shape[0] * second_start.shape[0] > limit:
-        raise ValueError(
-            "The interface facet-pair search exceeds max_candidate_pairs; raise the "
-            "declared bound or partition the interface."
-        )
-    first_low = np.minimum(first_start, first_start + first_direction) - tolerance
-    first_high = np.maximum(first_start, first_start + first_direction) + tolerance
+    if first_start.shape[0] == 0 or second_start.shape[0] == 0:
+        empty = np.zeros((0,), dtype=np.int64)
+        return empty, empty
+    first_low = np.minimum(first_start, first_start + first_direction)
+    first_high = np.maximum(first_start, first_start + first_direction)
     second_low = np.minimum(second_start, second_start + second_direction)
     second_high = np.maximum(second_start, second_start + second_direction)
-    overlap = np.all(
-        (first_low[:, None, :] <= second_high[None, :, :])
-        & (second_low[None, :, :] <= first_high[:, None, :]),
-        axis=-1,
-    )
-    return np.nonzero(overlap)
+    first_bvh = prepare_bvh(first_low, first_high, dtype=np.float64)
+    second_bvh = prepare_bvh(second_low, second_high, dtype=np.float64)
+    row_blocks: list[np.ndarray] = []
+    column_blocks: list[np.ndarray] = []
+    total = 0
+    for rows, columns in bvh_overlap_pair_blocks(
+        first_bvh,
+        second_bvh,
+        include_touching=True,
+        absolute_tolerance=tolerance,
+    ):
+        total += rows.shape[0]
+        if total > limit:
+            raise ValueError(
+                "The interface facet-pair search exceeds max_candidate_pairs; raise the "
+                "declared bound or partition the interface."
+            )
+        row_blocks.append(rows)
+        column_blocks.append(columns)
+    if not row_blocks:
+        empty = np.zeros((0,), dtype=np.int64)
+        return empty, empty
+    all_rows = np.concatenate(row_blocks).astype(np.int64, copy=False)
+    all_columns = np.concatenate(column_blocks).astype(np.int64, copy=False)
+    order = np.lexsort((all_columns, all_rows))
+    return all_rows[order], all_columns[order]
 
 
 def _common_segments(

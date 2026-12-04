@@ -13,7 +13,59 @@ from typing import Any, Literal
 
 import numpy as np
 
+from .._meshcore import _codecs as _native_codecs
 from ._mesh_table import NativeCellBlock, NativeMeshData
+
+
+_SURF_CELL_KIND_NAMES: Mapping[int, str] = MappingProxyType(
+    {
+        int(_native_codecs.SurfaceCellKind.VERTEX): "vertex",
+        int(_native_codecs.SurfaceCellKind.LINE): "line",
+        int(_native_codecs.SurfaceCellKind.TRIANGLE): "triangle",
+        int(_native_codecs.SurfaceCellKind.QUAD): "quad",
+        int(_native_codecs.SurfaceCellKind.POLYGON): "polygon",
+    }
+)
+
+_PLY_TO_IO_DTYPE: Mapping[str, _native_codecs.MeshIoDType] = MappingProxyType(
+    {
+        "char": _native_codecs.MeshIoDType.INT8,
+        "int8": _native_codecs.MeshIoDType.INT8,
+        "uchar": _native_codecs.MeshIoDType.UINT8,
+        "uint8": _native_codecs.MeshIoDType.UINT8,
+        "short": _native_codecs.MeshIoDType.INT16,
+        "int16": _native_codecs.MeshIoDType.INT16,
+        "ushort": _native_codecs.MeshIoDType.UINT16,
+        "uint16": _native_codecs.MeshIoDType.UINT16,
+        "int": _native_codecs.MeshIoDType.INT32,
+        "int32": _native_codecs.MeshIoDType.INT32,
+        "uint": _native_codecs.MeshIoDType.UINT32,
+        "uint32": _native_codecs.MeshIoDType.UINT32,
+        "float": _native_codecs.MeshIoDType.FLOAT32,
+        "float32": _native_codecs.MeshIoDType.FLOAT32,
+        "double": _native_codecs.MeshIoDType.FLOAT64,
+        "float64": _native_codecs.MeshIoDType.FLOAT64,
+    }
+)
+
+
+def _blocks_from_native_surface(
+    native: _native_codecs.NativeSurfaceIoResult, /
+) -> tuple[tuple[NativeCellBlock, ...], tuple[tuple[int, int], ...]]:
+    blocks: list[NativeCellBlock] = []
+    spans: list[tuple[int, int]] = []
+    for row in native.blocks:
+        kind = _SURF_CELL_KIND_NAMES[int(row["cell_kind"])]
+        width = int(row["width"])
+        count = int(row["cell_count"])
+        idx_off = int(row["index_offset"])
+        gstart = int(row["global_cell_start"])
+        mat = native.cell_indices[idx_off : idx_off + count * width].reshape(
+            (count, width)
+        )
+        blocks.append(NativeCellBlock(kind, mat.copy()))
+        spans.append((gstart, gstart + count))
+    return tuple(blocks), tuple(spans)
 
 
 _BINARY_STL_DTYPE = np.dtype(
@@ -159,11 +211,17 @@ def _decode_binary_stl(data: bytes, /) -> NativeMeshData:
     header = data[:80].split(b"\x00", 1)[0].decode("ascii", errors="replace").strip()
     tri_count = struct.unpack_from("<I", data, 80)[0]
     records = np.frombuffer(data, dtype=_BINARY_STL_DTYPE, count=tri_count, offset=84)
-    raw_verts = np.stack((records["v0"], records["v1"], records["v2"]), axis=1).reshape(
-        (tri_count * 3, 3)
-    )
-    points, triangles = _deduplicate_triangle_soup(raw_verts)
-    blocks = (NativeCellBlock("triangle", triangles),) if triangles.shape[0] else ()
+    raw_tris = np.stack((records["v0"], records["v1"], records["v2"]), axis=1)
+    native = _native_codecs.stl_deduplicate_f32(raw_tris)
+    if native is not None:
+        if native.error_kind is not _native_codecs.MeshIoErrorKind.NONE:
+            raise ValueError(native.error_message or "Malformed binary STL payload.")
+        blocks, _ = _blocks_from_native_surface(native)
+        points = native.points
+    else:
+        raw_verts = raw_tris.reshape((tri_count * 3, 3))
+        points, triangles = _deduplicate_triangle_soup(raw_verts)
+        blocks = (NativeCellBlock("triangle", triangles),) if triangles.shape[0] else ()
     info: dict[str, Any] = {"stl_binary": True}
     if header:
         info["header"] = header
@@ -171,6 +229,16 @@ def _decode_binary_stl(data: bytes, /) -> NativeMeshData:
 
 
 def _decode_ascii_stl(data: bytes, /) -> NativeMeshData:
+    native = _native_codecs.stl_decode_ascii(data)
+    if native is not None:
+        if native.error_kind is not _native_codecs.MeshIoErrorKind.NONE:
+            raise ValueError(native.error_message or "Malformed ASCII STL payload.")
+        blocks, _ = _blocks_from_native_surface(native)
+        info_native: dict[str, Any] = {"stl_binary": False}
+        if native.solid_name:
+            info_native["solid_name"] = native.solid_name
+        return NativeMeshData(points=native.points, cells=blocks, info=info_native)
+
     text = data.decode("utf-8", errors="strict")
     vertices: list[tuple[float, float, float]] = []
     solid_name = ""
@@ -248,8 +316,8 @@ def encode_stl_bytes(mesh: NativeMeshData, /, *, binary: bool = False) -> bytes:
         if tri_blocks
         else np.zeros((0, 3), dtype=np.int64)
     )
-    normals = _triangle_normals(points, triangles)
     if binary:
+        normals = _triangle_normals(points, triangles)
         header = b"phydrax native binary stl".ljust(80, b"\x00")[:80]
         count = struct.pack("<I", triangles.shape[0])
         records = np.zeros((triangles.shape[0],), dtype=_BINARY_STL_DTYPE)
@@ -260,6 +328,10 @@ def encode_stl_bytes(mesh: NativeMeshData, /, *, binary: bool = False) -> bytes:
             records["v1"] = pts32[triangles[:, 1]]
             records["v2"] = pts32[triangles[:, 2]]
         return header + count + records.tobytes()
+    native_ascii = _native_codecs.stl_encode_ascii(points, triangles)
+    if native_ascii is not None:
+        return native_ascii
+    normals = _triangle_normals(points, triangles)
     lines = ["solid phydrax"]
     pts64 = points.astype(np.float64, copy=False)
     for idx, tri in enumerate(triangles):
@@ -345,6 +417,24 @@ def _group_obj_cells(
 def decode_obj_bytes(data: bytes, /) -> NativeMeshData:
     """Decode Wavefront OBJ bytes into `NativeMeshData`."""
 
+    native = _native_codecs.obj_decode(data)
+    if native is not None:
+        if native.error_kind is not _native_codecs.MeshIoErrorKind.NONE:
+            raise ValueError(native.error_message or "Malformed Wavefront OBJ payload.")
+        blocks, _ = _blocks_from_native_surface(native)
+        n_blocks = len(blocks)
+        cell_sets_native: dict[str, tuple[np.ndarray, ...]] = {}
+        for grp_name, entries in native.groups:
+            per_block: list[list[int]] = [[] for _ in range(n_blocks)]
+            for b_idx, l_idx in entries.tolist():
+                per_block[b_idx].append(l_idx)
+            cell_sets_native[grp_name] = tuple(
+                np.asarray(items, dtype=np.int64) for items in per_block
+            )
+        return NativeMeshData(
+            points=native.points, cells=blocks, cell_sets=cell_sets_native
+        )
+
     text = data.decode("utf-8", errors="strict")
     vertices: list[tuple[float, float, float]] = []
     cells_raw: list[tuple[str, list[int], tuple[str, ...]]] = []
@@ -398,10 +488,52 @@ def encode_obj_bytes(mesh: NativeMeshData, /) -> bytes:
     """Encode `NativeMeshData` into Wavefront OBJ bytes."""
 
     points = _points_3d(mesh.points).astype(np.float64, copy=False)
+    group_lookup = _obj_group_lookup(mesh)
+    if _native_codecs.mesh_io_available("phx_mc_obj_encode"):
+        prefixes: list[int] = []
+        offsets: list[int] = [0]
+        verts_flat: list[int] = []
+        g_cell_idx: list[int] = []
+        g_lines: list[bytes] = []
+        cur_grp: tuple[str, ...] = ()
+        for block_idx, block in enumerate(mesh.cells):
+            if block.cell_type in ("triangle", "quad", "polygon"):
+                p_code = 0
+                rows = _extract_polygon_rows((block,))
+            elif block.cell_type == "line":
+                p_code = 1
+                rows = [[int(v) for v in row] for row in block.data]
+            elif block.cell_type == "vertex":
+                p_code = 2
+                rows = [[int(v) for v in row] for row in block.data]
+            else:
+                raise ValueError(
+                    f"Wavefront OBJ does not support cell type {block.cell_type!r}."
+                )
+            for cell_idx, row in enumerate(rows):
+                desired = tuple(group_lookup.get((block_idx, cell_idx), ()))
+                if desired != cur_grp:
+                    if desired:
+                        g_cell_idx.append(len(prefixes))
+                        g_lines.append(" ".join(desired).encode("utf-8"))
+                    cur_grp = desired
+                prefixes.append(p_code)
+                verts_flat.extend(row)
+                offsets.append(len(verts_flat))
+        native_obj = _native_codecs.obj_encode(
+            points,
+            np.asarray(prefixes, dtype=np.int32),
+            np.asarray(offsets, dtype=np.int64),
+            np.asarray(verts_flat, dtype=np.int64),
+            np.asarray(g_cell_idx, dtype=np.int64),
+            g_lines,
+        )
+        if native_obj is not None:
+            return native_obj
+
     lines = ["# phydrax native obj"]
     for x, y, z in points:
         lines.append(f"v {x:.17g} {y:.17g} {z:.17g}")
-    group_lookup = _obj_group_lookup(mesh)
     current_group: tuple[str, ...] = ()
     for block_idx, block in enumerate(mesh.cells):
         if block.cell_type in ("triangle", "quad", "polygon"):
@@ -437,6 +569,13 @@ def encode_obj_bytes(mesh: NativeMeshData, /) -> bytes:
 
 def decode_off_bytes(data: bytes, /) -> NativeMeshData:
     """Decode Geomview OFF bytes into `NativeMeshData`."""
+
+    native = _native_codecs.off_decode(data)
+    if native is not None:
+        if native.error_kind is not _native_codecs.MeshIoErrorKind.NONE:
+            raise ValueError(native.error_message or "Malformed Geomview OFF payload.")
+        blocks, _ = _blocks_from_native_surface(native)
+        return NativeMeshData(points=native.points, cells=blocks)
 
     lines = [
         line.split("#", 1)[0].strip()
@@ -493,6 +632,19 @@ def encode_off_bytes(mesh: NativeMeshData, /) -> bytes:
 
     points = _points_3d(mesh.points).astype(np.float64, copy=False)
     faces = _extract_polygon_rows(mesh.cells)
+    if _native_codecs.mesh_io_available("phx_mc_off_encode"):
+        f_offs = np.empty((len(faces) + 1,), dtype=np.int64)
+        f_offs[0] = 0
+        f_verts: list[int] = []
+        for idx, face in enumerate(faces):
+            f_verts.extend(face)
+            f_offs[idx + 1] = len(f_verts)
+        native_off = _native_codecs.off_encode(
+            points, f_offs, np.asarray(f_verts, dtype=np.int64)
+        )
+        if native_off is not None:
+            return native_off
+
     lines = ["OFF", f"{points.shape[0]} {len(faces)} 0"]
     for x, y, z in points:
         lines.append(f"{x:.17g} {y:.17g} {z:.17g}")
@@ -591,6 +743,69 @@ def _decode_ply_vertices_binary(
     return points, point_data, pos + nbytes
 
 
+def _try_decode_ply_faces_native(
+    data: bytes,
+    pos: int,
+    count: int,
+    props: Sequence[_PlyProperty],
+    *,
+    binary: bool,
+    big_endian: bool,
+) -> (
+    tuple[
+        tuple[NativeCellBlock, ...],
+        tuple[tuple[int, int], ...],
+        dict[str, np.ndarray],
+        int,
+    ]
+    | None
+):
+    prop_kinds: list[int] = []
+    prop_t1: list[int] = []
+    prop_t2: list[int] = []
+    scalar_props: list[tuple[str, np.dtype[Any]]] = []
+    target_list_prop = -1
+    for idx, (prop_name, kind, t1, t2) in enumerate(props):
+        io1 = _PLY_TO_IO_DTYPE.get(t1 or "")
+        if io1 is None:
+            return None
+        if kind == "list":
+            io2 = _PLY_TO_IO_DTYPE.get(t2 or "")
+            if io2 is None:
+                return None
+            prop_kinds.append(1)
+            prop_t1.append(int(io1))
+            prop_t2.append(int(io2))
+            if target_list_prop < 0 and prop_name in ("vertex_indices", "vertex_index"):
+                target_list_prop = idx
+        else:
+            prop_kinds.append(0)
+            prop_t1.append(int(io1))
+            prop_t2.append(0)
+            scalar_props.append((prop_name, _PLY_TO_NUMPY[t1 or "double"]))
+    decoded = _native_codecs.ply_decode_faces(
+        data,
+        pos,
+        binary=binary,
+        big_endian=big_endian,
+        face_count=count,
+        prop_kinds=prop_kinds,
+        prop_type1=prop_t1,
+        prop_type2=prop_t2,
+        target_list_prop=target_list_prop,
+    )
+    if decoded is None:
+        return None
+    native, next_pos = decoded
+    if native.error_kind is not _native_codecs.MeshIoErrorKind.NONE:
+        raise ValueError(native.error_message or "Malformed PLY face element.")
+    blocks, spans = _blocks_from_native_surface(native)
+    scalars_out: dict[str, np.ndarray] = {}
+    for col_i, (sname, dt) in enumerate(scalar_props):
+        scalars_out[sname] = native.scalars[col_i].astype(dt, copy=False)
+    return blocks, spans, scalars_out, next_pos
+
+
 def _decode_ply_binary_elements(
     data: bytes,
     pos: int,
@@ -602,6 +817,10 @@ def _decode_ply_binary_elements(
     point_data: dict[str, np.ndarray] = {}
     faces: list[list[int]] = []
     face_scalars: dict[str, list[Any]] = {}
+    native_face_blocks: list[NativeCellBlock] = []
+    native_face_spans: list[tuple[int, int]] = []
+    native_face_scalars: dict[str, list[np.ndarray]] = {}
+    use_native_faces = False
     edges: list[list[int]] = []
     for elem_name, count, props in elements:
         if elem_name == "vertex":
@@ -610,6 +829,23 @@ def _decode_ply_binary_elements(
             )
             continue
         if elem_name == "face":
+            native_res = _try_decode_ply_faces_native(
+                data,
+                pos,
+                count,
+                props,
+                binary=True,
+                big_endian=(endian == ">"),
+            )
+            if native_res is not None:
+                f_blocks, f_spans, f_scalars, pos = native_res
+                base = sum(b.data.shape[0] for b in native_face_blocks)
+                native_face_blocks.extend(f_blocks)
+                native_face_spans.extend((s + base, e + base) for s, e in f_spans)
+                for sname, sarr in f_scalars.items():
+                    native_face_scalars.setdefault(sname, []).append(sarr)
+                use_native_faces = True
+                continue
             for _ in range(count):
                 for prop_name, kind, t1, t2 in props:
                     if kind == "list":
@@ -643,12 +879,96 @@ def _decode_ply_binary_elements(
                         row_vals[prop_name] = int(val)
             if elem_name == "edge" and "vertex1" in row_vals and "vertex2" in row_vals:
                 edges.append([row_vals["vertex1"], row_vals["vertex2"]])
+    if use_native_faces and not faces:
+        blocks = list(native_face_blocks)
+        cell_data: dict[str, tuple[np.ndarray, ...]] = {}
+        if edges:
+            blocks.append(NativeCellBlock("line", np.asarray(edges, dtype=np.int64)))
+        if native_face_scalars and not edges:
+            for name, parts in native_face_scalars.items():
+                full = np.concatenate(parts) if len(parts) > 1 else parts[0]
+                cell_data[name] = tuple(
+                    full[start:stop] for start, stop in native_face_spans
+                )
+        return NativeMeshData(
+            points=points,
+            cells=tuple(blocks),
+            point_data=point_data,
+            cell_data=cell_data,
+        )
     return _assemble_ply_mesh(points, point_data, faces, face_scalars, edges, elements)
+
+
+def _decode_ply_ascii_native(
+    data: bytes, pos: int, elements: Sequence[_PlyElementSpec], /
+) -> NativeMeshData | None:
+    if not all(elem_name in ("vertex", "face") for elem_name, _, _ in elements):
+        return None
+    if not _native_codecs.mesh_io_available("phx_mc_ply_decode_ascii_vertices"):
+        return None
+    points = np.zeros((0, 3), dtype=np.float64)
+    point_data: dict[str, np.ndarray] = {}
+    face_blocks: list[NativeCellBlock] = []
+    face_spans: list[tuple[int, int]] = []
+    face_scalars: dict[str, list[np.ndarray]] = {}
+    cursor = pos
+    for elem_name, count, props in elements:
+        if elem_name == "vertex":
+            if any(kind != "scalar" for _, kind, _, _ in props):
+                return None
+            decoded_v = _native_codecs.ply_decode_ascii_vertices(
+                data, cursor, count, len(props)
+            )
+            if decoded_v is None:
+                return None
+            table, cursor = decoded_v
+            prop_pos = {name: i for i, (name, _, _, _) in enumerate(props)}
+            coord_names = [n for n in ("x", "y", "z") if n in prop_pos]
+            coord_dtypes = [
+                _PLY_TO_NUMPY[stype or "double"]
+                for name, _, stype, _ in props
+                if name in coord_names
+            ]
+            coord_dtype = np.result_type(*coord_dtypes)
+            points = np.column_stack(
+                [table[:, prop_pos[n]].astype(coord_dtype) for n in coord_names]
+            )
+            for col_i, (name, _, stype, _) in enumerate(props):
+                if name not in coord_names:
+                    point_data[name] = table[:, col_i].astype(
+                        _PLY_TO_NUMPY[stype or "double"]
+                    )
+        else:
+            native_f = _try_decode_ply_faces_native(
+                data, cursor, count, props, binary=False, big_endian=False
+            )
+            if native_f is None:
+                return None
+            f_blocks, f_spans, f_scalars, cursor = native_f
+            base = sum(b.data.shape[0] for b in face_blocks)
+            face_blocks.extend(f_blocks)
+            face_spans.extend((s + base, e + base) for s, e in f_spans)
+            for sname, sarr in f_scalars.items():
+                face_scalars.setdefault(sname, []).append(sarr)
+    cell_data: dict[str, tuple[np.ndarray, ...]] = {}
+    for name, parts in face_scalars.items():
+        full = np.concatenate(parts) if len(parts) > 1 else parts[0]
+        cell_data[name] = tuple(full[start:stop] for start, stop in face_spans)
+    return NativeMeshData(
+        points=points,
+        cells=tuple(face_blocks),
+        point_data=point_data,
+        cell_data=cell_data,
+    )
 
 
 def _decode_ply_ascii_elements(
     data: bytes, pos: int, elements: Sequence[_PlyElementSpec], /
 ) -> NativeMeshData:
+    native_mesh = _decode_ply_ascii_native(data, pos, elements)
+    if native_mesh is not None:
+        return native_mesh
+
     lines = [
         line.strip()
         for line in data[pos:].decode("utf-8", errors="strict").splitlines()

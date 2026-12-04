@@ -1433,6 +1433,23 @@ never imports or registers a runtime plugin. Host/device placement, transpose su
 complex support, and JIT support remain explicit, so an unavailable provider cannot
 silently change the selected algorithm.
 
+When the optional `phydrax[compute]` companion (`phydrax-compute`) is installed,
+host sparse symbolic and numeric kernels accelerate transparently while preserving
+the same deterministic tie-breaking, budgets, and status contracts:
+
+- symmetric graph orderings (AMD, RCM, nested dissection, and COLAMD / `analyze_sparse_lu` column counts);
+- supernodal Cholesky symbolic analysis, multifrontal numeric factorization, and triangular solves (invoking SciPy's LP64 BLAS/LAPACK capsules at runtime);
+- incomplete factorizations (ILU(k), IC(k), ILUT) and level-scheduled sparse triangular solves (SpTRSV).
+
+On NVIDIA CUDA 13 hosts with the `cusparse_precond` companion component
+(`PHYDRAX_CUDA_CUSPARSE_PRECOND_LIBRARY` for development builds), canonical sorted
+32-bit CSR (`int32`) `float32`/`float64`/`complex64`/`complex128` operators with
+zero fill (`fill_level=0`, `drop_tolerance=0.0`, no pivot replacement or shift)
+admit cuSPARSE ILU(0), IC(0), and triangular solves with bounded, rebuildable
+native memo tokens. A batch of matrices has independent pivots, solutions and
+statuses. Multiple right-hand sides for one factor reuse that factor and run
+in bounded SpSM tiles; a single right-hand side uses SpSV.
+
 ### Composable corrections, polynomials, and field splits
 
 `SubspaceCorrectionTerm` couples a restriction, prolongation, and typed local
@@ -1657,7 +1674,11 @@ products. `MultigridSetupDiagnostics` reports
 level dimensions, known nonzero counts, grid/operator complexity, prepared
 bytes, peak setup workspace, construction mode, transfer identities, retained
 aggregate assignments, spectral-radius estimates, the builder-dependency
-fingerprint, and every reuse decision.
+fingerprint, and every reuse decision. When `phydrax[compute]` is installed,
+host AMG setup accelerates strength-of-connection graphs, pairwise and
+Vaněk–Mandel–Brezina aggregation, tentative prolongator construction, Arnoldi
+spectral-radius estimation, and symbolic/numeric Galerkin `R A P` assembly
+without altering hierarchy identities or V-cycle semantics.
 
 A solve plan costs a builder through `plan_setup`, which returns a
 `PlannedPreconditionerSetup` carried by the `PreconditionerPlan`; preparation

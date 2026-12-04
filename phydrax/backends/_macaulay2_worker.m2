@@ -215,11 +215,11 @@ univariateResultant := (f, g, x) -> (
         size := df + dg;
         entries := table(size, size, (row, column) -> (
             if column < dg then (
-                coefficientDegreeF := row - column;
+                coefficientDegreeF := df - (row - column);
                 if coefficientDegreeF < 0 or coefficientDegreeF > df then
                     0_R else coefficient(x^coefficientDegreeF, f))
             else (
-                coefficientDegreeG := row - (column - dg);
+                coefficientDegreeG := dg - (row - (column - dg));
                 if coefficientDegreeG < 0 or coefficientDegreeG > dg then
                     0_R else coefficient(x^coefficientDegreeG, g))));
         det matrix entries));

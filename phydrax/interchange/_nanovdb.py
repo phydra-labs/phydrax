@@ -18,6 +18,7 @@ import numpy as np
 from jax.typing import ArrayLike
 
 from .._fingerprint import array_tree_fingerprint, canonical_fingerprint
+from .._meshcore import _codecs as _native_codecs
 from .._publication import PublicationMode, PublicationReceipt, publish_bytes
 from .._strict import StrictModule
 from .._trainable import NonTrainableState
@@ -1473,6 +1474,45 @@ def encode_nanovdb_bytes(
     spec = _resolve_grid_spec(
         source, policy_, name=name, values=values, background_value=background_value
     )
+    match spec.grid_type:
+        case "float32":
+            native_gtype = _native_codecs.NanoVdbGridType.FLOAT32
+        case "float64":
+            native_gtype = _native_codecs.NanoVdbGridType.FLOAT64
+        case "vec3f":
+            native_gtype = _native_codecs.NanoVdbGridType.VEC3F
+        case _ as unreachable:
+            assert_never(unreachable)
+    match policy_.checksum_mode:
+        case "none":
+            native_crc = _native_codecs.NanoVdbChecksumMode.NONE
+        case "partial":
+            native_crc = _native_codecs.NanoVdbChecksumMode.PARTIAL
+        case "full":
+            native_crc = _native_codecs.NanoVdbChecksumMode.FULL
+        case _ as unreachable_crc:
+            assert_never(unreachable_crc)
+    bg_raw = spec.background_value
+    bg_tuple = (
+        (float(bg_raw[0]), float(bg_raw[1]), float(bg_raw[2]))
+        if len(bg_raw) == 3
+        else (float(bg_raw[0]), 0.0, 0.0)
+    )
+    native_payload = _native_codecs.nanovdb_encode(
+        name=spec.name,
+        grid_type=native_gtype,
+        grid_class=_grid_class_code(spec.grid_class),
+        checksum_mode=native_crc,
+        voxel_size=spec.voxel_size,
+        origin=spec.origin,
+        background=bg_tuple,
+        coords_i32=spec.active_coordinates,
+        values_raw=spec.active_values,
+        max_bytes=policy_.maximum_bytes,
+    )
+    if native_payload is not None:
+        return native_payload
+
     grid_bytes, idx_min, idx_max, w_min, w_max, node_counts = _encode_single_grid_buffer(
         spec, policy_.checksum_mode
     )
@@ -1593,6 +1633,33 @@ def decode_nanovdb_header(data: bytes, /) -> NanoVDBHeaderInfo:
     if not isinstance(data, (bytes, bytearray, memoryview)):
         raise TypeError("data must be a bytes-like object.")
     buf = bytes(data)
+    native = _native_codecs.nanovdb_decode_header(buf)
+    if native is not None:
+        return NanoVDBHeaderInfo(
+            magic=native.magic,
+            version=(native.version_major, native.version_minor, native.version_patch),
+            grid_count=native.grid_count,
+            codec=native.codec,
+            grid_name=native.name,
+            grid_type=_grid_type_from_code(native.grid_type),
+            grid_class=_grid_class_from_code(native.grid_class),
+            grid_size=native.grid_size,
+            file_size=native.file_size,
+            voxel_count=native.voxel_count,
+            leaf_count=native.leaf_count,
+            lower_count=native.lower_count,
+            upper_count=native.upper_count,
+            root_tile_count=native.root_tile_count,
+            voxel_size=native.voxel_size,
+            origin=native.origin,
+            index_bbox_min=native.index_bbox_min,
+            index_bbox_max=native.index_bbox_max,
+            world_bbox_min=native.world_bbox_min,
+            world_bbox_max=native.world_bbox_max,
+            checksum=native.checksum,
+            checksum_valid=native.checksum_valid,
+            grid_buffer_offset=native.grid_buffer_offset,
+        )
     min_prefix = NANOVDB_FILE_HEADER_SIZE + NANOVDB_FILE_METADATA_SIZE
     if len(buf) < min_prefix:
         raise ValueError("Truncated NanoVDB file header.")
@@ -1701,6 +1768,19 @@ def sample_nanovdb_voxel(
     """Traverse the binary 5-4-3 NanoVDB tree to read ``(is_active, value)`` at ``ijk``."""
     info = decode_nanovdb_header(data)
     x, y, z = int(ijk[0]), int(ijk[1]), int(ijk[2])
+    native_sample = _native_codecs.nanovdb_sample_voxels(
+        data, np.asarray([[x, y, z]], dtype=np.int32)
+    )
+    if native_sample is not None:
+        active_arr, vals_arr = native_sample
+        is_active = bool(active_arr[0])
+        if info.grid_type == "vec3f":
+            return is_active, (
+                float(vals_arr[0, 0]),
+                float(vals_arr[0, 1]),
+                float(vals_arr[0, 2]),
+            )
+        return is_active, float(vals_arr[0, 0])
     g_type = info.grid_type
     np_dtype, channels, root_hdr_bytes, internal_stats_bytes, leaf_stats_bytes = (
         _value_layout(g_type)

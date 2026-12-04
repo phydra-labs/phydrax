@@ -9,15 +9,21 @@ from collections.abc import Sequence
 from math import prod
 from numbers import Integral
 from time import perf_counter
-from typing import Literal
+from typing import assert_never, Literal
 
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jax import Array
 from jax.core import Tracer
 from jax.typing import ArrayLike
 
+from .._compute._contraction import (
+    contraction_compute_available,
+    tn_hypergraph_path,
+)
+from .._compute._runtime import ComputeStatus
 from .._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from .._precision import (
     precision_itemsize,
@@ -28,7 +34,8 @@ from .._strict import StrictModule
 from .._trainable import NonTrainableState
 from .._validation import finite_real_scalar, positive_finite_float, positive_integer
 from ..ein import contract, contract_path_shapes, get_symbol
-from ..typing import checked
+from ..ein._contract import _ssa_to_linear
+from ..typing import checked, parse
 from ._contraction_provider import (
     ContractionExecutionPolicy,
     ContractionExecutor,
@@ -44,6 +51,9 @@ from ._schedule import (
     ReverseScheduleEvidence,
 )
 from ._topology import ContractionLeg, ContractionOperand, ContractionStructure
+
+
+type ContractionOptimizer = Literal["greedy", "optimal", "hypergraph"]
 
 
 class ContractionResourcePolicy(StrictModule):
@@ -223,21 +233,73 @@ class ContractionPlanCache(NonTrainableState):
         return len(self._plans)
 
 
+def _hypergraph_contract_path(
+    structure: ContractionStructure,
+    equation: str,
+    shapes: tuple[tuple[int, ...], ...],
+    timeout: float,
+    /,
+) -> tuple[tuple[int, ...], ...]:
+    deadline = perf_counter() + timeout
+    if perf_counter() > deadline:
+        raise TimeoutError("Contraction planning exceeded maximum_planning_seconds.")
+    count = len(shapes)
+    if count < 3:
+        return (tuple(range(count)),)
+    if contraction_compute_available():
+        label_to_idx = {label: index for index, label in enumerate(structure.labels)}
+        int64_max = int(np.iinfo(np.int64).max)
+        if all(dim <= int64_max for dim in structure.dimensions):
+            sizes = np.asarray(structure.dimensions, dtype=np.int64)
+            offsets = np.empty((count + 1,), dtype=np.int64)
+            offsets[0] = 0
+            flat: list[int] = []
+            for idx, operand in enumerate(structure.operands):
+                flat.extend(label_to_idx[leg.label] for leg in operand.legs)
+                offsets[idx + 1] = len(flat)
+            in_labels = np.asarray(flat, dtype=np.int32)
+            out_labels = np.asarray(
+                [label_to_idx[label] for label in structure.outputs], dtype=np.int32
+            )
+            rem = deadline - perf_counter()
+            if rem <= 0.0:
+                raise TimeoutError(
+                    "Contraction planning exceeded maximum_planning_seconds."
+                )
+            status, ssa_l, ssa_r, _, _ = tn_hypergraph_path(
+                count,
+                sizes,
+                offsets,
+                in_labels,
+                out_labels,
+                timeout_seconds=rem,
+            )
+            if status is ComputeStatus.TIMEOUT:
+                raise TimeoutError(
+                    "Contraction planning exceeded maximum_planning_seconds."
+                )
+            ssa_pairs = [
+                (int(left), int(right))
+                for left, right in zip(ssa_l.tolist(), ssa_r.tolist(), strict=True)
+            ]
+            return _ssa_to_linear(ssa_pairs, count, deadline=deadline)
+    path, _ = contract_path_shapes(equation, shapes, optimize="greedy", deadline=deadline)
+    return path
+
+
 def _bounded_contract_path(
     equation: str,
     shapes: tuple[tuple[int, ...], ...],
-    optimizer: str,
+    optimizer: Literal["greedy", "optimal"],
     timeout: float,
     /,
 ) -> tuple[tuple[int, ...], ...]:
     deadline = perf_counter() + timeout
     match optimizer:
-        case "greedy":
-            mode: Literal["greedy", "optimal"] = "greedy"
-        case "optimal":
-            mode = "optimal"
+        case "greedy" | "optimal":
+            mode: Literal["greedy", "optimal"] = optimizer
         case _:
-            raise ValueError("optimizer must be 'greedy' or 'optimal'.")
+            assert_never(optimizer)
     path, _ = contract_path_shapes(equation, shapes, optimize=mode, deadline=deadline)
     return path
 
@@ -310,9 +372,11 @@ def plan_contraction(
         )
     if path_planner is not None and not isinstance(path_planner, ContractionPathPlanner):
         raise TypeError("path_planner must be ContractionPathPlanner or None.")
-    optimizer_ = "greedy" if optimizer is None else optimizer
-    if optimizer_ not in ("greedy", "optimal"):
-        raise ValueError("optimizer must be 'greedy' or 'optimal'.")
+    optimizer_: ContractionOptimizer = parse(
+        "greedy" if optimizer is None else optimizer,
+        ContractionOptimizer,
+        "optimizer",
+    )
     imported_path = None if path is None else tuple(tuple(step) for step in path)
     path_identity = canonical_fingerprint(
         {
@@ -350,11 +414,16 @@ def plan_contraction(
         raise MemoryError("Contraction operands exceed maximum_operand_elements.")
     if output_elements > resources_.maximum_output_elements:
         raise MemoryError("Contraction output exceeds maximum_output_elements.")
-    search_bound = (
-        planner_search_state_bound(len(shapes), optimizer_)
-        if imported_path is None and path_planner is None
-        else 0
-    )
+    if imported_path is None and path_planner is None:
+        match optimizer_:
+            case "hypergraph":
+                search_bound = 0 if len(shapes) <= 2 else 32 * len(shapes)
+            case "greedy" | "optimal":
+                search_bound = planner_search_state_bound(len(shapes), optimizer_)
+            case _:
+                assert_never(optimizer_)
+    else:
+        search_bound = 0
     if search_bound > planner_.maximum_search_states:
         raise RuntimeError(
             "Contraction planner search exceeds maximum_search_states before planning."
@@ -374,12 +443,23 @@ def plan_contraction(
             {"request": path_planner.planner_id, "build": build}
         )
     else:
-        path_ = _bounded_contract_path(
-            equation,
-            shapes,
-            optimizer_,
-            planner_.maximum_planning_seconds,
-        )
+        match optimizer_:
+            case "hypergraph":
+                path_ = _hypergraph_contract_path(
+                    structure,
+                    equation,
+                    shapes,
+                    planner_.maximum_planning_seconds,
+                )
+            case "greedy" | "optimal":
+                path_ = _bounded_contract_path(
+                    equation,
+                    shapes,
+                    optimizer_,
+                    planner_.maximum_planning_seconds,
+                )
+            case _:
+                assert_never(optimizer_)
         source = optimizer_
         provenance = canonical_fingerprint(
             {"native_optimizer": optimizer_, "planner": planner_.policy_id}

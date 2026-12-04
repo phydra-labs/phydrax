@@ -269,16 +269,22 @@ def _stable_ids(value: ArrayLike | None, count: int, name: str, /) -> np.ndarray
 
 
 def _vertex_links_valid(faces: np.ndarray, vertex_count: int, /) -> bool:
-    for vertex in range(vertex_count):
-        incident = faces[np.any(faces == vertex, axis=1)]
-        link_edges: list[tuple[int, int]] = []
-        for face in incident.tolist():
-            opposite = [int(item) for item in face if int(item) != vertex]
-            if len(opposite) != 2:
-                return False
-            link_edges.append((opposite[0], opposite[1]))
+    vertex_faces: list[list[tuple[int, int]]] = [[] for _ in range(vertex_count)]
+    for face in faces.tolist():
+        if len(face) != 3:
+            return False
+        a, b, c = face
+        if a == b or b == c or c == a:
+            return False
+        if 0 <= a < vertex_count:
+            vertex_faces[a].append((b, c))
+        if 0 <= b < vertex_count:
+            vertex_faces[b].append((a, c))
+        if 0 <= c < vertex_count:
+            vertex_faces[c].append((a, b))
+    for link_edges in vertex_faces:
         link_vertices = {item for edge in link_edges for item in edge}
-        adjacency = {item: [] for item in link_vertices}
+        adjacency: dict[int, list[int]] = {item: [] for item in link_vertices}
         for first, second in link_edges:
             adjacency[first].append(second)
             adjacency[second].append(first)

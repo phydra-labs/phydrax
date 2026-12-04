@@ -18,7 +18,7 @@
 | `execution` | order flow, impact, optimal transient & partial-info control, Bayesian/Greek-tensor market making, CRB crowding games, causal impact, signature policies |
 | `arbitrage` | static-arbitrage diagnostics, multi-marginal MOT/MSB, Lasserre Moment–SOS bounds, Hodge-flow graph arbitrage |
 | `deployment` | static-ABI StableHLO/IREE/TensorRT parity-certified export and latency-budgeted multi-stage pipelines |
-| `qualification` | exact support tuples, evidence matrices, campaigns, DP reusable holdout, archives |
+| `qualification` | exact support tuples, evidence matrices, campaigns, research holdout accounting, archives |
 | `interchange` | deterministic records/tables and the explicit FpML subset |
 
 The package does not provide a universal `price()` function. Select a route whose input and output contracts match the mathematical claim being made.

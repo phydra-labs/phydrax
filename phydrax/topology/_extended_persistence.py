@@ -13,6 +13,7 @@ import numpy as np
 from jax import Array
 from jax.typing import ArrayLike
 
+from .._compute._tda import tda_compute_available, tda_fp_matmul, tda_fp_rank
 from .._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from .._strict import StrictModule
 from .._trainable import NonTrainableState
@@ -187,9 +188,15 @@ def _inclusion(source: CellSubcomplex, target: CellSubcomplex, /) -> CellularCha
 
 
 def _modular_rank(matrix: np.ndarray, field: PrimeField, /) -> int:
-    values = np.asarray(matrix, dtype=object) % field.modulus
-    if values.ndim != 2:
+    arr = np.asarray(matrix)
+    if arr.ndim != 2:
         raise ValueError("Persistence-module map must be a matrix.")
+    if tda_compute_available():
+        rank, _, _ = tda_fp_rank(
+            np.asarray(arr, dtype=np.int64), field.modulus, return_rref=False
+        )
+        return rank
+    values = np.asarray(arr, dtype=object) % field.modulus
     row = 0
     for column in range(values.shape[1]):
         pivot = next(
@@ -225,12 +232,20 @@ def _intervals(
 ) -> list[tuple[int, int]]:
     node_count = len(dimensions)
     ranks = np.zeros((node_count, node_count), dtype=np.int32)
+    use_native = tda_compute_available()
     for start in range(node_count):
         ranks[start, start] = dimensions[start]
         product = np.eye(dimensions[start], dtype=np.int64)
         for end in range(start + 1, node_count):
-            product = np.asarray(maps[end - 1], dtype=object) @ product
-            product = np.asarray(product, dtype=object) % field.modulus
+            if use_native:
+                product = tda_fp_matmul(
+                    np.asarray(maps[end - 1], dtype=np.int64),
+                    product,
+                    field.modulus,
+                )
+            else:
+                product = np.asarray(maps[end - 1], dtype=object) @ product
+                product = np.asarray(product, dtype=object) % field.modulus
             ranks[start, end] = _modular_rank(product, field)
     output = []
     for birth in range(node_count):

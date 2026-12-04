@@ -24,6 +24,10 @@ from jax.typing import ArrayLike
 
 import phydrax.ein as ein
 
+from ..._compute._integral import (
+    h2_extended_sparse_assemble,
+    integral_compute_available,
+)
 from ..._fingerprint import (
     array_bytes_digest,
     array_tree_fingerprint,
@@ -312,38 +316,77 @@ def _active_far_clusters(
     return tuple(sorted(active))
 
 
+@dataclass(slots=True)
+class _COOAccumulator:
+    rows: list[np.ndarray]
+    cols: list[np.ndarray]
+    vals: list[np.ndarray]
+
+
 def _add_dense_block(
-    entries: dict[tuple[int, int], float | complex],
-    row_indices: list[int],
-    col_indices: list[int],
+    accumulator: _COOAccumulator,
+    row_indices: np.ndarray,
+    col_indices: np.ndarray,
     block: np.ndarray,
     drop_tol: float,
     /,
 ) -> None:
-    is_complex = bool(np.issubdtype(block.dtype, np.complexfloating))
-    rows, cols = block.shape
-    for i in range(rows):
-        r_idx = row_indices[i]
-        for j in range(cols):
-            raw = block[i, j]
-            val: float | complex = complex(raw) if is_complex else float(raw)
-            if val == 0 or (
-                drop_tol > 0.0 and abs(val) < drop_tol and r_idx != col_indices[j]
-            ):
-                continue
-            key = (r_idx, col_indices[j])
-            entries[key] = entries.get(key, 0.0) + val
+    keep = block != 0
+    if drop_tol > 0.0:
+        is_diag = row_indices[:, None] == col_indices[None, :]
+        keep = keep & (~(np.abs(block) < drop_tol) | is_diag)
+    nz_i, nz_j = np.nonzero(keep)
+    if nz_i.size == 0:
+        return
+    accumulator.rows.append(row_indices[nz_i])
+    accumulator.cols.append(col_indices[nz_j])
+    accumulator.vals.append(block[nz_i, nz_j])
+
+
+def _finalize_coo_entries(
+    accumulator: _COOAccumulator,
+    extended_size: int,
+    dtype: np.dtype,
+    /,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    if not accumulator.rows:
+        return (
+            np.empty((0,), dtype=np.int32),
+            np.empty((0,), dtype=np.int32),
+            np.empty((0,), dtype=dtype),
+        )
+    all_rows = np.concatenate(accumulator.rows)
+    all_cols = np.concatenate(accumulator.cols)
+    all_vals = np.concatenate(accumulator.vals)
+    linear_keys = all_rows.astype(np.int64) * extended_size + all_cols.astype(np.int64)
+    order = np.argsort(linear_keys, kind="stable")
+    sorted_keys = linear_keys[order]
+    sorted_rows = all_rows[order]
+    sorted_cols = all_cols[order]
+    sorted_vals = all_vals[order]
+    is_new = np.empty(sorted_keys.size, dtype=np.bool_)
+    is_new[0] = True
+    is_new[1:] = sorted_keys[1:] != sorted_keys[:-1]
+    starts = np.flatnonzero(is_new)
+    rows_np = sorted_rows[starts]
+    cols_np = sorted_cols[starts]
+    if starts.size == sorted_keys.size:
+        vals_np = sorted_vals
+    else:
+        vals_np = np.add.reduceat(sorted_vals, starts)
+    return rows_np, cols_np, vals_np
 
 
 def _populate_extended_near_and_transfers(
-    entries: dict[tuple[int, int], float | complex],
+    accumulator: _COOAccumulator,
     tree: ChebyshevClusterTreeData,
     basis: _OrthogonalNestedBasis,
     near_map: dict[tuple[int, int], Array],
-    leaf_dof_map: dict[int, list[int]],
+    leaf_dof_map: dict[int, np.ndarray],
     active_clusters: tuple[int, ...],
     m_offset: dict[int, int],
     l_offset: dict[int, int],
+    extended_size: int,
     channels: int,
     total_shift: float | complex,
     entry_drop_tol: float,
@@ -353,15 +396,21 @@ def _populate_extended_near_and_transfers(
     n_dof = tree.point_count * channels
     for (t_id, s_id), block_arr in near_map.items():
         _add_dense_block(
-            entries,
+            accumulator,
             leaf_dof_map[t_id],
             leaf_dof_map[s_id],
             np.asarray(block_arr, dtype=dtype),
             entry_drop_tol,
         )
-    for idx in range(n_dof):
-        key = (idx, idx)
-        entries[key] = entries.get(key, 0.0) + total_shift
+    diag_idx = np.arange(n_dof, dtype=np.int32)
+    accumulator.rows.append(diag_idx)
+    accumulator.cols.append(diag_idx)
+    accumulator.vals.append(np.full((n_dof,), total_shift, dtype=dtype))
+    if extended_size > n_dof:
+        aux_idx = np.arange(n_dof, extended_size, dtype=np.int32)
+        accumulator.rows.append(aux_idx)
+        accumulator.cols.append(aux_idx)
+        accumulator.vals.append(np.ones((aux_idx.size,), dtype=dtype))
 
     active_set = frozenset(active_clusters)
     eye_ch = np.eye(channels, dtype=np.float64)
@@ -369,18 +418,19 @@ def _populate_extended_near_and_transfers(
         r_c = basis.cluster_ranks[cid] * channels
         m_start = m_offset[cid]
         l_start = l_offset[cid]
-        for k in range(r_c):
-            entries[(m_start + k, m_start + k)] = 1.0
-            entries[(l_start + k, l_start + k)] = 1.0
         if not tree.cluster_children_static[cid]:
             q_lift = np.kron(basis.leaf_q[cid], eye_ch).astype(dtype)
             dofs = leaf_dof_map[cid]
             _add_dense_block(
-                entries, dofs, list(range(l_start, l_start + r_c)), q_lift, entry_drop_tol
+                accumulator,
+                dofs,
+                np.arange(l_start, l_start + r_c, dtype=np.int32),
+                q_lift,
+                entry_drop_tol,
             )
             _add_dense_block(
-                entries,
-                list(range(m_start, m_start + r_c)),
+                accumulator,
+                np.arange(m_start, m_start + r_c, dtype=np.int32),
                 dofs,
                 -q_lift.T,
                 entry_drop_tol,
@@ -389,16 +439,16 @@ def _populate_extended_near_and_transfers(
         if parent >= 0 and parent in active_set:
             t_lift = np.kron(basis.child_t[cid], eye_ch).astype(dtype)
             r_p = basis.cluster_ranks[parent] * channels
-            m_c = list(range(m_start, m_start + r_c))
-            l_c = list(range(l_start, l_start + r_c))
-            m_p = list(range(m_offset[parent], m_offset[parent] + r_p))
-            l_p = list(range(l_offset[parent], l_offset[parent] + r_p))
-            _add_dense_block(entries, m_p, m_c, -t_lift.T, entry_drop_tol)
-            _add_dense_block(entries, l_c, l_p, -t_lift, entry_drop_tol)
+            m_c = np.arange(m_start, m_start + r_c, dtype=np.int32)
+            l_c = np.arange(l_start, l_start + r_c, dtype=np.int32)
+            m_p = np.arange(m_offset[parent], m_offset[parent] + r_p, dtype=np.int32)
+            l_p = np.arange(l_offset[parent], l_offset[parent] + r_p, dtype=np.int32)
+            _add_dense_block(accumulator, m_p, m_c, -t_lift.T, entry_drop_tol)
+            _add_dense_block(accumulator, l_c, l_p, -t_lift, entry_drop_tol)
 
 
 def _populate_extended_m2l(
-    entries: dict[tuple[int, int], float | complex],
+    accumulator: _COOAccumulator,
     basis: _OrthogonalNestedBasis,
     m2l_map: dict[tuple[int, int], Array],
     m_offset: dict[int, int],
@@ -417,9 +467,151 @@ def _populate_extended_m2l(
         c_mat = np.asarray(c_orth, dtype=dtype).reshape(
             (r_t.shape[0] * channels, r_s.shape[0] * channels)
         )
-        l_rows = list(range(l_offset[t_id], l_offset[t_id] + c_mat.shape[0]))
-        m_cols = list(range(m_offset[s_id], m_offset[s_id] + c_mat.shape[1]))
-        _add_dense_block(entries, l_rows, m_cols, -c_mat, entry_drop_tol)
+        l_rows = np.arange(
+            l_offset[t_id], l_offset[t_id] + c_mat.shape[0], dtype=np.int32
+        )
+        m_cols = np.arange(
+            m_offset[s_id], m_offset[s_id] + c_mat.shape[1], dtype=np.int32
+        )
+        _add_dense_block(accumulator, l_rows, m_cols, -c_mat, entry_drop_tol)
+
+
+def _pack_offsets_and_flat(
+    chunks: list[np.ndarray],
+    dtype: np.dtype,
+    /,
+) -> tuple[np.ndarray, np.ndarray]:
+    offsets = np.empty((len(chunks) + 1,), dtype=np.int64)
+    offsets[0] = 0
+    if not chunks:
+        return offsets, np.empty((0,), dtype=dtype)
+    flat_chunks = [np.ascontiguousarray(chunk, dtype=dtype).ravel() for chunk in chunks]
+    cursor = 0
+    for idx, chunk in enumerate(flat_chunks):
+        cursor += chunk.size
+        offsets[idx + 1] = cursor
+    return offsets, np.concatenate(flat_chunks)
+
+
+def _assemble_extended_sparse_map_native(
+    tree: ChebyshevClusterTreeData,
+    basis: _OrthogonalNestedBasis,
+    near_map: dict[tuple[int, int], Array],
+    m2l_map: dict[tuple[int, int], Array],
+    leaf_dof_map: dict[int, np.ndarray],
+    active_clusters: tuple[int, ...],
+    m_offset: dict[int, int],
+    l_offset: dict[int, int],
+    extended_size: int,
+    channels: int,
+    total_shift: float | complex,
+    entry_drop_tolerance: float,
+    np_dtype: np.dtype,
+    /,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    is_complex = bool(np.issubdtype(np_dtype, np.complexfloating))
+    n_dof = tree.point_count * channels
+    near_r_list = [leaf_dof_map[t_id] for t_id, _s_id in near_map]
+    near_c_list = [leaf_dof_map[s_id] for _t_id, s_id in near_map]
+    near_v_list = [np.asarray(block, dtype=np_dtype) for block in near_map.values()]
+    near_r_off, near_r = _pack_offsets_and_flat(near_r_list, np.dtype(np.int32))
+    near_c_off, near_c = _pack_offsets_and_flat(near_c_list, np.dtype(np.int32))
+    near_v_off, near_v = _pack_offsets_and_flat(near_v_list, np_dtype)
+
+    active_set = frozenset(active_clusters)
+    leaf_dof_list: list[np.ndarray] = []
+    leaf_l_starts: list[int] = []
+    leaf_m_starts: list[int] = []
+    leaf_ranks: list[int] = []
+    leaf_q_list: list[np.ndarray] = []
+    tr_mc: list[int] = []
+    tr_lc: list[int] = []
+    tr_mp: list[int] = []
+    tr_lp: list[int] = []
+    tr_rc: list[int] = []
+    tr_rp: list[int] = []
+    tr_t_list: list[np.ndarray] = []
+    for cid in active_clusters:
+        if not tree.cluster_children_static[cid]:
+            leaf_dof_list.append(leaf_dof_map[cid])
+            leaf_l_starts.append(l_offset[cid])
+            leaf_m_starts.append(m_offset[cid])
+            leaf_ranks.append(basis.cluster_ranks[cid])
+            leaf_q_list.append(basis.leaf_q[cid])
+        parent = tree.cluster_parents_static[cid]
+        if parent >= 0 and parent in active_set:
+            tr_mc.append(m_offset[cid])
+            tr_lc.append(l_offset[cid])
+            tr_mp.append(m_offset[parent])
+            tr_lp.append(l_offset[parent])
+            tr_rc.append(basis.cluster_ranks[cid])
+            tr_rp.append(basis.cluster_ranks[parent])
+            tr_t_list.append(basis.child_t[cid])
+
+    leaf_dof_off, leaf_dofs = _pack_offsets_and_flat(leaf_dof_list, np.dtype(np.int32))
+    leaf_q_off, leaf_q = _pack_offsets_and_flat(leaf_q_list, np.dtype(np.float64))
+    tr_t_off, tr_t = _pack_offsets_and_flat(tr_t_list, np.dtype(np.float64))
+
+    m2l_l: list[int] = []
+    m2l_m: list[int] = []
+    m2l_rt_r: list[int] = []
+    m2l_rs_r: list[int] = []
+    m2l_rt_list: list[np.ndarray] = []
+    m2l_rs_list: list[np.ndarray] = []
+    m2l_c_list: list[np.ndarray] = []
+    for (t_id, s_id), c_arr in m2l_map.items():
+        m2l_l.append(l_offset[t_id])
+        m2l_m.append(m_offset[s_id])
+        m2l_rt_r.append(basis.cluster_ranks[t_id])
+        m2l_rs_r.append(basis.cluster_ranks[s_id])
+        m2l_rt_list.append(basis.cluster_r[t_id])
+        m2l_rs_list.append(basis.cluster_r[s_id])
+        m2l_c_list.append(np.asarray(c_arr, dtype=np_dtype))
+
+    m2l_rt_off, m2l_rt = _pack_offsets_and_flat(m2l_rt_list, np.dtype(np.float64))
+    m2l_rs_off, m2l_rs = _pack_offsets_and_flat(m2l_rs_list, np.dtype(np.float64))
+    m2l_c = np.stack(m2l_c_list, axis=0) if m2l_c_list else np.empty((0,), dtype=np_dtype)
+
+    out = h2_extended_sparse_assemble(
+        extended_size=extended_size,
+        n_dof=n_dof,
+        channels=channels,
+        is_complex=is_complex,
+        total_shift=total_shift,
+        entry_drop_tolerance=entry_drop_tolerance,
+        near_row_offsets=near_r_off,
+        near_rows=near_r,
+        near_col_offsets=near_c_off,
+        near_cols=near_c,
+        near_val_offsets=near_v_off,
+        near_vals=near_v,
+        leaf_dof_offsets=leaf_dof_off,
+        leaf_dofs=leaf_dofs,
+        leaf_l_starts=np.asarray(leaf_l_starts, dtype=np.int32),
+        leaf_m_starts=np.asarray(leaf_m_starts, dtype=np.int32),
+        leaf_ranks=np.asarray(leaf_ranks, dtype=np.int32),
+        leaf_q_offsets=leaf_q_off,
+        leaf_q=leaf_q,
+        transfer_m_c=np.asarray(tr_mc, dtype=np.int32),
+        transfer_l_c=np.asarray(tr_lc, dtype=np.int32),
+        transfer_m_p=np.asarray(tr_mp, dtype=np.int32),
+        transfer_l_p=np.asarray(tr_lp, dtype=np.int32),
+        transfer_r_c=np.asarray(tr_rc, dtype=np.int32),
+        transfer_r_p=np.asarray(tr_rp, dtype=np.int32),
+        transfer_t_offsets=tr_t_off,
+        transfer_t=tr_t,
+        k_nodes=tree.nodes_per_cell,
+        m2l_l_starts=np.asarray(m2l_l, dtype=np.int32),
+        m2l_m_starts=np.asarray(m2l_m, dtype=np.int32),
+        m2l_r_t=np.asarray(m2l_rt_r, dtype=np.int32),
+        m2l_r_s=np.asarray(m2l_rs_r, dtype=np.int32),
+        m2l_rt_offsets=m2l_rt_off,
+        m2l_rt=m2l_rt,
+        m2l_rs_offsets=m2l_rs_off,
+        m2l_rs=m2l_rs,
+        m2l_c=m2l_c,
+    )
+    return out.rows, out.cols, out.vals
 
 
 def _assemble_extended_sparse_map(
@@ -434,6 +626,7 @@ def _assemble_extended_sparse_map(
     channels = operator.output_channels
     n_dof = tree.point_count * channels
     dtype = space.dtype
+    np_dtype = np.dtype(dtype)
     m2l_map = _extract_m2l_map(operator)
     near_map = _extract_near_map(operator)
     active_clusters = _active_far_clusters(tree, sorted(m2l_map))
@@ -450,42 +643,67 @@ def _assemble_extended_sparse_map(
     extended_size = cursor
 
     leaf_dof_map = {
-        leaf_id: [pt * channels + ch for pt in pts for ch in range(channels)]
+        leaf_id: np.asarray(
+            [pt * channels + ch for pt in pts for ch in range(channels)], dtype=np.int32
+        )
         for leaf_id, pts in zip(
             tree.leaf_ids_static, tree.leaf_point_lists_static, strict=True
         )
     }
-    entries: dict[tuple[int, int], float | complex] = {}
-    _populate_extended_near_and_transfers(
-        entries,
-        tree,
-        basis,
-        near_map,
-        leaf_dof_map,
-        active_clusters,
-        m_offset,
-        l_offset,
-        channels,
-        total_shift,
-        entry_drop_tolerance,
-        dtype,
-    )
-    _populate_extended_m2l(
-        entries,
-        basis,
-        m2l_map,
-        m_offset,
-        l_offset,
-        tree.nodes_per_cell,
-        channels,
-        entry_drop_tolerance,
-        dtype,
-    )
-
-    sorted_keys = sorted(entries)
-    rows_np = np.asarray([key[0] for key in sorted_keys], dtype=np.int32)
-    cols_np = np.asarray([key[1] for key in sorted_keys], dtype=np.int32)
-    vals_np = np.asarray([entries[key] for key in sorted_keys], dtype=dtype)
+    concrete_blocks = all(
+        not isinstance(v, jax_core.Tracer) for v in near_map.values()
+    ) and all(not isinstance(v, jax_core.Tracer) for v in m2l_map.values())
+    if (
+        concrete_blocks
+        and np_dtype in (np.dtype(np.float64), np.dtype(np.complex128))
+        and integral_compute_available()
+    ):
+        rows_np, cols_np, vals_np = _assemble_extended_sparse_map_native(
+            tree,
+            basis,
+            near_map,
+            m2l_map,
+            leaf_dof_map,
+            active_clusters,
+            m_offset,
+            l_offset,
+            extended_size,
+            channels,
+            total_shift,
+            entry_drop_tolerance,
+            np_dtype,
+        )
+    else:
+        accumulator = _COOAccumulator(rows=[], cols=[], vals=[])
+        _populate_extended_near_and_transfers(
+            accumulator,
+            tree,
+            basis,
+            near_map,
+            leaf_dof_map,
+            active_clusters,
+            m_offset,
+            l_offset,
+            extended_size,
+            channels,
+            total_shift,
+            entry_drop_tolerance,
+            dtype,
+        )
+        _populate_extended_m2l(
+            accumulator,
+            basis,
+            m2l_map,
+            m_offset,
+            l_offset,
+            tree.nodes_per_cell,
+            channels,
+            entry_drop_tolerance,
+            dtype,
+        )
+        rows_np, cols_np, vals_np = _finalize_coo_entries(
+            accumulator, extended_size, dtype
+        )
     relation = EdgeRelation(
         jnp.asarray(cols_np),
         jnp.asarray(rows_np),
@@ -1144,6 +1362,11 @@ def _eliminate_level_interiors(
 ]:
     steps: list[_H2EliminationStep] = []
     real_dtype = logdet_acc.dtype
+    row_neighbors: dict[_ActiveKey, set[_ActiveKey]] = {}
+    col_neighbors: dict[_ActiveKey, set[_ActiveKey]] = {}
+    for row_key, col_key in split_blocks:
+        row_neighbors.setdefault(row_key, set()).add(col_key)
+        col_neighbors.setdefault(col_key, set()).add(row_key)
     for cid in level_clusters:
         if interior_sizes[cid] == 0:
             continue
@@ -1154,20 +1377,17 @@ def _eliminate_level_interiors(
         logdet_acc = logdet_acc + logdet_part
         any_invalid = any_invalid | inv_i
 
-        neighbors = sorted(
-            {
-                row_key
-                for (row_key, col_key) in split_blocks
-                if col_key == i_key and row_key != i_key
-            }
-            | {
-                col_key
-                for (row_key, col_key) in split_blocks
-                if row_key == i_key and col_key != i_key
-            }
-        )
+        in_neighbors = col_neighbors.pop(i_key, set())
+        out_neighbors = row_neighbors.pop(i_key, set())
+        neighbors = sorted((in_neighbors | out_neighbors) - {i_key})
         multipliers: list[Array] = []
         for nbr in neighbors:
+            nbr_rows = row_neighbors.get(nbr)
+            if nbr_rows is not None:
+                nbr_rows.discard(i_key)
+            nbr_cols = col_neighbors.get(nbr)
+            if nbr_cols is not None:
+                nbr_cols.discard(i_key)
             a_ui_sym, bad_sym = _symmetric_offdiag_block(
                 split_blocks.pop((nbr, i_key), None),
                 split_blocks.pop((i_key, nbr), None),
@@ -1185,9 +1405,12 @@ def _eliminate_level_interiors(
             for v_idx, v_key in enumerate(neighbors):
                 update = w_u @ jnp.conj(multipliers[v_idx].T)
                 existing = split_blocks.get((u_key, v_key))
-                split_blocks[(u_key, v_key)] = (
-                    -update if existing is None else existing - update
-                )
+                if existing is None:
+                    split_blocks[(u_key, v_key)] = -update
+                    row_neighbors.setdefault(u_key, set()).add(v_key)
+                    col_neighbors.setdefault(v_key, set()).add(u_key)
+                else:
+                    split_blocks[(u_key, v_key)] = existing - update
         steps.append(
             _H2EliminationStep(
                 cluster_id=cid,
@@ -1261,6 +1484,11 @@ def _apply_level_orthogonal_congruence(
     level_clusters: tuple[int, ...],
     /,
 ) -> tuple[list[Array | None], dict[int, int], dict[int, int], int]:
+    row_neighbors: dict[int, list[int]] = {}
+    col_neighbors: dict[int, list[int]] = {}
+    for t_id, s_id in active_blocks:
+        row_neighbors.setdefault(t_id, []).append(s_id)
+        col_neighbors.setdefault(s_id, []).append(t_id)
     q_list: list[Array | None] = []
     int_sizes: dict[int, int] = {}
     skel_sizes: dict[int, int] = {}
@@ -1275,15 +1503,10 @@ def _apply_level_orthogonal_congruence(
             continue
         max_int = max(max_int, m_int)
         q_h = jnp.conj(q_full.T)
-        for key in tuple(active_blocks):
-            t_id, s_id = key
-            mat = active_blocks[key]
-            if t_id == cid:
-                mat = q_h @ mat
-            if s_id == cid:
-                mat = mat @ q_full
-            if t_id == cid or s_id == cid:
-                active_blocks[key] = mat
+        for s_id in row_neighbors.get(cid, ()):
+            active_blocks[(cid, s_id)] = q_h @ active_blocks[(cid, s_id)]
+        for t_id in col_neighbors.get(cid, ()):
+            active_blocks[(t_id, cid)] = active_blocks[(t_id, cid)] @ q_full
     return q_list, int_sizes, skel_sizes, max_int
 
 

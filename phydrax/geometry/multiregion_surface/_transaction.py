@@ -39,6 +39,7 @@ from jax import Array
 from jax.typing import ArrayLike
 
 from ..._fingerprint import canonical_fingerprint
+from ..._meshcore._multiregion import multiregion_independent_set_2ring
 from ..._strict import StrictModule
 from ...discretization._topology_epoch import TopologyEpoch, TopologyEpochTransition
 from ...lifecycle import commit_candidate, TransactionalCandidate
@@ -423,7 +424,31 @@ def _geometric_phase(
 ) -> list[SurfaceEventRecord]:
     records: list[SurfaceEventRecord] = []
     claimed: set[int] = set()
-    for proposal in proposals:
+    initial_selected: np.ndarray | None = None
+    if len(proposals) >= 2:
+        offsets: list[int] = [0]
+        verts_flat: list[int] = []
+        valid_indices: list[int] = []
+        for idx, proposal in enumerate(proposals):
+            sup = _support(mesh, proposal)
+            if sup is not None:
+                valid_indices.append(idx)
+                verts_flat.extend(sup[1])
+                offsets.append(len(verts_flat))
+        if len(valid_indices) >= 2:
+            sel = multiregion_independent_set_2ring(
+                mesh.vertex_count,
+                mesh.faces[: mesh.face_count],
+                mesh.face_alive[: mesh.face_count],
+                np.asarray(offsets, dtype=np.int64),
+                np.asarray(verts_flat, dtype=np.int64),
+            )
+            if sel is not None:
+                initial_selected = np.zeros((len(proposals),), dtype=np.bool_)
+                for pos, orig_idx in enumerate(valid_indices):
+                    initial_selected[orig_idx] = bool(sel[pos])
+    fast_path = initial_selected is not None
+    for idx, proposal in enumerate(proposals):
         support = _support(mesh, proposal)
         if support is None:
             records.append(
@@ -441,6 +466,18 @@ def _geometric_phase(
             if proposal.kind is SurfaceEventKind.MERGE
             else (_proposal_ids(proposal))
         )
+        if fast_path and initial_selected is not None and not bool(initial_selected[idx]):
+            records.append(
+                SurfaceEventRecord(
+                    proposal.kind,
+                    SurfaceEventStatus.CONFLICT,
+                    ids,
+                    priority=proposal.priority,
+                    ccd_time_of_impact=float("nan"),
+                    volume_residual=0.0,
+                )
+            )
+            continue
         ring = _ring(mesh, vertices, 2)
         if ring & claimed:
             status, edit, impact, residual = (
@@ -452,6 +489,8 @@ def _geometric_phase(
         else:
             status, edit, impact, residual = _evaluate(mesh, proposal, core, policy)
         if edit is None:
+            if fast_path and initial_selected is not None and bool(initial_selected[idx]):
+                fast_path = False
             records.append(
                 SurfaceEventRecord(
                     proposal.kind,

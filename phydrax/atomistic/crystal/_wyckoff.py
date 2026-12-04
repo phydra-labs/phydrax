@@ -31,6 +31,7 @@ authoritative letter mapping, which is not part of the admitted data.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Iterator, Sequence
 from fractions import Fraction
 from functools import lru_cache
@@ -44,6 +45,8 @@ import numpy as np
 from jax import Array
 from jax.typing import ArrayLike, DTypeLike
 
+from ..._compute import _crystal as _native_crystal
+from ..._compute._runtime import ComputeStatus
 from ..._fingerprint import canonical_fingerprint
 from ..._strict import StrictModule
 from ..._trainable import NonTrainableState
@@ -470,10 +473,84 @@ def _fixes_directions(
     )
 
 
+def _encode_ops_i64(
+    operations: tuple[ExactAffineOperation, ...], /
+) -> tuple[int, np.ndarray, np.ndarray] | None:
+    if not operations:
+        return None
+    denom = math.lcm(
+        *(value.denominator for _, translation in operations for value in translation)
+    )
+    if denom > 1_000_000_000:
+        return None
+    max_rot = max(abs(entry) for rotation, _ in operations for entry in rotation)
+    if max_rot > 1_000_000_000:
+        return None
+    rotations = np.asarray(
+        [rotation for rotation, _ in operations], dtype=np.int64
+    ).reshape((-1, 3, 3))
+    trans_num = np.asarray(
+        [
+            [value.numerator * (denom // value.denominator) for value in translation]
+            for _, translation in operations
+        ],
+        dtype=np.int64,
+    )
+    return denom, rotations, trans_num
+
+
 def _site_stabilizer(
     context: _GroupContext, point: RationalVector, directions: Sequence[LatticeShift], /
 ) -> tuple[StabilizerElement, ...]:
     """Return every ``(k, n)`` fixing ``point`` and the ``directions``, by index."""
+    if _native_crystal.crystal_compute_available():
+        encoded = _encode_ops_i64(context.operations)
+        point_denom = math.lcm(*(value.denominator for value in point))
+        if encoded is not None and point_denom <= 1_000_000_000:
+            point_num_vals = [
+                value.numerator * (point_denom // value.denominator) for value in point
+            ]
+            max_pt = max(abs(v) for v in point_num_vals)
+            max_dir = max(
+                (abs(c) for vec in directions for c in vec),
+                default=0,
+            )
+            if max_pt <= 1_000_000_000 and max_dir <= 1_000_000_000:
+                op_denom, op_rot, op_tr = encoded
+                dirs_arr = (
+                    np.asarray(directions, dtype=np.int64).reshape((-1, 3))
+                    if directions
+                    else np.empty((0, 3), dtype=np.int64)
+                )
+                idx_arr, shifts_arr, status = _native_crystal.wyckoff_stabilizer(
+                    op_denom,
+                    op_rot,
+                    op_tr,
+                    point_denom,
+                    np.asarray(point_num_vals, dtype=np.int64),
+                    dirs_arr,
+                )
+                if (
+                    status is ComputeStatus.OK
+                    and idx_arr is not None
+                    and shifts_arr is not None
+                ):
+                    native_result: list[StabilizerElement] = [
+                        (
+                            int(idx_arr[i]),
+                            (
+                                int(shifts_arr[i, 0]),
+                                int(shifts_arr[i, 1]),
+                                int(shifts_arr[i, 2]),
+                            ),
+                        )
+                        for i in range(idx_arr.size)
+                    ]
+                    if not native_result or native_result[0] != (0, _ZERO_SHIFT):
+                        raise RuntimeError(
+                            "A site stabilizer must start with the identity."
+                        )
+                    return tuple(native_result)
     result: list[StabilizerElement] = []
     for index, (rotation, translation) in enumerate(context.operations):
         if not _fixes_directions(rotation, directions):
@@ -511,6 +588,23 @@ def _canonical_point(
 def _coset_representatives(
     context: _GroupContext, stabilizer: tuple[StabilizerElement, ...], /
 ) -> tuple[int, ...]:
+    if stabilizer and _native_crystal.crystal_compute_available():
+        encoded = _encode_ops_i64(context.operations)
+        if encoded is not None:
+            op_denom, op_rot, op_tr = encoded
+            reps_arr, status = _native_crystal.wyckoff_cosets(
+                op_denom,
+                op_rot,
+                op_tr,
+                np.asarray([k for k, _ in stabilizer], dtype=np.int32),
+            )
+            if status is ComputeStatus.OK and reps_arr is not None:
+                native_reps = tuple(int(v) for v in reps_arr)
+                if len(native_reps) * len(stabilizer) != len(context.operations):
+                    raise RuntimeError(
+                        "Stabilizer cosets do not partition the operations."
+                    )
+                return native_reps
     members = [context.operations[k] for k, _ in stabilizer]
     seen: set[int] = set()
     representatives: list[int] = []

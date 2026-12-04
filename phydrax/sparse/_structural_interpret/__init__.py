@@ -16,6 +16,7 @@ import jax
 import numpy as np
 from jax._src.core import Jaxpr, JaxprEqn, ShapedArray
 
+from ..._compute._structural import NativeDependencyStore
 from ._argmax import _prop_argmax
 from ._broadcast import _prop_broadcast_in_dim
 from ._common import (
@@ -24,6 +25,10 @@ from ._common import (
     _empty_index_sets,
     _export_scope,
     _index_sets,
+    _native_get_id,
+    _native_set_id,
+    _native_store,
+    _NativeStateIndices,
     _nested_scope,
     IndexSet,
     StateBounds,
@@ -78,6 +83,31 @@ from ._top_k import _prop_top_k
 from ._transpose import _prop_transpose
 from ._unstack import _prop_unstack
 from ._while import _prop_while
+
+
+def _prop_jaxpr_native(
+    jaxpr: Jaxpr,
+    input_ids: list[int],
+    store: NativeDependencyStore,
+    state_consts: StateConsts | None = None,
+    state_bounds: StateBounds | None = None,
+) -> list[int]:
+    """Propagate dependency handle IDs through a jaxpr using a native C++ arena."""
+    state_indices = _NativeStateIndices(store)
+    if state_consts is None:
+        state_consts = {}
+    if state_bounds is None:
+        state_bounds = {}
+
+    for var, array_id in zip(jaxpr.invars, input_ids, strict=False):
+        state_indices.set_native(var, array_id)
+    for var in jaxpr.constvars:
+        state_indices.set_native(var, store.empty(_atom_numel(var)))
+
+    for eqn in jaxpr.eqns:
+        _prop_dispatch(eqn, state_indices, state_consts, state_bounds)
+
+    return [state_indices.get_native(outvar) for outvar in jaxpr.outvars]
 
 
 def _prop_jaxpr(
@@ -145,11 +175,19 @@ def _prop_nested_jaxpr(
         state_consts,
         state_bounds,
     )
-    input_indices = [_index_sets(state_indices, invar) for invar in eqn.invars]
-    output_indices = _prop_jaxpr(jaxpr, input_indices, inner_consts, inner_bounds)
-
-    for outvar, indices in zip(eqn.outvars, output_indices, strict=False):
-        state_indices[outvar] = indices
+    store = _native_store(state_indices)
+    if store is not None:
+        input_ids = [_native_get_id(state_indices, invar) for invar in eqn.invars]
+        output_ids = _prop_jaxpr_native(
+            jaxpr, input_ids, store, inner_consts, inner_bounds
+        )
+        for outvar, out_id in zip(eqn.outvars, output_ids, strict=False):
+            _native_set_id(state_indices, outvar, out_id)
+    else:
+        input_indices = [_index_sets(state_indices, invar) for invar in eqn.invars]
+        output_indices = _prop_jaxpr(jaxpr, input_indices, inner_consts, inner_bounds)
+        for outvar, indices in zip(eqn.outvars, output_indices, strict=False):
+            state_indices[outvar] = indices
     _export_scope(
         eqn.outvars, jaxpr.outvars, inner_consts, inner_bounds, state_consts, state_bounds
     )
@@ -648,7 +686,11 @@ def _prop_iota(
     """
     shape = eqn.params["shape"]
     numel = int(np.prod(shape))
-    state_indices[eqn.outvars[0]] = _empty_index_sets(numel)
+    store = _native_store(state_indices)
+    if store is not None:
+        _native_set_id(state_indices, eqn.outvars[0], store.empty(numel))
+    else:
+        state_indices[eqn.outvars[0]] = _empty_index_sets(numel)
 
     dtype = eqn.params["dtype"]
     dim = eqn.params["dimension"]
@@ -668,6 +710,16 @@ def _prop_conservative_fallback(eqn: JaxprEqn, state_indices: StateIndices) -> N
 
     Used for primitives without precise handlers.
     """
+    store = _native_store(state_indices)
+    if store is not None:
+        input_ids = [_native_get_id(state_indices, invar) for invar in eqn.invars]
+        for outvar in eqn.outvars:
+            _native_set_id(
+                state_indices,
+                outvar,
+                store.conservative(input_ids, _atom_numel(outvar)),
+            )
+        return
     all_inputs: list[IndexSet] = []
     for invar in eqn.invars:
         all_inputs.extend(_index_sets(state_indices, invar))

@@ -1460,6 +1460,75 @@ def prepare_owner_local_mapped_cell_locator(
     return PreparedMappedCellLocator(cell_map, cell_map.coordinates, policy)
 
 
+def _native_mapped_cell_kind(cell_kind: str, /) -> int | None:
+    if cell_kind in ("triangle", "tetrahedron") or cell_kind.startswith("simplex:"):
+        return 0
+    if cell_kind == "prism":
+        return 2
+    if cell_kind == "pyramid":
+        return 3
+    if cell_kind in (
+        "interval",
+        "quadrilateral",
+        "hexahedron",
+    ) or cell_kind.startswith("tensor:"):
+        return 1
+    return None
+
+
+def _is_exact_binary64_scalar(value: ExactScalar, /) -> bool:
+    as_float = float(value)
+    if not np.isfinite(as_float):
+        return False
+    if isinstance(value, Fraction):
+        return Fraction.from_float(as_float) == value
+    return True
+
+
+def _pack_polynomial_cells(
+    cell_expressions: tuple[tuple[tuple[Expression, tuple[Expression, ...]], ...], ...],
+    ref_dim: int,
+    ambient_dim: int,
+    /,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Pack exact-binary64 polynomial cell maps into native monomial arrays."""
+    cell_count = len(cell_expressions)
+    poly_valid = np.zeros((cell_count,), dtype=np.uint8)
+    offsets = np.zeros((cell_count * ambient_dim + 1,), dtype=np.int64)
+    exp_rows: list[tuple[int, ...]] = []
+    coeff_rows: list[float] = []
+    slot = 0
+    for c_idx, exprs in enumerate(cell_expressions):
+        valid = len(exprs) == ambient_dim and all(
+            not isinstance(val, RationalPolynomial)
+            and all(_is_exact_binary64_scalar(coef) for coef in val.values())
+            for val, _ in exprs
+        )
+        if valid:
+            poly_valid[c_idx] = 1
+            for val, _ in exprs:
+                if isinstance(val, RationalPolynomial):
+                    raise RuntimeError(
+                        "Validated polynomial expression cannot be rational."
+                    )
+                for exp, coef in val.items():
+                    exp_rows.append(exp)
+                    coeff_rows.append(float(coef))
+                slot += 1
+                offsets[slot] = len(coeff_rows)
+        else:
+            for _ in range(ambient_dim):
+                slot += 1
+                offsets[slot] = len(coeff_rows)
+    exponents = (
+        np.asarray(exp_rows, dtype=np.int32).reshape((-1, ref_dim))
+        if exp_rows
+        else np.empty((0, ref_dim), dtype=np.int32)
+    )
+    coeffs = np.asarray(coeff_rows, dtype=np.float64)
+    return poly_valid, offsets, exponents, coeffs
+
+
 def _source_coefficients(
     cell_map: _MappedCellMap,
     coordinates: np.ndarray,
@@ -1685,8 +1754,37 @@ class PreparedMappedCellLocator(AbstractCellLocator, NonTrainableState):
             ),
             dtype=np.float64,
         )
+        ref_dim = self.cell_map.reference_dimension
+        amb_dim = self.cell_map.ambient_dimension
+        native_jacs: np.ndarray | None = None
+        if cells.size > 0 and 1 <= ref_dim <= amb_dim <= 3:
+            from .._meshcore import meshcore_available
+            from .._meshcore._wave2_meshing import mapped_eval_jacobians
+
+            if meshcore_available():
+                unique_cells, inv_idx = np.unique(cells, return_inverse=True)
+                selected_exprs = tuple(self.map_expressions[int(c)] for c in unique_cells)
+                poly_valid, offsets, exponents, coeffs = _pack_polynomial_cells(
+                    selected_exprs, ref_dim, amb_dim
+                )
+                if np.all(poly_valid == 1):
+                    native_jacs = mapped_eval_jacobians(
+                        ref_dim,
+                        amb_dim,
+                        unique_cells.size,
+                        offsets,
+                        exponents,
+                        coeffs,
+                        inv_idx.astype(np.int64, copy=False),
+                        references,
+                    )
         for row, cell in enumerate(cells):
-            _, jacobian = _map_values(self.map_expressions[int(cell)], references[row])
+            if native_jacs is not None:
+                jacobian = native_jacs[row]
+            else:
+                _, jacobian = _map_values(
+                    self.map_expressions[int(cell)], references[row]
+                )
             singular_values = np.linalg.svd(jacobian, compute_uv=False)
             if (
                 not np.all(np.isfinite(jacobian))
@@ -1743,65 +1841,187 @@ class PreparedMappedCellLocator(AbstractCellLocator, NonTrainableState):
         leaf_items = np.asarray(self.bvh.leaf_items)
         item_lower = np.asarray(self.bvh.item_bbox_min)
         item_upper = np.asarray(self.bvh.item_bbox_max)
-        for point_index, point in enumerate(values):
-            target = np.asarray(point, dtype=np.float64)
-            hits: list[tuple[int, _InverseRoot]] = []
-            if not finite[point_index]:
-                complete[point_index] = False
-                located_rows.append(hits)
-                continue
-            query = target.astype(node_lower.dtype, copy=False)
-            stack = [0]
-            candidates: list[int] = []
-            while stack:
-                node = stack.pop()
-                if not np.all((query >= node_lower[node]) & (query <= node_upper[node])):
-                    continue
-                leaf = int(leaf_id[node])
-                if leaf < 0:
-                    stack.extend((int(left[node]), int(right[node])))
-                    continue
-                for item in leaf_items[leaf]:
-                    cell = int(item)
-                    if cell >= 0 and np.all(
-                        (query >= item_lower[cell]) & (query <= item_upper[cell])
-                    ):
-                        candidates.append(cell)
-            for cell in candidates:
-                if not mask[cell]:
-                    continue
-                isolation = _isolate_inverse_roots(
-                    target,
-                    self.map_expressions[int(cell)],
-                    self.cell_map.coordinate_element.cell_kind,
-                    self.policy,
-                )
-                if isolation.unresolved:
-                    complete[point_index] = False
-                refusals.extend(
-                    CellInverseRefusal(
-                        point_index,
-                        int(cell),
-                        box.reason,
-                        box.lower,
-                        box.upper,
-                        box.witness,
+        ref_dim = self.cell_map.reference_dimension
+        amb_dim = self.cell_map.ambient_dimension
+        cell_kind = self.cell_map.coordinate_element.cell_kind
+        native_kind = _native_mapped_cell_kind(cell_kind)
+        native_used = False
+        if count > 0 and 1 <= ref_dim <= amb_dim <= 3 and native_kind is not None:
+            from .._meshcore import meshcore_available
+            from .._meshcore._wave2_meshing import mapped_locate_polynomial
+
+            if meshcore_available():
+                finite_indices = np.flatnonzero(finite)
+                if finite_indices.size == 0:
+                    complete[:] = False
+                    located_rows = [[] for _ in range(count)]
+                    native_used = True
+                else:
+                    poly_valid, offsets, exponents, coeffs = _pack_polynomial_cells(
+                        self.map_expressions, ref_dim, amb_dim
                     )
-                    for box in isolation.unresolved
+                    native_out = mapped_locate_polynomial(
+                        node_lower,
+                        node_upper,
+                        left,
+                        right,
+                        leaf_id,
+                        leaf_items,
+                        item_lower,
+                        item_upper,
+                        ref_dim=ref_dim,
+                        ambient_dim=amb_dim,
+                        cell_kind=native_kind,
+                        cell_mask=mask.astype(np.uint8),
+                        cell_poly_valid=poly_valid,
+                        term_offsets=offsets,
+                        term_exponents=exponents,
+                        term_coeffs=coeffs,
+                        query_points=values[finite_indices],
+                        residual_tolerance=self.policy.residual_tolerance,
+                        reference_tolerance=self.policy.reference_tolerance,
+                        parameter_resolution=self.policy.parameter_resolution,
+                    )
+                    if native_out is not None:
+                        native_used = True
+                        complete[~finite] = False
+                        located_rows = [[] for _ in range(count)]
+                        fallback_pairs: list[tuple[int, int]] = []
+                        fallback_seen: set[tuple[int, int]] = set()
+                        pair_count = native_out.pair_points.shape[0]
+                        for k in range(pair_count):
+                            p_idx = int(finite_indices[int(native_out.pair_points[k])])
+                            cell_i = int(native_out.pair_cells[k])
+                            p_stat = int(native_out.pair_status[k])
+                            if p_stat == 1:
+                                s_rows = tuple(
+                                    int(r) for r in native_out.pair_selected_rows[k]
+                                )
+                                root = _InverseRoot(
+                                    native_out.pair_reference[k].copy(),
+                                    float(native_out.pair_residual[k]),
+                                    int(native_out.pair_steps[k]),
+                                    float(native_out.pair_condition[k]),
+                                    s_rows != tuple(range(ref_dim)),
+                                    tuple(
+                                        Fraction.from_float(float(v))
+                                        for v in native_out.pair_enclosure_lower[k]
+                                    ),
+                                    tuple(
+                                        Fraction.from_float(float(v))
+                                        for v in native_out.pair_enclosure_upper[k]
+                                    ),
+                                    s_rows,
+                                )
+                                located_rows[p_idx].append((cell_i, root))
+                            else:
+                                pair_key = (p_idx, cell_i)
+                                if pair_key not in fallback_seen:
+                                    fallback_seen.add(pair_key)
+                                    fallback_pairs.append(pair_key)
+                        if fallback_seen:
+                            for p_idx, cell_i in fallback_pairs:
+                                located_rows[p_idx] = [
+                                    item
+                                    for item in located_rows[p_idx]
+                                    if item[0] != cell_i
+                                ]
+                                isolation = _isolate_inverse_roots(
+                                    values[p_idx],
+                                    self.map_expressions[cell_i],
+                                    cell_kind,
+                                    self.policy,
+                                )
+                                if isolation.unresolved:
+                                    complete[p_idx] = False
+                                refusals.extend(
+                                    CellInverseRefusal(
+                                        p_idx,
+                                        cell_i,
+                                        box.reason,
+                                        box.lower,
+                                        box.upper,
+                                        box.witness,
+                                    )
+                                    for box in isolation.unresolved
+                                )
+                                ambiguous[p_idx] |= isolation.ambiguous
+                                located_rows[p_idx].extend(
+                                    (cell_i, root) for root in isolation.roots
+                                )
+                        for hits in located_rows:
+                            hits.sort(
+                                key=lambda item: (
+                                    item[0],
+                                    tuple(float(value) for value in item[1].reference),
+                                )
+                            )
+                            if len(hits) > np.iinfo(np.int32).max:
+                                raise OverflowError(
+                                    "Mapped inverse candidates exceed the CellLocationResult int32 row index."
+                                )
+        if not native_used:
+            for point_index, point in enumerate(values):
+                target = np.asarray(point, dtype=np.float64)
+                hits = []
+                if not finite[point_index]:
+                    complete[point_index] = False
+                    located_rows.append(hits)
+                    continue
+                query = target.astype(node_lower.dtype, copy=False)
+                stack = [0]
+                candidates: list[int] = []
+                while stack:
+                    node = stack.pop()
+                    if not np.all(
+                        (query >= node_lower[node]) & (query <= node_upper[node])
+                    ):
+                        continue
+                    leaf = int(leaf_id[node])
+                    if leaf < 0:
+                        stack.extend((int(left[node]), int(right[node])))
+                        continue
+                    for item in leaf_items[leaf]:
+                        cell = int(item)
+                        if cell >= 0 and np.all(
+                            (query >= item_lower[cell]) & (query <= item_upper[cell])
+                        ):
+                            candidates.append(cell)
+                for cell in candidates:
+                    if not mask[cell]:
+                        continue
+                    isolation = _isolate_inverse_roots(
+                        target,
+                        self.map_expressions[int(cell)],
+                        cell_kind,
+                        self.policy,
+                    )
+                    if isolation.unresolved:
+                        complete[point_index] = False
+                    refusals.extend(
+                        CellInverseRefusal(
+                            point_index,
+                            int(cell),
+                            box.reason,
+                            box.lower,
+                            box.upper,
+                            box.witness,
+                        )
+                        for box in isolation.unresolved
+                    )
+                    ambiguous[point_index] |= isolation.ambiguous
+                    hits.extend((int(cell), root) for root in isolation.roots)
+                hits.sort(
+                    key=lambda item: (
+                        item[0],
+                        tuple(float(value) for value in item[1].reference),
+                    )
                 )
-                ambiguous[point_index] |= isolation.ambiguous
-                hits.extend((int(cell), root) for root in isolation.roots)
-            hits.sort(
-                key=lambda item: (
-                    item[0],
-                    tuple(float(value) for value in item[1].reference),
-                )
-            )
-            if len(hits) > np.iinfo(np.int32).max:
-                raise OverflowError(
-                    "Mapped inverse candidates exceed the CellLocationResult int32 row index."
-                )
-            located_rows.append(hits)
+                if len(hits) > np.iinfo(np.int32).max:
+                    raise OverflowError(
+                        "Mapped inverse candidates exceed the CellLocationResult int32 row index."
+                    )
+                located_rows.append(hits)
         width = max((len(rows) for rows in located_rows), default=0)
         candidate_cells = np.full((count, width), -1, dtype=np.int32)
         candidate_reference = np.zeros(

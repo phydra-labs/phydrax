@@ -211,17 +211,20 @@ class NonSequentialSurfaceTable(StrictModule, NonTrainableState):
             raise ValueError("surface_ids must be an integer (n_triangles,) array.")
         if np.any(ids < 0):
             raise ValueError("surface_ids must be non-negative.")
-        surface_count = int(np.max(ids)) + 1
-        for surface_id in range(surface_count):
-            members = ids == surface_id
-            if not np.any(members):
-                continue
-            if np.any(negative[members] != negative[members][0]) or np.any(
-                positive[members] != positive[members][0]
-            ):
-                raise ValueError(
-                    "Triangles sharing a surface_id must share medium sides."
-                )
+        order = np.argsort(ids)
+        sorted_ids = ids[order]
+        surface_count = int(sorted_ids[-1]) + 1
+        same_surface = sorted_ids[1:] == sorted_ids[:-1]
+        sorted_negative = negative[order]
+        sorted_positive = positive[order]
+        if np.any(
+            same_surface
+            & (
+                (sorted_negative[1:] != sorted_negative[:-1])
+                | (sorted_positive[1:] != sorted_positive[:-1])
+            )
+        ):
+            raise ValueError("Triangles sharing a surface_id must share medium sides.")
 
         kinds = (
             np.full(
@@ -275,18 +278,22 @@ class NonSequentialSurfaceTable(StrictModule, NonTrainableState):
             (acceptances < 0.0) | (acceptances > 1.0)
         ):
             raise ValueError("detector_acceptance_cosines must lie in [0, 1].")
-        for surface_id in range(surface_count):
-            members = ids == surface_id
-            representative = np.flatnonzero(members)[0]
-            if (
-                np.any(kinds[members] != kinds[representative])
-                or np.any(modes[members] != modes[representative])
-                or np.any(detectors[members] != detectors[representative])
-                or np.any(acceptances[members] != acceptances[representative])
-            ):
-                raise ValueError(
-                    "Triangles sharing a surface_id must share every optical role."
-                )
+        sorted_kinds = kinds[order]
+        sorted_modes = modes[order]
+        sorted_detectors = detectors[order]
+        sorted_acceptances = acceptances[order]
+        if np.any(
+            same_surface
+            & (
+                (sorted_kinds[1:] != sorted_kinds[:-1])
+                | (sorted_modes[1:] != sorted_modes[:-1])
+                | (sorted_detectors[1:] != sorted_detectors[:-1])
+                | (sorted_acceptances[1:] != sorted_acceptances[:-1])
+            )
+        ):
+            raise ValueError(
+                "Triangles sharing a surface_id must share every optical role."
+            )
         detector_count = 0 if np.all(detectors < 0) else int(np.max(detectors)) + 1
 
         dtype = jnp.result_type(vertices_host, media, 0.0)

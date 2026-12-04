@@ -20,6 +20,10 @@ from jax.typing import ArrayLike
 
 from phydrax.typing import PyTree
 
+from .._compute._coloring import (
+    color_periodic_seams,
+    coloring_compute_available,
+)
 from .._fingerprint import canonical_fingerprint
 from .._trainable import NonTrainableState
 from ..typing import parse
@@ -348,8 +352,6 @@ def _resolve_periodic_seams(
         return colors
     grid_shape = colors.shape
     ndim = len(grid_shape)
-    result = colors.copy()
-    result[seam_mask] = -1
     diff_offsets = sorted(
         {
             tuple(offset_a[axis] - offset_b[axis] for axis in range(ndim))
@@ -358,6 +360,17 @@ def _resolve_periodic_seams(
             if offset_a != offset_b
         }
     )
+    if coloring_compute_available():
+        diff_arr = np.asarray(diff_offsets, dtype=np.int32).reshape((-1, ndim))
+        return color_periodic_seams(
+            grid_shape,
+            periodic_axes,
+            seam_mask,
+            diff_arr,
+            colors,
+        )
+    result = colors.copy()
+    result[seam_mask] = -1
     for raw_index in np.argwhere(seam_mask):
         cell = tuple(int(coord) for coord in raw_index)
         result[cell] = _first_available_color(

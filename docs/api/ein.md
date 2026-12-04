@@ -11,7 +11,10 @@ static JAX axis transformations.
   `"auto"`/`"jax"`/`"numpy"` backend selection.
 - `contract_path_shapes` returns a deterministic path and a product/sum FLOP
   estimate from shapes alone. Its optional `deadline` is an absolute
-  `time.perf_counter()` value and is checked cooperatively.
+  `time.perf_counter()` value and is checked cooperatively. When
+  `phydrax[compute]` (`phydrax-compute`) is installed, greedy and optimal
+  contraction path search are accelerated natively in C++20 while preserving
+  deterministic path selection and deadline enforcement.
 - `rearrange`, `reduce`, and `repeat` compile named unary patterns into a bounded
   sequence of JAX reshape, transpose, reduction, and broadcast primitives.
 

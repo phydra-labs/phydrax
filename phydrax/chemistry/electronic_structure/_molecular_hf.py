@@ -37,6 +37,7 @@ from ...operators.quantum.gaussian import (
     CuestIntegralPlan,
     electron_repulsion_tensor,
     kinetic_matrix,
+    LibcintIntegralPlan,
     MolecularIntegralPlan,
     nuclear_attraction_matrix,
     nuclear_repulsion_energy,
@@ -473,6 +474,17 @@ class MolecularHartreeFockPlan(StrictModule, NonTrainableState):
                 np.all(np.asarray(system.element_mask))
             ):
                 raise ValueError("cuEST RHF requires an unpadded all-element system.")
+        if isinstance(integrals_.source, LibcintIntegralPlan):
+            if system.cell is not None:
+                raise ValueError(
+                    "libcint molecular HF requires a nonperiodic system without a cell."
+                )
+            if not bool(np.all(np.asarray(system.active_mask))) or not bool(
+                np.all(np.asarray(system.element_mask))
+            ):
+                raise ValueError(
+                    "libcint molecular HF requires an unpadded all-element system."
+                )
         self.system = system
         self.basis = basis
         self.sector = sector_
@@ -1599,7 +1611,10 @@ class MolecularHartreeFockPlan(StrictModule, NonTrainableState):
             raise ValueError(
                 "GHF analytic gradients require spinor response and are not admitted."
             )
-        if self.prepared_integrals.vendor is None:
+        if (
+            self.prepared_integrals.vendor is None
+            and self.prepared_integrals.libcint is None
+        ):
             self.integrals.require_exact("Analytic nuclear gradients")
         if state.integral_definition_id != self.prepared_integrals.definition_id:
             raise ValueError("Gradient state has a different integral definition.")
@@ -1608,6 +1623,52 @@ class MolecularHartreeFockPlan(StrictModule, NonTrainableState):
                 "Conservative nuclear forces require integer ground-state occupations."
             )
         charges = jnp.asarray(self.system.atomic_numbers, dtype=coordinate.dtype)
+        if self.prepared_integrals.libcint is not None:
+            if isinstance(state, RestrictedMeanFieldState):
+                energy_weighted = contract(
+                    "pi,i,qi->pq",
+                    state.coefficients,
+                    state.occupations * state.orbital_energies,
+                    jnp.conj(state.coefficients),
+                )
+                one, two, pulay, integral_success = (
+                    self.prepared_integrals.libcint.gradient(
+                        coordinate,
+                        charges,
+                        state.density,
+                        energy_weighted,
+                    )
+                )
+            else:
+                alpha, beta = state.alpha_density, state.beta_density
+                density = alpha + beta
+                energy_weighted = contract(
+                    "pi,i,qi->pq",
+                    state.alpha_coefficients,
+                    state.alpha_occupations * state.alpha_orbital_energies,
+                    jnp.conj(state.alpha_coefficients),
+                ) + contract(
+                    "pi,i,qi->pq",
+                    state.beta_coefficients,
+                    state.beta_occupations * state.beta_orbital_energies,
+                    jnp.conj(state.beta_coefficients),
+                )
+                one, two, pulay, integral_success = (
+                    self.prepared_integrals.libcint.gradient(
+                        coordinate,
+                        charges,
+                        density,
+                        energy_weighted,
+                        alpha_density=alpha,
+                        beta_density=beta,
+                    )
+                )
+            derivative_nuclear = jax.jacfwd(
+                lambda value: nuclear_repulsion_energy(value, charges)
+            )(coordinate)
+            return self._gradient_result(
+                state, one, two, pulay, derivative_nuclear, integral_success
+            )
         if self.prepared_integrals.vendor is not None:
             if not isinstance(state, RestrictedMeanFieldState):
                 raise NotImplementedError(

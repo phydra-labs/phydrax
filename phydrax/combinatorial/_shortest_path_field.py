@@ -14,6 +14,12 @@ from jax.typing import ArrayLike
 from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import dijkstra
 
+from .._compute._csr import (
+    csr_compute_available,
+    shortest_path_field as _native_shortest_path_field,
+    SHORTEST_PATH_FIELD_CPU_FFI_TARGET,
+)
+from .._compute._runtime import register_cpu_ffi_targets
 from .._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from .._strict import StrictModule
 from .._trainable import NonTrainableState
@@ -70,15 +76,35 @@ def _host_dijkstra(
     *,
     vertices: int,
 ) -> tuple[np.ndarray, ...]:
-    """Visible provider boundary: SciPy distances and minimum-hop tight forest."""
+    """Visible provider boundary: native CSR or SciPy distances and minimum-hop tight forest."""
+    if csr_compute_available():
+        native = _native_shortest_path_field(
+            vertices,
+            costs,
+            sources,
+            offsets,
+            source,
+            target,
+            valid,
+        )
+        return (
+            native.distance,
+            native.predecessor,
+            native.hops,
+            native.order,
+            native.root,
+            np.asarray(native.sweeps, np.int32),
+            np.asarray(native.work, np.int64),
+        )
     source = source[valid]
     target = target[valid]
     edge_ids = np.flatnonzero(valid)
     weight = costs[valid]
     base = np.min(offsets)
+    shifted_offsets = offsets - base
     rows = np.concatenate((source, np.full(sources.size, vertices, np.int32)))
     cols = np.concatenate((target, sources))
-    values = np.concatenate((weight, offsets - base))
+    values = np.concatenate((weight, shifted_offsets))
     # CSR construction sums duplicates; shortest paths require their minimum.
     keys, inverse = np.unique(
         rows.astype(np.int64) * (vertices + 1) + cols, return_inverse=True
@@ -89,16 +115,24 @@ def _host_dijkstra(
         (minimum, (keys // (vertices + 1), keys % (vertices + 1))),
         shape=(vertices + 1, vertices + 1),
     )
-    distance = (
-        np.asarray(dijkstra(graph, indices=vertices), dtype=np.float64)[:vertices] + base
+    shifted_distance = np.asarray(dijkstra(graph, indices=vertices), dtype=np.float64)[
+        :vertices
+    ]
+    distance = np.where(np.isfinite(shifted_distance), shifted_distance + base, np.inf)
+    eps = np.finfo(np.float64).eps
+    edge_finite = np.isfinite(shifted_distance[source]) & np.isfinite(
+        shifted_distance[target]
     )
-    tolerance = 64 * np.finfo(np.float64).eps * np.maximum(1.0, np.abs(distance[target]))
-    tight = np.isfinite(distance[source]) & (
-        np.abs(distance[source] + weight - distance[target]) <= tolerance
+    src_dist = np.where(edge_finite, shifted_distance[source], 0.0)
+    tgt_dist = np.where(edge_finite, shifted_distance[target], 0.0)
+    edge_scale = np.maximum(np.maximum(1.0, src_dist), np.maximum(weight, tgt_dist))
+    tight = edge_finite & (
+        np.abs(src_dist + weight - tgt_dist) <= 64.0 * eps * edge_scale
     )
-    roots = np.abs(offsets - distance[sources]) <= 64 * np.finfo(
-        np.float64
-    ).eps * np.maximum(1.0, np.abs(offsets))
+    root_finite = np.isfinite(shifted_distance[sources])
+    root_dist = np.where(root_finite, shifted_distance[sources], 0.0)
+    root_scale = np.maximum(1.0, np.maximum(shifted_offsets, root_dist))
+    roots = root_finite & (np.abs(shifted_offsets - root_dist) <= 64.0 * eps * root_scale)
     tight_rows = np.concatenate(
         (source[tight], np.full(np.count_nonzero(roots), vertices, np.int32))
     )
@@ -410,6 +444,25 @@ def _raw_field(
                     jax.ShapeDtypeStruct((), jnp.int32),
                     jax.ShapeDtypeStruct((), jnp.int64),
                 )
+                if (
+                    csr_compute_available()
+                    and jax.default_backend() == "cpu"
+                    and SHORTEST_PATH_FIELD_CPU_FFI_TARGET in register_cpu_ffi_targets()
+                ):
+                    return tuple(
+                        jax.ffi.ffi_call(
+                            SHORTEST_PATH_FIELD_CPU_FFI_TARGET,
+                            signature,
+                            vmap_method="sequential",
+                        )(
+                            costs,
+                            sources,
+                            offsets,
+                            plan.relation.source_indices,
+                            plan.relation.target_indices,
+                            plan.relation.valid,
+                        )
+                    )
                 return jax.pure_callback(
                     partial(_host_dijkstra, vertices=n),
                     signature,

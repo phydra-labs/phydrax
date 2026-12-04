@@ -118,6 +118,41 @@ See [the guide](../guides_computational_chemistry.md) and
 [typed cookbook](../cookbook/production_computational_chemistry.md).
 These are candidate contracts, not GPU-performance or release qualification.
 
+### Optional CPU `libcint` molecular integrals and ECP
+
+Install `phydrax[libcint]` (`phydrax-libcint==0.2.2`, or set
+`PHYDRAX_LIBCINT_LIBRARY` to a built `libphydrax_libcint.{so,dylib}` /
+`phydrax_libcint.dll` or raw `libcint` shared library for local builds) for
+explicit CPU FP64 molecular Gaussian integrals, scalar ECP integrals, and
+analytic first and second nuclear derivatives through a plain C ABI and CPU XLA
+FFI boundary. `phydrax-libcint` does not statically bundle `libcint`: it
+dynamically binds an externally provided BSD-2-Clause `libcint` shared library
+at runtime, auto-discovered from `pyscf` (`phydrax[chemistry]`), a system
+`libcint` installation visible to the platform loader, or
+`PHYDRAX_LIBCINT_LIBRARY`. Scalar ECP additionally requires PySCF's Apache-2.0
+`libcgto` shared library; standalone libcint does not provide ECP kernels.
+
+- `LibcintIntegralPlan` selects `"direct"` (Schwarz-screened integral-direct J/K,
+  the default when no auxiliary basis is provided), `"dense"` (8-fold symmetric
+  4-index ERI tensor), or `"density-fitting"` (3c2e/2c2e density fitting with an
+  explicit `PreparedGaussianBasis` auxiliary basis), along with explicit
+  `screening_threshold`, `fitting_cutoff`, and `num_threads` settings.
+- `LibcintBasisLayout` packs `PreparedGaussianBasis` shells into `libcint`
+  `bas`/`env` buffers together with exact sparse AO permutations and
+  Cartesian/spherical normalization scales so Phydrax and `libcint` conventions
+  match identically.
+- `LibcintECPProvider` evaluates scalar effective core potential matrices and
+  first/second nuclear derivatives (`derivative_order` in `{0, 1, 2}`) via
+  `ECPscalar*` kernels.
+
+::: phydrax.operators.quantum.gaussian.LibcintIntegralPlan
+
+::: phydrax.operators.quantum.gaussian.PreparedLibcintIntegrals
+
+::: phydrax.operators.quantum.gaussian.LibcintECPProvider
+
+::: phydrax.operators.quantum.gaussian.LibcintBasisLayout
+
 
 ## Embedding and QM/MM
 

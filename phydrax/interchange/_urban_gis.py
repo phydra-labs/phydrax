@@ -41,6 +41,7 @@ from .._external_resource import (
     ResourceReadError,
 )
 from .._fingerprint import array_bytes_digest, canonical_fingerprint
+from .._meshcore import _codecs as _native_codecs
 from .._physical import SpatialCoordinateContract
 from .._strict import StrictModule
 from .._trainable import NonTrainableState
@@ -794,8 +795,14 @@ def _prune_polygon_corners(
     /,
 ) -> tuple[np.ndarray, int]:
     """Prune duplicate and near-collinear corners while keeping a valid simple ring."""
-    pts = [poly_xy[i] for i in range(poly_xy.shape[0])]
-    original_count = len(pts)
+    original_count = poly_xy.shape[0]
+    native_pruned = _native_codecs.urban_prune_polygon_corners(
+        poly_xy, duplicate_tol_m, collinear_tol_deg
+    )
+    if native_pruned is not None:
+        return native_pruned, original_count - native_pruned.shape[0]
+
+    pts = [poly_xy[i] for i in range(original_count)]
 
     # 1. Remove consecutive duplicate / near-duplicate vertices.
     dedup: list[np.ndarray] = []
@@ -846,6 +853,10 @@ def _prune_polygon_corners(
 
 def _ear_clip_2d(coords: np.ndarray, /) -> list[tuple[int, int, int]]:
     """Deterministic CCW ear-clipping triangulation of a 2D simple polygon."""
+    native_tris = _native_codecs.urban_ear_clip_2d(coords)
+    if native_tris is not None:
+        return [(int(row[0]), int(row[1]), int(row[2])) for row in native_tris.tolist()]
+
     n = coords.shape[0]
     area = 0.0
     for i in range(n):
@@ -914,6 +925,41 @@ def _triangulate_lod2_shell(
     /,
 ) -> SurfaceModel:
     """Triangulate and weld a building's 3D CityGML semantic surfaces into ``SurfaceModel``."""
+    if surfaces:
+        offsets = np.empty((len(surfaces) + 1,), dtype=np.int64)
+        offsets[0] = 0
+        pos = 0
+        ring_parts: list[np.ndarray] = []
+        for idx, surf in enumerate(surfaces):
+            ring = np.asarray(surf.ring_xyz, dtype=np.float64)
+            ring_parts.append(ring)
+            pos += ring.shape[0]
+            offsets[idx + 1] = pos
+        ring_xyz = np.vstack(ring_parts)
+        native = _native_codecs.urban_triangulate_lod2(offsets, ring_xyz, weld_tol)
+        if native is not None:
+            if native.error_kind is not _native_codecs.MeshIoErrorKind.NONE:
+                raise ValueError(
+                    native.error_message or "CityGML semantic polygon ring is degenerate."
+                )
+            tags_native = tuple(
+                surfaces[int(sid)].material_tag for sid in native.tri_surface_ids.tolist()
+            )
+            meta_native = SurfaceMetadata(
+                source_id=metadata_base.source_id,
+                source_revision=metadata_base.source_revision,
+                coordinate_contract=metadata_base.coordinate_contract,
+                provenance=metadata_base.provenance,
+                cell_tags=tags_native,
+            )
+            return SurfaceModel.from_triangles(
+                native.vertices,
+                native.triangles,
+                meta_native,
+                repair_orientation=True,
+                orient_closed_outward=True,
+            )
+
     welded_pts: list[np.ndarray] = []
     grid_buckets: dict[tuple[int, int, int], list[int]] = {}
     cell_size = max(weld_tol, 1.0e-6)

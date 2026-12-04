@@ -22,6 +22,7 @@ from jax import Array
 
 from .._fingerprint import canonical_fingerprint
 from .._jax_config import x64_enabled
+from .._meshcore._algebraic_cert import algebraic_continuation_tube, CERT_FALSE
 from ..linalg._exact_proof_resources import ExactProofResourceError, ExactProofResources
 from ..linalg._results import LinearSolveStatus
 from ..linalg._solve_enclosure import enclose_family, family_majorant
@@ -30,6 +31,7 @@ from ..typing import checked
 from ._certification import (
     _interval_terms,
     _IntervalTerm,
+    _outward_float,
     _polynomial_ranges,
     _Range,
     _range_add,
@@ -119,6 +121,15 @@ class PolynomialBranchResult:
 
 
 @dataclass(frozen=True, slots=True)
+class _NativeTubeSupport:
+    equation_indices: np.ndarray
+    exponents: np.ndarray
+    coeff_lower: np.ndarray
+    coeff_upper: np.ndarray
+    unknown_columns: np.ndarray
+
+
+@dataclass(frozen=True, slots=True)
 class _Binding:
     terms: tuple[_IntervalTerm, ...]
     coefficients: _Vector
@@ -127,6 +138,7 @@ class _Binding:
     source_order: tuple[int, ...]
     source_id: str
     workspace: int
+    native_support: _NativeTubeSupport | None = None
 
     @property
     def dimension(self) -> int:
@@ -197,14 +209,35 @@ def _bind(
             "unknowns": unknowns,
         }
     )
+    coeff_lo = np.asarray(
+        [_outward_float(value, upward=False) for value in coefficients],
+        dtype=np.float64,
+    )
+    coeff_hi = np.asarray(
+        [_outward_float(value, upward=True) for value in coefficients],
+        dtype=np.float64,
+    )
+    columns = tuple(labels.index(label) for label in unknowns)
+    native_support = (
+        _NativeTubeSupport(
+            equation_indices=np.ascontiguousarray(equations, dtype=np.int32),
+            exponents=np.ascontiguousarray(exponents, dtype=np.int32),
+            coeff_lower=coeff_lo,
+            coeff_upper=coeff_hi,
+            unknown_columns=np.asarray(columns, dtype=np.int32),
+        )
+        if np.all(np.isfinite(coeff_lo)) and np.all(np.isfinite(coeff_hi))
+        else None
+    )
     return _Binding(
         tuple(_interval_terms(equations, exponents, coefficients)),
         coefficients,
-        tuple(labels.index(label) for label in unknowns),
+        columns,
         labels.index(parameter),
         tuple(coordinates.index(label) for label in labels),
         source_id,
         workspace,
+        native_support,
     )
 
 
@@ -293,6 +326,96 @@ class _TubeProof:
     weights: _Vector
 
 
+def _screen_tube_native(
+    binding: _Binding,
+    interval: _Range,
+    box: _Box,
+    center: _Vector,
+    radii: _Vector,
+    weights: _Vector,
+    inverse: _Matrix,
+    /,
+) -> bool:
+    """Return True iff native directed-interval bounds prove the tube cannot contract."""
+    support = binding.native_support
+    if support is None:
+        return False
+    p_lo = _outward_float(interval[0], upward=False)
+    p_hi = _outward_float(interval[1], upward=True)
+    b_lo = np.asarray(
+        [_outward_float(lo, upward=False) for lo, _ in box], dtype=np.float64
+    )
+    b_hi = np.asarray(
+        [_outward_float(hi, upward=True) for _, hi in box], dtype=np.float64
+    )
+    c_lo = np.asarray(
+        [_outward_float(val, upward=False) for val in center], dtype=np.float64
+    )
+    c_hi = np.asarray(
+        [_outward_float(val, upward=True) for val in center], dtype=np.float64
+    )
+    rad_lo = np.asarray(
+        [_outward_float(val, upward=False) for val in radii], dtype=np.float64
+    )
+    rad_hi = np.asarray(
+        [_outward_float(val, upward=True) for val in radii], dtype=np.float64
+    )
+    w_lo = np.asarray(
+        [_outward_float(val, upward=False) for val in weights], dtype=np.float64
+    )
+    w_hi = np.asarray(
+        [_outward_float(val, upward=True) for val in weights], dtype=np.float64
+    )
+    r_lo = np.asarray(
+        [[_outward_float(val, upward=False) for val in row] for row in inverse],
+        dtype=np.float64,
+    )
+    r_hi = np.asarray(
+        [[_outward_float(val, upward=True) for val in row] for row in inverse],
+        dtype=np.float64,
+    )
+    if not (
+        np.isfinite(p_lo)
+        and np.isfinite(p_hi)
+        and np.all(np.isfinite(b_lo))
+        and np.all(np.isfinite(b_hi))
+        and np.all(np.isfinite(c_lo))
+        and np.all(np.isfinite(c_hi))
+        and np.all(np.isfinite(rad_lo))
+        and np.all(np.isfinite(rad_hi))
+        and np.all(np.isfinite(w_lo))
+        and np.all(np.isfinite(w_hi))
+        and np.all(rad_lo >= 0.0)
+        and np.all(w_lo >= 0.0)
+        and np.all(w_hi > 0.0)
+        and np.all(np.isfinite(r_lo))
+        and np.all(np.isfinite(r_hi))
+    ):
+        return False
+    screened = algebraic_continuation_tube(
+        binding.dimension,
+        support.equation_indices,
+        support.exponents,
+        support.coeff_lower,
+        support.coeff_upper,
+        support.unknown_columns,
+        binding.parameter_index,
+        p_lo,
+        p_hi,
+        b_lo,
+        b_hi,
+        r_lo,
+        r_hi,
+        center_lower=c_lo,
+        center_upper=c_hi,
+        radius_lower=rad_lo,
+        radius_upper=rad_hi,
+        weight_lower=w_lo,
+        weight_upper=w_hi,
+    )
+    return screened is not None and screened[0] == CERT_FALSE
+
+
 def _prove_tube(
     binding: _Binding,
     interval: _Range,
@@ -304,6 +427,11 @@ def _prove_tube(
     midpoint_radii = tuple(_mid_radius(bounds, resources) for bounds in box)
     center = tuple(midpoint for midpoint, _ in midpoint_radii)
     radii = tuple(radius for _, radius in midpoint_radii)
+    weights = tuple(radius or _ONE for radius in radii)
+    if resources.max_bits >= 64 and _screen_tube_native(
+        binding, interval, box, center, radii, weights, inverse
+    ):
+        return None
     center_box = (*((value, value) for value in center), interval)
     state_box = (*box, interval)
     values, derivatives = _polynomial_ranges(
@@ -323,7 +451,6 @@ def _prove_tube(
     matrix = tuple(tuple(mid for mid, _ in row) for row in matrix_bounds)
     matrix_radius = tuple(tuple(rad for _, rad in row) for row in matrix_bounds)
     majorant = family_majorant(matrix, matrix_radius, inverse, resources)
-    weights = tuple(radius or _ONE for radius in radii)
     weighted = _weighted_rows(majorant, weights, resources)
     theta = max(
         resources.divide(norm, w) for norm, w in zip(weighted, weights, strict=True)

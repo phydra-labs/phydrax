@@ -386,6 +386,7 @@ def _prepare_dp_holdout_and_rie() -> tuple[
         mechanism="gaussian",
         threshold=0.05,
         noise_scale=0.02,
+        minimum_holdout_size=199,
     )
     k0, k1, k2 = jr.split(jr.key(2026), 3)
     sample_cov_arr = jnp.asarray(sample_cov, dtype=jnp.float64)

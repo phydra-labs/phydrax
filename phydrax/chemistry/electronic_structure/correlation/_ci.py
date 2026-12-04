@@ -16,6 +16,7 @@ import numpy as np
 from jax import Array
 from jax.typing import ArrayLike
 
+from ...._compute import _quantum_domain as _native_quantum
 from ...._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from ...._strict import StrictModule
 from ...._trainable import NonTrainableState
@@ -286,15 +287,56 @@ class CASCIPlan(StrictModule, NonTrainableState):
                         - two[orbital_p, i, i, orbital_q]
                     )
         active_two = two[np.ix_(active, active, active, active)]
-        one_spin, antisymmetrized = _spin_orbital_integrals(effective_one, active_two)
-        determinants = _determinants(
-            len(self.active_orbitals),
-            self.active_alpha_electrons,
-            self.active_beta_electrons,
+        n_spatial = len(self.active_orbitals)
+        det_count = comb(n_spatial, self.active_alpha_electrons) * comb(
+            n_spatial, self.active_beta_electrons
         )
-        hamiltonian = jnp.asarray(
-            _hamiltonian_matrix(determinants, one_spin, antisymmetrized, core_energy)
-        )
+        if n_spatial <= 32 and _native_quantum.quantum_domain_compute_available():
+            if det_count > 512:
+                davidson = _native_quantum.fci_davidson(
+                    n_spatial,
+                    self.active_alpha_electrons,
+                    self.active_beta_electrons,
+                    core_energy,
+                    effective_one,
+                    active_two,
+                    root_count=self.root_count,
+                    residual_tolerance=self.residual_tolerance,
+                )
+                determinants = tuple(int(bits) for bits in davidson.determinant_bits)
+                successful = bool(davidson.converged) and bool(
+                    np.all(davidson.residuals <= self.residual_tolerance)
+                )
+                return CASCIResult(
+                    davidson.energies,
+                    davidson.eigenvectors,
+                    davidson.residuals,
+                    determinants,
+                    self.active_orbitals,
+                    successful,
+                    self.plan_id,
+                    integrals.store_id,
+                )
+            ham_np, det_bits_np = _native_quantum.fci_build_hamiltonian(
+                n_spatial,
+                self.active_alpha_electrons,
+                self.active_beta_electrons,
+                core_energy,
+                effective_one,
+                active_two,
+            )
+            determinants = tuple(int(bits) for bits in det_bits_np)
+            hamiltonian = jnp.asarray(ham_np)
+        else:
+            one_spin, antisymmetrized = _spin_orbital_integrals(effective_one, active_two)
+            determinants = _determinants(
+                n_spatial,
+                self.active_alpha_electrons,
+                self.active_beta_electrons,
+            )
+            hamiltonian = jnp.asarray(
+                _hamiltonian_matrix(determinants, one_spin, antisymmetrized, core_energy)
+            )
         solve = eigensolve(
             Eigenproblem(
                 DenseLinearOperator(

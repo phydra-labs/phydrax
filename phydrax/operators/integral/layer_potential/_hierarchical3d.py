@@ -19,6 +19,14 @@ from jax.typing import ArrayLike
 
 import phydrax.ein as ein
 
+from ...._compute._integral import (
+    aca_bem_galerkin_block,
+    aca_partial,
+    h2_block_partition,
+    h2_kdtree_build,
+    H2AdmissibilityKind,
+    integral_compute_available,
+)
 from ...._fingerprint import canonical_fingerprint
 from ...._strict import StrictModule
 from ...._trainable import NonTrainableState
@@ -364,6 +372,37 @@ def partially_pivoted_aca(
     first_row = np.asarray(first_raw, dtype=work_dtype)
     if not np.all(np.isfinite(first_row)):
         raise ValueError("ACA row evaluation produced non-finite values.")
+
+    if (
+        work_dtype
+        in (
+            np.dtype(np.float64),
+            np.dtype(np.complex128),
+        )
+        and integral_compute_available()
+    ):
+        native_aca = aca_partial(
+            rows,
+            cols,
+            evaluate_row,
+            evaluate_column,
+            is_complex=bool(np.issubdtype(work_dtype, np.complexfloating)),
+            tolerance=tol,
+            maximum_rank=max_rank,
+            recompress=recompress,
+            initial_row0=first_row,
+        )
+        return ACAFactorizationResult(
+            left_factor=jnp.asarray(native_aca.left_factor, dtype=work_dtype),
+            right_factor=jnp.asarray(native_aca.right_factor, dtype=work_dtype),
+            singular_values=jnp.asarray(native_aca.singular_values, dtype=real_dtype),
+            rank=native_aca.rank,
+            aca_rank=native_aca.aca_rank,
+            row_evaluations=native_aca.row_evaluations,
+            column_evaluations=native_aca.column_evaluations,
+            estimated_relative_error=native_aca.estimated_relative_error,
+            converged=native_aca.converged,
+        )
 
     rank_cap = min(rows, cols, max_rank)
     state = _ACARunState(
@@ -819,6 +858,33 @@ def _cluster_tree(
     policy: ScalarFastPolicy3D,
     /,
 ) -> tuple[list[_HostCluster], int]:
+    if integral_compute_available():
+        kd = h2_kdtree_build(
+            points,
+            regular_points=regular_points,
+            leaf_size=policy.leaf_size,
+            maximum_depth=policy.maximum_depth,
+            depth_error_message="Fast BEM cluster tree exceeded maximum_depth.",
+        )
+        clusters_native: list[_HostCluster] = []
+        for cid in range(kd.index_offsets.shape[0]):
+            start = int(kd.index_offsets[cid])
+            count = int(kd.index_counts[cid])
+            left = int(kd.left_children[cid])
+            right = int(kd.right_children[cid])
+            children: tuple[int, ...] = (left, right) if left >= 0 else ()
+            clusters_native.append(
+                _HostCluster(
+                    indices=kd.permutation[start : start + count].copy(),
+                    center=kd.centers[cid].copy(),
+                    diameter=float(kd.diameters[cid]),
+                    basis_scale=float(kd.basis_scales[cid]),
+                    depth=int(kd.depths[cid]),
+                    children=children,
+                )
+            )
+        return clusters_native, kd.root_index
+
     clusters: list[_HostCluster] = []
     eps = float(np.finfo(np.float64).eps)
 
@@ -870,6 +936,44 @@ def _block_partition(
     policy: ScalarFastPolicy3D,
     /,
 ) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
+    if integral_compute_available():
+        centers = np.stack([c.center for c in clusters], axis=0).astype(
+            np.float64, copy=False
+        )
+        diameters = np.asarray([c.diameter for c in clusters], dtype=np.float64)
+        child_offsets = np.empty((len(clusters) + 1,), dtype=np.int64)
+        child_offsets[0] = 0
+        children_list: list[int] = []
+        for idx, cluster in enumerate(clusters):
+            children_list.extend(cluster.children)
+            child_offsets[idx + 1] = len(children_list)
+        children_arr = np.asarray(children_list, dtype=np.int32)
+        far_t, far_s, near_t, near_s = h2_block_partition(
+            dim=centers.shape[1],
+            admissibility_kind=H2AdmissibilityKind.SPHERE,
+            admissibility=policy.admissibility,
+            maximum_blocks=policy.maximum_blocks,
+            target_root=root,
+            target_centers=centers,
+            target_lower=None,
+            target_upper=None,
+            target_diameters=diameters,
+            target_child_offsets=child_offsets,
+            target_children=children_arr,
+            source_root=root,
+            source_centers=centers,
+            source_lower=None,
+            source_upper=None,
+            source_diameters=diameters,
+            source_child_offsets=child_offsets,
+            source_children=children_arr,
+            capacity_error_message="Fast BEM block tree exceeded maximum_blocks.",
+        )
+        return (
+            list(zip(far_t.tolist(), far_s.tolist(), strict=True)),
+            list(zip(near_t.tolist(), near_s.tolist(), strict=True)),
+        )
+
     far: list[tuple[int, int]] = []
     near: list[tuple[int, int]] = []
 
@@ -1397,6 +1501,62 @@ def _provider_name(algorithm: ScalarFastAlgorithm3D, /) -> str:
             assert_never(unknown)
 
 
+def _galerkin_block_aca(
+    evaluator: _GalerkinBlockEvaluator3D,
+    t_idx: np.ndarray,
+    s_idx: np.ndarray,
+    formulation: BoundaryGalerkinFormulation,
+    *,
+    tolerance: float,
+    maximum_rank: int,
+    use_native: bool,
+) -> tuple[np.ndarray, np.ndarray, int, float, bool]:
+    if use_native:
+        native = aca_bem_galerkin_block(
+            regular_points=evaluator.regular_points,
+            regular_weights=evaluator.regular_weights,
+            exception_keys=evaluator.exception_keys,
+            exception_values=evaluator.exception_values,
+            areas=evaluator.areas,
+            strong_formulation=formulation == "strong",
+            target_indices=t_idx,
+            source_indices=s_idx,
+            tolerance=tolerance,
+            maximum_rank=maximum_rank,
+            recompress=True,
+        )
+        return (
+            np.asarray(native.left_factor, dtype=np.float64),
+            np.asarray(native.right_factor, dtype=np.float64),
+            native.rank,
+            native.estimated_relative_error,
+            native.converged,
+        )
+
+    def eval_row(row: int, ti: np.ndarray = t_idx, si: np.ndarray = s_idx) -> np.ndarray:
+        return evaluator.evaluate_row(ti, si, row, formulation)
+
+    def eval_col(col: int, ti: np.ndarray = t_idx, si: np.ndarray = s_idx) -> np.ndarray:
+        return evaluator.evaluate_column(ti, si, col, formulation)
+
+    aca = partially_pivoted_aca(
+        t_idx.size,
+        s_idx.size,
+        eval_row,
+        eval_col,
+        tolerance=tolerance,
+        maximum_rank=maximum_rank,
+        recompress=True,
+    )
+    return (
+        np.asarray(aca.left_factor, dtype=np.float64),
+        np.asarray(aca.right_factor, dtype=np.float64),
+        aca.rank,
+        aca.estimated_relative_error,
+        aca.converged,
+    )
+
+
 def _compress_h_blocks(
     clusters: list[_HostCluster],
     far_pairs: list[tuple[int, int]],
@@ -1411,43 +1571,31 @@ def _compress_h_blocks(
     entries: list[tuple[int, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
     maximum_rank = 0
     maximum_error = 0.0
+    use_native = integral_compute_available()
     for target_index, source_index in far_pairs:
         target = clusters[target_index]
         source = clusters[source_index]
         t_idx = target.indices
         s_idx = source.indices
-
-        def eval_row(
-            row: int, ti: np.ndarray = t_idx, si: np.ndarray = s_idx
-        ) -> np.ndarray:
-            return evaluator.evaluate_row(ti, si, row, policy.formulation)
-
-        def eval_col(
-            col: int, ti: np.ndarray = t_idx, si: np.ndarray = s_idx
-        ) -> np.ndarray:
-            return evaluator.evaluate_column(ti, si, col, policy.formulation)
-
-        aca = partially_pivoted_aca(
-            t_idx.size,
-            s_idx.size,
-            eval_row,
-            eval_col,
+        left_host, right_host, rank, rel_err, converged = _galerkin_block_aca(
+            evaluator,
+            t_idx,
+            s_idx,
+            policy.formulation,
             tolerance=policy.tolerance,
             maximum_rank=policy.maximum_rank,
-            recompress=True,
+            use_native=use_native,
         )
-        if not aca.converged:
+        if not converged:
             raise ValueError(
                 "H-matrix far block exhausted maximum_rank without meeting tolerance."
             )
-        if aca.estimated_relative_error > policy.tolerance:
+        if rel_err > policy.tolerance:
             raise ValueError("H-matrix far block did not meet tolerance.")
-        left_host = np.asarray(aca.left_factor, dtype=np.float64)
-        right_host = np.asarray(aca.right_factor, dtype=np.float64)
         depth_key = max(target.depth, source.depth)
         entries.append((depth_key, t_idx, s_idx, left_host, right_host))
-        maximum_rank = max(maximum_rank, aca.rank)
-        maximum_error = max(maximum_error, aca.estimated_relative_error)
+        maximum_rank = max(maximum_rank, rank)
+        maximum_error = max(maximum_error, rel_err)
     return entries, maximum_rank, maximum_error
 
 
@@ -1466,39 +1614,27 @@ def _compress_h2_couplings(
     maximum_error = 0.0
     tiny = float(np.finfo(np.float64).tiny)
     aca_tol = min(0.25 * policy.tolerance, policy.tolerance)
+    use_native = integral_compute_available()
 
     for target_index, source_index in far_pairs:
         target = clusters[target_index]
         source = clusters[source_index]
         t_idx = target.indices
         s_idx = source.indices
-
-        def eval_row(
-            row: int, ti: np.ndarray = t_idx, si: np.ndarray = s_idx
-        ) -> np.ndarray:
-            return evaluator.evaluate_row(ti, si, row, "weak")
-
-        def eval_col(
-            col: int, ti: np.ndarray = t_idx, si: np.ndarray = s_idx
-        ) -> np.ndarray:
-            return evaluator.evaluate_column(ti, si, col, "weak")
-
-        aca = partially_pivoted_aca(
-            t_idx.size,
-            s_idx.size,
-            eval_row,
-            eval_col,
+        u_aca, v_aca, aca_rank, aca_rel_err, converged = _galerkin_block_aca(
+            evaluator,
+            t_idx,
+            s_idx,
+            "weak",
             tolerance=aca_tol,
             maximum_rank=policy.maximum_rank,
-            recompress=True,
+            use_native=use_native,
         )
-        if not aca.converged:
+        if not converged:
             raise ValueError(
                 f"{algorithm} far block exhausted maximum_rank during ACA compression."
             )
-        u_aca = np.asarray(aca.left_factor, dtype=np.float64)
-        v_aca = np.asarray(aca.right_factor, dtype=np.float64)
-        if aca.rank == 0:
+        if aca_rank == 0:
             coupling = np.zeros(
                 (
                     nested.cluster_ranks[target_index],
@@ -1535,7 +1671,7 @@ def _compress_h2_couplings(
                 0.0,
             )
             proj_rel_error = sqrt(err_norm_sq / block_norm_sq)
-            relative_error = aca.estimated_relative_error + proj_rel_error
+            relative_error = aca_rel_err + proj_rel_error
         if relative_error > policy.tolerance:
             raise ValueError(
                 f"{algorithm} interpolation order did not meet the block tolerance."

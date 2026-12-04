@@ -8,7 +8,7 @@ import abc
 import enum
 import itertools
 from collections import deque
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 
 import equinox as eqx
 import jax
@@ -917,6 +917,7 @@ def discover_ges(
         if not np.all(np.asarray(dataset.observed_mask(variable.name))[active]):
             raise ValueError("GES requires complete observations for every variable.")
     names = dataset.schema.names
+    name_to_index = {name: position for position, name in enumerate(names)}
     if len(names) > 8:
         raise ValueError("Exact equivalence-class GES is bounded to eight variables.")
     indices = _active_indices(dataset, sample_indices)
@@ -930,7 +931,10 @@ def discover_ges(
         maximum_extensions=plan.resources.maximum_extensions,
     )
     current_score = _gaussian_bic_score(
-        matrix, current.extensions[0], plan.penalty_discount
+        matrix,
+        current.extensions[0],
+        plan.penalty_discount,
+        name_to_index=name_to_index,
     )
     candidates_evaluated = 0
     extension_resource_limited = False
@@ -941,7 +945,7 @@ def discover_ges(
             candidate_classes: dict[str, tuple[float, CausalCPDAG, tuple[str, str]]] = {}
             for extension in current.extensions:
                 skeleton = {
-                    _pair(dataset.schema, source, target)
+                    _pair_indexed(name_to_index, source, target)
                     for source, target in extension.directed_edges
                 }
                 if phase == "forward":
@@ -950,7 +954,7 @@ def discover_ges(
                         for source in names
                         for target in names
                         if source != target
-                        and _pair(dataset.schema, source, target) not in skeleton
+                        and _pair_indexed(name_to_index, source, target) not in skeleton
                     )
                 else:
                     raw_candidates = iter(extension.directed_edges)
@@ -986,7 +990,12 @@ def discover_ges(
                     )
                     if cpdag.graph_id in candidate_classes:
                         continue
-                    score = _gaussian_bic_score(matrix, dag, plan.penalty_discount)
+                    score = _gaussian_bic_score(
+                        matrix,
+                        dag,
+                        plan.penalty_discount,
+                        name_to_index=name_to_index,
+                    )
                     candidate_classes[cpdag.graph_id] = (score, cpdag, (source, target))
             for candidate in candidate_classes.values():
                 if best is None or candidate[0] > best[0]:
@@ -1088,12 +1097,19 @@ def _learn_skeleton(
 ]:
     _validate_discovery_dataset(dataset)
     names = dataset.schema.names
+    name_to_index = {name: position for position, name in enumerate(names)}
+    forbidden_adjacencies = set(knowledge.forbidden_adjacencies)
+    required_adjacencies = set(knowledge.required_adjacencies)
     adjacency = {
-        _pair(dataset.schema, left, right)
+        (left, right)
         for left, right in itertools.combinations(names, 2)
-        if _pair(dataset.schema, left, right) not in knowledge.forbidden_adjacencies
+        if (left, right) not in forbidden_adjacencies
     }
-    adjacency.update(knowledge.required_adjacencies)
+    adjacency.update(required_adjacencies)
+    degree = [0] * len(names)
+    for left, right in adjacency:
+        degree[name_to_index[left]] += 1
+        degree[name_to_index[right]] += 1
     # Only successful CI results populate this map; () records marginal independence.
     separators: dict[tuple[str, str], tuple[str, ...]] = {}
     evidence: list[SeparationEvidence] = []
@@ -1101,31 +1117,34 @@ def _learn_skeleton(
     status = DiscoveryStatus.SUCCESS
     reason = "Constraint-based skeleton search completed."
     for depth in range(resources.maximum_conditioning_depth + 1):
-        snapshot = set(adjacency)
+        ordered_snapshot = sorted(
+            adjacency,
+            key=lambda pair: (name_to_index[pair[0]], name_to_index[pair[1]]),
+        )
+        snapshot_neighbors: list[list[str]] = []
+        if not exhaustive_candidates:
+            snapshot_neighbors = [[] for _ in range(len(names))]
+            for left, right in ordered_snapshot:
+                snapshot_neighbors[name_to_index[left]].append(right)
+                snapshot_neighbors[name_to_index[right]].append(left)
         # Keep the query snapshot fixed, even when successful removals must
         # be returned after an interruption at this depth.
         removals: set[tuple[str, str]] = set()
-        for left, right in sorted(
-            snapshot,
-            key=lambda pair: (
-                dataset.schema.index(pair[0]),
-                dataset.schema.index(pair[1]),
-            ),
-        ):
-            if (left, right) in knowledge.required_adjacencies:
+        for left, right in ordered_snapshot:
+            if (left, right) in required_adjacencies:
                 continue
             if exhaustive_candidates:
-                pools = [tuple(node for node in names if node not in {left, right})]
+                pools = [tuple(node for node in names if node != left and node != right)]
             else:
                 left_neighbors = tuple(
                     node
-                    for node in names
-                    if node != right and _pair(dataset.schema, left, node) in snapshot
+                    for node in snapshot_neighbors[name_to_index[left]]
+                    if node != right
                 )
                 right_neighbors = tuple(
                     node
-                    for node in names
-                    if node != left and _pair(dataset.schema, right, node) in snapshot
+                    for node in snapshot_neighbors[name_to_index[right]]
+                    if node != left
                 )
                 pools = [left_neighbors, right_neighbors]
             tested_sets: set[tuple[str, ...]] = set()
@@ -1133,10 +1152,7 @@ def _learn_skeleton(
             for pool in pools:
                 if len(pool) < depth:
                     continue
-                for conditioned in itertools.combinations(pool, depth):
-                    canonical_conditioned = tuple(
-                        node for node in names if node in set(conditioned)
-                    )
+                for canonical_conditioned in itertools.combinations(pool, depth):
                     if canonical_conditioned in tested_sets:
                         continue
                     tested_sets.add(canonical_conditioned)
@@ -1183,10 +1199,12 @@ def _learn_skeleton(
                         break
                 if separated:
                     break
-        adjacency.difference_update(removals)
-        if not removals and all(
-            sum(node in edge for edge in adjacency) <= depth for node in names
-        ):
+        if removals:
+            adjacency.difference_update(removals)
+            for left, right in removals:
+                degree[name_to_index[left]] -= 1
+                degree[name_to_index[right]] -= 1
+        elif max(degree, default=0) <= depth:
             break
     return adjacency, separators, tuple(evidence), tests, status, reason
 
@@ -1196,10 +1214,15 @@ def _unshielded_triples(
     adjacency: set[tuple[str, str]],
 ) -> Iterator[tuple[str, str, str]]:
     names = schema.names
+    name_to_index = {name: position for position, name in enumerate(names)}
     for middle in names:
-        neighbors = [node for node in names if _pair(schema, node, middle) in adjacency]
+        neighbors = [
+            node
+            for node in names
+            if node != middle and _pair_indexed(name_to_index, node, middle) in adjacency
+        ]
         for left, right in itertools.combinations(neighbors, 2):
-            if _pair(schema, left, right) not in adjacency:
+            if _pair_indexed(name_to_index, left, right) not in adjacency:
                 yield left, middle, right
 
 
@@ -1519,6 +1542,12 @@ def _rbf_kernel(values: np.ndarray, bandwidth: float) -> np.ndarray:
     return np.exp(-0.5 * squared / (bandwidth * bandwidth))
 
 
+def _pair_indexed(
+    name_to_index: Mapping[str, int], left: str, right: str
+) -> tuple[str, str]:
+    return (left, right) if name_to_index[left] < name_to_index[right] else (right, left)
+
+
 def _pair(schema: CausalSchema, left: str, right: str) -> tuple[str, str]:
     return (left, right) if schema.index(left) < schema.index(right) else (right, left)
 
@@ -1527,11 +1556,20 @@ def _canonical_pairs(
     schema: CausalSchema,
     edges: Iterable[tuple[str, str]],
 ) -> tuple[tuple[str, str], ...]:
-    canonical = {_pair(schema, left, right) for left, right in edges}
-    if any(left == right for left, right in canonical):
-        raise ValueError("Background knowledge self-edges are invalid.")
+    name_to_index = {name: position for position, name in enumerate(schema.names)}
+    canonical: set[tuple[str, str]] = set()
+    for left, right in edges:
+        if left not in name_to_index:
+            raise KeyError(f"Unknown causal variable {left!r}.")
+        if right not in name_to_index:
+            raise KeyError(f"Unknown causal variable {right!r}.")
+        if left == right:
+            raise ValueError("Background knowledge self-edges are invalid.")
+        canonical.add(_pair_indexed(name_to_index, left, right))
     return tuple(
-        sorted(canonical, key=lambda edge: (schema.index(edge[0]), schema.index(edge[1])))
+        sorted(
+            canonical, key=lambda edge: (name_to_index[edge[0]], name_to_index[edge[1]])
+        )
     )
 
 
@@ -1539,14 +1577,19 @@ def _canonical_directed(
     schema: CausalSchema,
     edges: Iterable[tuple[str, str]],
 ) -> tuple[tuple[str, str], ...]:
+    name_to_index = {name: position for position, name in enumerate(schema.names)}
     canonical = set(edges)
     for source, target in canonical:
-        schema.index(source)
-        schema.index(target)
+        if source not in name_to_index:
+            raise KeyError(f"Unknown causal variable {source!r}.")
+        if target not in name_to_index:
+            raise KeyError(f"Unknown causal variable {target!r}.")
         if source == target:
             raise ValueError("Background knowledge self-orientations are invalid.")
     return tuple(
-        sorted(canonical, key=lambda edge: (schema.index(edge[0]), schema.index(edge[1])))
+        sorted(
+            canonical, key=lambda edge: (name_to_index[edge[0]], name_to_index[edge[1]])
+        )
     )
 
 
@@ -1572,15 +1615,27 @@ def _gaussian_bic_score(
     matrix: np.ndarray,
     graph: CausalDAG,
     penalty_discount: float,
+    *,
+    name_to_index: Mapping[str, int] | None = None,
 ) -> float:
+    names = graph.schema.names
+    index = (
+        {name: position for position, name in enumerate(names)}
+        if name_to_index is None
+        else name_to_index
+    )
+    parents_by_target: list[list[int]] = [[] for _ in range(len(names))]
+    for source, target in graph.directed_edges:
+        parents_by_target[index[target]].append(index[source])
     n_samples = matrix.shape[0]
+    ones = np.ones((n_samples, 1), dtype=np.float64)
+    log_n_samples = np.log(n_samples)
     score = 0.0
-    for target_index, target in enumerate(graph.schema.names):
-        parent_indices = [graph.schema.index(parent) for parent in graph.parents(target)]
+    for target_index, parent_indices in enumerate(parents_by_target):
         design = (
-            np.ones((n_samples, 1))
+            ones
             if not parent_indices
-            else np.column_stack((np.ones((n_samples,)), matrix[:, parent_indices]))
+            else np.column_stack((ones, matrix[:, parent_indices]))
         )
         outcome = matrix[:, target_index]
         residual = outcome - design @ np.linalg.lstsq(design, outcome, rcond=None)[0]
@@ -1590,7 +1645,7 @@ def _gaussian_bic_score(
         parameters = design.shape[1] + 1
         score += -0.5 * (
             n_samples * (np.log(2.0 * np.pi * variance) + 1.0)
-            + penalty_discount * parameters * np.log(n_samples)
+            + penalty_discount * parameters * log_n_samples
         )
     return score
 

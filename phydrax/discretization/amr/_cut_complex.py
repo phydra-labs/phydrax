@@ -748,6 +748,58 @@ def _fragment_face_key(face: _Face) -> tuple[tuple[Any, ...], ...]:
     return tuple(sorted((vertex.key for vertex in face.vertices), key=repr))
 
 
+def _unpack_native_amr_3d_vertices(
+    native_cell: Any, max_level: int, subdivision: int, /
+) -> list[_Vertex]:
+    vertices: list[_Vertex] = []
+    for idx in range(native_cell.vertex_points.shape[0]):
+        grid = native_cell.vertex_grid_keys[idx]
+        if native_cell.vertex_is_cut[idx]:
+            first = (
+                "grid",
+                int(grid[0]),
+                int(grid[1]),
+                int(grid[2]),
+                max_level,
+                subdivision,
+            )
+            second = (
+                "grid",
+                int(grid[3]),
+                int(grid[4]),
+                int(grid[5]),
+                max_level,
+                subdivision,
+            )
+            key: tuple[Any, ...] = (
+                "edge",
+                first,
+                second,
+                round(float(native_cell.vertex_edge_frac[idx]), 15),
+            )
+            phi_val = 0.0
+        else:
+            key = (
+                "grid",
+                int(grid[0]),
+                int(grid[1]),
+                int(grid[2]),
+                max_level,
+                subdivision,
+            )
+            phi_val = 1.0
+        vertices.append(
+            _Vertex(
+                key,
+                native_cell.vertex_references[idx],
+                native_cell.vertex_points[idx],
+                phi_val,
+                int(native_cell.vertex_body_tags[idx]),
+            )
+        )
+    return vertices
+
+
 def _cell_components(
     fragments: tuple[_Fragment, ...],
 ) -> tuple[tuple[int, ...], ...]:
@@ -1241,6 +1293,86 @@ class MultivaluedCutCellPlan(StrictModule, NonTrainableState):
                 raise ValueError(
                     "Cut topology is unresolved because a sampled predicate is within tolerance."
                 )
+            from ..._meshcore._wave2_meshing import amr_cut_cell_3d
+
+            native_cell = amr_cut_cell_3d(
+                np.asarray(cell_coordinate, dtype=np.int64),
+                divisions,
+                cell_lower,
+                cell_upper,
+                tolerance,
+                references,
+                points,
+                np.asarray(phi, dtype=np.float64),
+                np.asarray(tags, dtype=np.int32),
+            )
+            if native_cell is not None:
+                comp_count = native_cell.comp_measures.shape[0]
+                full_volume = native_cell.full_measure
+                fluid_volume = native_cell.fluid_measure
+                defect = abs(fluid_volume + (full_volume - fluid_volume) - full_volume)
+                volume_defects.append(defect)
+                if comp_count == 0:
+                    covered_cells += 1
+                    continue
+                if fluid_volume < full_volume - tolerance:
+                    cut_cells += 1
+                else:
+                    regular_cells += 1
+                if comp_count > self.resources.maximum_components_per_cell:
+                    raise ValueError("Cut cell exceeds maximum_components_per_cell.")
+                if comp_count > 1:
+                    multivalued_cells += 1
+                local_verts = _unpack_native_amr_3d_vertices(
+                    native_cell, len(hierarchy.levels) - 1, self.subdivision
+                )
+                for slot in range(comp_count):
+                    f0 = int(native_cell.comp_face_offsets[slot])
+                    f1 = int(native_cell.comp_face_offsets[slot + 1])
+                    shell_native: list[_Face] = []
+                    for f_idx in range(f0, f1):
+                        fv0 = int(native_cell.face_vertex_offsets[f_idx])
+                        fv1 = int(native_cell.face_vertex_offsets[f_idx + 1])
+                        face_verts = tuple(
+                            local_verts[int(vid)]
+                            for vid in native_cell.face_vertices[fv0:fv1]
+                        )
+                        shell_native.append(
+                            _Face(
+                                face_verts,
+                                int(native_cell.face_kinds[f_idx]),
+                                int(native_cell.face_axes[f_idx]),
+                                int(native_cell.face_sides[f_idx]),
+                                int(native_cell.face_body_tags[f_idx]),
+                            )
+                        )
+                    volume_val = float(native_cell.comp_measures[slot])
+                    if len(shell_native) < 4 or volume_val <= tolerance:
+                        raise ValueError(
+                            "Cut component shell is incomplete or zero measure."
+                        )
+                    loops = tuple(
+                        tuple(global_vertex(vertex) for vertex in face.vertices)
+                        for face in shell_native
+                    )
+                    s0 = int(native_cell.comp_simplex_offsets[slot])
+                    s1 = int(native_cell.comp_simplex_offsets[slot + 1])
+                    tets_native = [
+                        native_cell.simplex_points[s_idx].copy()
+                        for s_idx in range(s0, s1)
+                    ]
+                    if not tets_native:
+                        raise ValueError("Cut component tetrahedralization is empty.")
+                    component_faces.append(loops)
+                    component_levels.append(level_index)
+                    component_coordinates.append(cell_coordinate)
+                    component_slots.append(slot)
+                    component_volumes.append(volume_val)
+                    component_centers.append(native_cell.comp_centroids[slot].copy())
+                    component_fractions.append(volume_val / full_volume)
+                    component_tetrahedra.append(tets_native)
+                    component_shells.append(tuple(shell_native))
+                continue
             sample_lookup = {index: offset for offset, index in enumerate(sample_indices)}
             sample_keys = {
                 index: (

@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+import threading
+import weakref
 from collections.abc import Sequence
 from fractions import Fraction
 from typing import Any, cast, final, Literal
@@ -17,6 +19,7 @@ from jax import Array
 from jax.core import Tracer
 
 from .._bvh import PackedBVH, point_select_leaf_items, prepare_bvh
+from .._bvh_native import PolyhedralCellLocator
 from .._fingerprint import canonical_fingerprint
 from .._geometry_predicates import (
     orient2d,
@@ -24,6 +27,7 @@ from .._geometry_predicates import (
     PredicateMode,
     PredicateResult,
 )
+from .._meshcore import meshcore_available
 from .._strict import StrictModule
 from .._trainable import NonTrainableState
 from ..geometry.simplicial import MeshRegion
@@ -778,6 +782,54 @@ class PreparedPolyhedralCellMap(StrictModule, NonTrainableState):
         ).compile()
 
 
+_NATIVE_POLYHEDRAL_LOCATORS_LOCK = threading.Lock()
+_NATIVE_POLYHEDRAL_LOCATORS: dict[int, PolyhedralCellLocator] = {}
+
+
+def _release_native_polyhedral_locator(key: int, /) -> None:
+    with _NATIVE_POLYHEDRAL_LOCATORS_LOCK:
+        native = _NATIVE_POLYHEDRAL_LOCATORS.pop(key, None)
+    if native is not None:
+        native.close()
+
+
+def _native_polyhedral_locator(
+    locator: PreparedPolyhedralCellLocator, /
+) -> PolyhedralCellLocator:
+    key = id(locator)
+    with _NATIVE_POLYHEDRAL_LOCATORS_LOCK:
+        existing = _NATIVE_POLYHEDRAL_LOCATORS.get(key)
+        if existing is not None and not existing.closed:
+            return existing
+    cell_triangles = locator.cell_map.cell_triangles
+    offsets = np.empty((len(cell_triangles) + 1,), dtype=np.int64)
+    offsets[0] = 0
+    flat_tris: list[tuple[int, int, int]] = []
+    for index, tris in enumerate(cell_triangles):
+        flat_tris.extend(tris)
+        offsets[index + 1] = len(flat_tris)
+    tri_vertices = (
+        np.asarray(flat_tris, dtype=np.int32).reshape((-1, 3))
+        if flat_tris
+        else np.empty((0, 3), dtype=np.int32)
+    )
+    created = PolyhedralCellLocator(
+        np.asarray(locator.coordinates, dtype=np.float64),
+        offsets,
+        tri_vertices,
+        cell_lower=np.asarray(locator.cell_map.cell_lower, dtype=np.float64),
+        cell_upper=np.asarray(locator.cell_map.cell_upper, dtype=np.float64),
+    )
+    with _NATIVE_POLYHEDRAL_LOCATORS_LOCK:
+        existing = _NATIVE_POLYHEDRAL_LOCATORS.get(key)
+        if existing is not None and not existing.closed:
+            created.close()
+            return existing
+        _NATIVE_POLYHEDRAL_LOCATORS[key] = created
+        weakref.finalize(locator, _release_native_polyhedral_locator, key)
+        return created
+
+
 @final
 class PreparedPolyhedralCellLocator(AbstractCellLocator, NonTrainableState):
     """Locate every authored polyhedral cell with exact boundary predicates."""
@@ -984,70 +1036,87 @@ class PreparedPolyhedralCellLocator(AbstractCellLocator, NonTrainableState):
                     "cell_mask must contain one boolean per polyhedral cell."
                 )
         finite = np.all(np.isfinite(values), axis=1)
-        located: list[list[int]] = []
-        complete = np.ones((values.shape[0],), dtype=np.bool_)
-        coordinates = np.asarray(self.coordinates, dtype=np.float64)
-        for point_index, point in enumerate(values):
-            cells: list[int] = []
-            if not finite[point_index]:
-                complete[point_index] = False
-                located.append(cells)
-                continue
-            target = np.asarray(point, dtype=np.float64)
-            exact_target: _ExactPoint3 | None = (
-                None
-                if not self.cell_map.exact_geometry
-                else (
-                    Fraction(float(target[0])),
-                    Fraction(float(target[1])),
-                    Fraction(float(target[2])),
+        if not self.cell_map.exact_geometry and meshcore_available():
+            native = _native_polyhedral_locator(self).locate(values, cell_mask=mask)
+            candidate_cells = native.cells
+            width = candidate_cells.shape[1]
+            count = native.counts
+            if width > 0:
+                cell_ids = candidate_cells[:, 0]
+                candidate_reference = np.where(
+                    candidate_cells[:, :, None] >= 0,
+                    values[:, None, :],
+                    0.0,
                 )
-            )
-            candidates, valid, search_complete = point_select_leaf_items(
-                jnp.asarray(target[None]),
-                bvh=self.bvh,
-                maximum_candidates=self.cell_map.cell_count,
-                tolerance=0.0,
-            )
-            complete[point_index] = bool(np.asarray(search_complete[0]))
-            for cell in np.asarray(candidates[0])[np.asarray(valid[0])]:
-                cell_index = int(cell)
-                if not mask[cell_index]:
+            else:
+                cell_ids = np.full((values.shape[0],), -1, dtype=np.int32)
+                candidate_reference = np.zeros((values.shape[0], 0, 3), dtype=np.float64)
+            complete = finite
+        else:
+            located: list[list[int]] = []
+            complete = np.ones((values.shape[0],), dtype=np.bool_)
+            coordinates = np.asarray(self.coordinates, dtype=np.float64)
+            for point_index, point in enumerate(values):
+                cells: list[int] = []
+                if not finite[point_index]:
+                    complete[point_index] = False
+                    located.append(cells)
                     continue
-                crossings = 0
-                touching = False
-                for triangle_ids in self.cell_map.cell_triangles[cell_index]:
-                    if self.cell_map.exact_geometry:
-                        if exact_target is None:
-                            raise RuntimeError(
-                                "Exact polyhedral coordinates require an exact query point."
+                target = np.asarray(point, dtype=np.float64)
+                exact_target: _ExactPoint3 | None = (
+                    None
+                    if not self.cell_map.exact_geometry
+                    else (
+                        Fraction(float(target[0])),
+                        Fraction(float(target[1])),
+                        Fraction(float(target[2])),
+                    )
+                )
+                candidates, valid, search_complete = point_select_leaf_items(
+                    jnp.asarray(target[None]),
+                    bvh=self.bvh,
+                    maximum_candidates=self.cell_map.cell_count,
+                    tolerance=0.0,
+                )
+                complete[point_index] = bool(np.asarray(search_complete[0]))
+                for cell in np.asarray(candidates[0])[np.asarray(valid[0])]:
+                    cell_index = int(cell)
+                    if not mask[cell_index]:
+                        continue
+                    crossings = 0
+                    touching = False
+                    for triangle_ids in self.cell_map.cell_triangles[cell_index]:
+                        if self.cell_map.exact_geometry:
+                            if exact_target is None:
+                                raise RuntimeError(
+                                    "Exact polyhedral coordinates require an exact query point."
+                                )
+                            crossing, contact = _triangle_membership_exact(
+                                exact_target,
+                                triangle_ids,
+                                self.cell_map.exact_coordinates,
                             )
-                        crossing, contact = _triangle_membership_exact(
-                            exact_target,
-                            triangle_ids,
-                            self.cell_map.exact_coordinates,
-                        )
-                    else:
-                        crossing, contact = _triangle_membership(
-                            target, coordinates[np.asarray(triangle_ids)]
-                        )
-                    crossings += int(crossing)
-                    touching |= contact
-                if touching or crossings % 2:
-                    cells.append(cell_index)
-            located.append(cells)
-        width = max((len(cells) for cells in located), default=0)
-        candidate_cells = np.full((values.shape[0], width), -1, dtype=np.int32)
-        candidate_reference = np.zeros((values.shape[0], width, 3), dtype=np.float64)
-        count = np.asarray([len(cells) for cells in located], dtype=np.int32)
-        cell_ids = np.full((values.shape[0],), -1, dtype=np.int32)
-        for point_index, cells in enumerate(located):
-            if not cells:
-                continue
-            cells.sort()
-            candidate_cells[point_index, : len(cells)] = cells
-            candidate_reference[point_index, : len(cells)] = values[point_index]
-            cell_ids[point_index] = cells[0]
+                        else:
+                            crossing, contact = _triangle_membership(
+                                target, coordinates[np.asarray(triangle_ids)]
+                            )
+                        crossings += int(crossing)
+                        touching |= contact
+                    if touching or crossings % 2:
+                        cells.append(cell_index)
+                located.append(cells)
+            width = max((len(cells) for cells in located), default=0)
+            candidate_cells = np.full((values.shape[0], width), -1, dtype=np.int32)
+            candidate_reference = np.zeros((values.shape[0], width, 3), dtype=np.float64)
+            count = np.asarray([len(cells) for cells in located], dtype=np.int32)
+            cell_ids = np.full((values.shape[0],), -1, dtype=np.int32)
+            for point_index, cells in enumerate(located):
+                if not cells:
+                    continue
+                cells.sort()
+                candidate_cells[point_index, : len(cells)] = cells
+                candidate_reference[point_index, : len(cells)] = values[point_index]
+                cell_ids[point_index] = cells[0]
         inside = (count > 0) & complete & finite
         status = np.where(
             ~finite,

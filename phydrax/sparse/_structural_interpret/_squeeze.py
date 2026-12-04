@@ -5,6 +5,9 @@ from jax._src.core import JaxprEqn
 
 from ._common import (
     _index_sets,
+    _native_get_id,
+    _native_set_id,
+    _native_store,
     _propagate_const_unary,
     StateBounds,
     StateConsts,
@@ -37,7 +40,14 @@ def _prop_squeeze(
 
     https://docs.jax.dev/en/latest/_autosummary/jax.lax.squeeze.html
     """
-    state_indices[eqn.outvars[0]] = _index_sets(state_indices, eqn.invars[0])
+    if _native_store(state_indices) is not None:
+        _native_set_id(
+            state_indices,
+            eqn.outvars[0],
+            _native_get_id(state_indices, eqn.invars[0]),
+        )
+    else:
+        state_indices[eqn.outvars[0]] = _index_sets(state_indices, eqn.invars[0])
     dims = eqn.params["dimensions"]
     _propagate_const_unary(
         eqn, state_consts, lambda v: np.squeeze(v, axis=dims), state_bounds

@@ -10,7 +10,57 @@ from typing import Any, NamedTuple
 
 import numpy as np
 
+from .._meshcore._algebraic_cert import (
+    exact_integer_matmul,
+    exact_integer_snf,
+    NativeSnfStats,
+    SNF_LIMIT_BITS,
+    SNF_LIMIT_ENTRIES,
+    SNF_LIMIT_NONE,
+    SNF_LIMIT_OPERATIONS,
+)
 from ..linalg._exact import solve_exact
+
+
+_NATIVE_WORK_INT64_MAX = (1 << 62) - 1
+
+
+def _native_work_limits(
+    work: _IntegerWork | None, /
+) -> tuple[int, int, int, int, int, int, int] | None:
+    if work is None:
+        return None
+    values = (
+        work.max_entries,
+        work.max_operations,
+        work.max_bits,
+        work.operations,
+        work.peak_bits,
+        work.peak_dense_entries,
+        work.trace_entries,
+    )
+    if any(value < 0 or value > _NATIVE_WORK_INT64_MAX for value in values) or any(
+        value == 0 for value in values[:3]
+    ):
+        return None
+    return values
+
+
+def _apply_native_work_stats(work: _IntegerWork, stats: NativeSnfStats, /) -> None:
+    work.operations = stats.operations
+    work.peak_bits = stats.peak_bits
+    work.peak_dense_entries = stats.peak_dense_entries
+    work.trace_entries = stats.trace_entries
+    if stats.limit_hit == SNF_LIMIT_OPERATIONS:
+        raise work.resource_error("Integer Smith reduction exceeds max_operations.")
+    if stats.limit_hit == SNF_LIMIT_ENTRIES:
+        raise work.resource_error(
+            "Integer Smith workspace exceeds max_reduction_entries."
+        )
+    if stats.limit_hit == SNF_LIMIT_BITS:
+        raise work.resource_error(
+            "Integer Smith coefficient exceeds max_rational_bit_length."
+        )
 
 
 def _integer_matrix(values: Any, /) -> np.ndarray:
@@ -32,6 +82,13 @@ def exact_integer_rank(values: Any, /) -> int:
 
     matrix = _integer_matrix(values)
     rows, columns = matrix.shape
+    if rows == 0 or columns == 0:
+        return 0
+    from ..backends.flint import _integer_rank_with_module, optional_flint_module
+
+    flint_module = optional_flint_module()
+    if flint_module is not None:
+        return _integer_rank_with_module(flint_module, matrix)
     rank = 0
     previous_pivot = 1
     for column in range(columns):
@@ -77,6 +134,16 @@ def exact_integer_determinant(values: Sequence[Sequence[int]] | np.ndarray, /) -
         raise ValueError("Exact determinants require a square rank-two matrix.")
     matrix = _integer_matrix(array)
     size = matrix.shape[0]
+    if size == 0:
+        return 1
+    from ..backends.flint import (
+        _integer_determinant_with_module,
+        optional_flint_module,
+    )
+
+    flint_module = optional_flint_module()
+    if flint_module is not None:
+        return _integer_determinant_with_module(flint_module, matrix)
     sign = 1
     previous_pivot = 1
     for column in range(size):
@@ -99,7 +166,7 @@ def exact_integer_determinant(values: Sequence[Sequence[int]] | np.ndarray, /) -
                 matrix[row, target_column] = numerator // previous_pivot
             matrix[row, column] = 0
         previous_pivot = pivot
-    return sign * int(matrix[size - 1, size - 1]) if size else 1
+    return sign * int(matrix[size - 1, size - 1])
 
 
 class _IntegerWork:
@@ -155,6 +222,14 @@ class _IntegerWork:
         return self.integer(left * right)
 
     def matmul(self, left: np.ndarray, right: np.ndarray, /) -> np.ndarray:
+        limits = _native_work_limits(self)
+        if limits is not None:
+            native = exact_integer_matmul(left, right, work_limits=limits)
+            if native is not None:
+                product, stats = native
+                _apply_native_work_stats(self, stats)
+                if product is not None:
+                    return product
         rows, inner = left.shape
         columns = right.shape[1]
         self.charge(rows * columns * (1 + 2 * inner))
@@ -233,6 +308,25 @@ def smith_normal_decomposition(
     return diagonal, left, right
 
 
+def _validate_smith_replay(replay: _SmithTrace, rows: int, columns: int, /) -> None:
+    for kind, target, source, factor in replay:
+        if not all(type(value) is int for value in (kind, target, source, factor)):
+            raise ValueError("Smith operations require integer entries.")
+        if kind not in (_ROW_SWAP, _COLUMN_SWAP, _ROW_ADD, _COLUMN_ADD, _ROW_NEGATE):
+            raise ValueError("Invalid Smith operation.")
+        size = columns if kind == _COLUMN_SWAP or kind == _COLUMN_ADD else rows
+        if not (0 <= target < size and 0 <= source < size):
+            raise ValueError("Smith operation indexes outside the matrix.")
+        if kind == _ROW_NEGATE:
+            valid = target == source and factor == 0
+        elif kind == _ROW_SWAP or kind == _COLUMN_SWAP:
+            valid = target != source and factor == 0
+        else:
+            valid = target != source and factor != 0
+        if not valid:
+            raise ValueError("Invalid elementary Smith transformation.")
+
+
 def _smith_reduce(
     values: np.ndarray,
     /,
@@ -245,6 +339,36 @@ def _smith_reduce(
 ) -> _SmithReduction:
     """Reduce an exact integer array, or replay elementary unimodular operations."""
     rows, columns = values.shape
+    if replay is not None:
+        _validate_smith_replay(replay, rows, columns)
+    can_try_native = work is None or _native_work_limits(work) is not None
+    if can_try_native:
+        native = exact_integer_snf(
+            values,
+            left_inverse=left_inverse,
+            right_inverse=right_inverse,
+            record=record,
+            replay=replay,
+            work_limits=_native_work_limits(work),
+        )
+        if native is not None:
+            if work is not None:
+                _apply_native_work_stats(work, native.stats)
+            if (
+                native.stats.limit_hit == SNF_LIMIT_NONE
+                and native.diagonal is not None
+                and native.left is not None
+                and native.right is not None
+            ):
+                return _SmithReduction(
+                    native.diagonal,
+                    native.left,
+                    native.right,
+                    native.left_inverse,
+                    native.right_inverse,
+                    native.rank,
+                    native.trace,
+                )
     if work is not None:
         transforms = (1 + left_inverse) * rows**2 + (1 + right_inverse) * columns**2
         work.workspace(rows * columns + transforms)
@@ -287,21 +411,6 @@ def _smith_reduce(
         if work is not None:
             work.retain_trace(4 * len(replay))
         for kind, target, source, factor in replay:
-            if not all(type(value) is int for value in (kind, target, source, factor)):
-                raise ValueError("Smith operations require integer entries.")
-            if kind not in (_ROW_SWAP, _COLUMN_SWAP, _ROW_ADD, _COLUMN_ADD, _ROW_NEGATE):
-                raise ValueError("Invalid Smith operation.")
-            size = columns if kind == _COLUMN_SWAP or kind == _COLUMN_ADD else rows
-            if not (0 <= target < size and 0 <= source < size):
-                raise ValueError("Smith operation indexes outside the matrix.")
-            if kind == _ROW_NEGATE:
-                valid = target == source and factor == 0
-            elif kind == _ROW_SWAP or kind == _COLUMN_SWAP:
-                valid = target != source and factor == 0
-            else:
-                valid = target != source and factor != 0
-            if not valid:
-                raise ValueError("Invalid elementary Smith transformation.")
             apply(kind, target, source, factor)
     else:
         _smith_pivot(matrix, apply, work)

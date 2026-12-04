@@ -8,6 +8,9 @@ from ._common import (
     _atom_shape,
     _atom_value_bounds,
     _index_sets,
+    _native_get_id,
+    _native_set_id,
+    _native_store,
     _numel,
     _permute_indices,
     StateBounds,
@@ -46,7 +49,6 @@ def _prop_broadcast_in_dim(
     https://docs.jax.dev/en/latest/_autosummary/jax.lax.broadcast_in_dim.html
     """
     in_atom = eqn.invars[0]
-    in_indices = _index_sets(state_indices, in_atom)
     out_shape = eqn.params["shape"]
     broadcast_dims = eqn.params["broadcast_dimensions"]
     out_var = eqn.outvars[0]
@@ -69,10 +71,29 @@ def _prop_broadcast_in_dim(
         _propagate_bounds_broadcast(eqn, state_consts, state_bounds)
 
     out_size = _numel(out_shape)
+    store = _native_store(state_indices)
+    if store is not None:
+        if out_size == 0:
+            _native_set_id(state_indices, out_var, store.empty(0))
+            return
+        in_id = _native_get_id(state_indices, in_atom)
+        _native_set_id(
+            state_indices,
+            out_var,
+            store.broadcast(
+                in_id,
+                _atom_shape(in_atom),
+                tuple(out_shape),
+                tuple(broadcast_dims),
+            ),
+        )
+        return
+
     if out_size == 0:
         state_indices[out_var] = []
         return
 
+    in_indices = _index_sets(state_indices, in_atom)
     # Scalars have a single dependency set shared by all output elements,
     # so we can skip the coordinate mapping below and just replicate it.
     # Early return avoids building the np.indices grid for this common case.

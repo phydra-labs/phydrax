@@ -103,12 +103,8 @@ class SectionalPopulationPlan(StrictModule, NonTrainableState):
             )
         density = eqx.error_if(
             density,
-            jnp.any(
-                ~jnp.isfinite(density)
-                | ~jnp.isfinite(coefficients)
-                | (density < 0)
-                | (coefficients < 0)
-            ),
+            jnp.any(~jnp.isfinite(density) | (density < 0))
+            | jnp.any(~jnp.isfinite(coefficients) | (coefficients < 0)),
             "Aggregation density and kernel must be finite and nonnegative.",
         )
         density = eqx.error_if(
@@ -118,34 +114,32 @@ class SectionalPopulationPlan(StrictModule, NonTrainableState):
         )
         number = density * self.widths
         loss_number = number * (coefficients @ number)
-        birth_number = jnp.zeros_like(number)
-        overflow_number = jnp.asarray(0.0, dtype=number.dtype)
-        overflow_moment = jnp.asarray(0.0, dtype=number.dtype)
-        for left in range(bins):
-            for right in range(bins):
-                product_size = self.centers[left] + self.centers[right]
-                event_rate = (
-                    0.5 * coefficients[left, right] * number[left] * number[right]
-                )
-                is_overflow = product_size > self.centers[-1]
-                upper = jnp.clip(
-                    jnp.searchsorted(self.centers, product_size, side="left"),
-                    1,
-                    bins - 1,
-                )
-                lower = upper - 1
-                denominator = self.centers[upper] - self.centers[lower]
-                upper_weight = (product_size - self.centers[lower]) / denominator
-                upper_weight = jnp.clip(upper_weight, 0.0, 1.0)
-                bounded = jnp.where(is_overflow, 0.0, event_rate)
-                birth_number = birth_number.at[lower].add((1.0 - upper_weight) * bounded)
-                birth_number = birth_number.at[upper].add(upper_weight * bounded)
-                overflow_number = overflow_number + jnp.where(
-                    is_overflow, event_rate, 0.0
-                )
-                overflow_moment = overflow_moment + jnp.where(
-                    is_overflow, product_size * event_rate, 0.0
-                )
+        product_size = self.centers[:, None] + self.centers[None, :]
+        event_rate = 0.5 * coefficients * number[:, None] * number[None, :]
+        is_overflow = product_size > self.centers[-1]
+        upper = jnp.clip(
+            jnp.searchsorted(self.centers, product_size, side="left"),
+            1,
+            bins - 1,
+        )
+        lower = upper - 1
+        denominator = self.centers[upper] - self.centers[lower]
+        upper_weight = jnp.clip(
+            (product_size - self.centers[lower]) / denominator,
+            0.0,
+            1.0,
+        )
+        zero = jnp.asarray(0.0, dtype=event_rate.dtype)
+        bounded = jnp.where(is_overflow, zero, event_rate)
+        birth_number = (
+            jnp.zeros(number.shape, dtype=event_rate.dtype)
+            .at[lower]
+            .add((1.0 - upper_weight) * bounded)
+            .at[upper]
+            .add(upper_weight * bounded)
+        )
+        overflow_number = jnp.sum(jnp.where(is_overflow, event_rate, zero))
+        overflow_moment = jnp.sum(jnp.where(is_overflow, product_size * event_rate, zero))
         cell_number_rate = birth_number - loss_number
         first_residual = jnp.sum(self.centers * cell_number_rate) + overflow_moment
         return SectionalAggregationRate(

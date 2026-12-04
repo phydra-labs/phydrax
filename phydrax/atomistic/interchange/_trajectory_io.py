@@ -16,6 +16,7 @@ import equinox as eqx
 import numpy as np
 from jax.typing import ArrayLike
 
+from ..._compute import _secondary as _native_secondary
 from ..._fingerprint import canonical_fingerprint
 from ...typing import checked
 from .._frame import (
@@ -493,12 +494,33 @@ class ExtendedXYZTrajectoryReader(AtomisticTrajectoryReader):
                 )
             elif metadata.get("unit_system_id") != self.units.unit_system_id:
                 raise ValueError("Extended XYZ frame units changed within the stream.")
-            position = np.zeros((count, 3), dtype=np.float64)
-            for index in range(count):
-                fields = self.handle.readline().split()
-                if len(fields) != 4:
-                    raise ValueError("Extended XYZ atom row has the wrong arity.")
-                position[index] = tuple(float(value) for value in fields[1:4])
+            if count > 0 and _native_secondary.secondary_compute_available():
+                raw_lines = [self.handle.readline() for _ in range(count)]
+                block_text = "".join(raw_lines)
+                if block_text.isascii():
+                    position, err = _native_secondary.parse_extxyz_coords(
+                        block_text.encode("ascii"), count
+                    )
+                    if err == 1:
+                        raise ValueError("Extended XYZ atom row has the wrong arity.")
+                    if err != 0:
+                        raise ValueError(
+                            "Extended XYZ atom coordinate is not a valid float."
+                        )
+                else:
+                    position = np.zeros((count, 3), dtype=np.float64)
+                    for index, row_line in enumerate(raw_lines):
+                        fields = row_line.split()
+                        if len(fields) != 4:
+                            raise ValueError("Extended XYZ atom row has the wrong arity.")
+                        position[index] = tuple(float(value) for value in fields[1:4])
+            else:
+                position = np.zeros((count, 3), dtype=np.float64)
+                for index in range(count):
+                    fields = self.handle.readline().split()
+                    if len(fields) != 4:
+                        raise ValueError("Extended XYZ atom row has the wrong arity.")
+                    position[index] = tuple(float(value) for value in fields[1:4])
             yield AtomisticFrame(
                 metadata["time"],
                 metadata["step"],

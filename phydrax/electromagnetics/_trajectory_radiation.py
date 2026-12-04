@@ -1216,7 +1216,9 @@ class PreparedTrajectoryRadiation(StrictModule, NonTrainableState):
             )
         else:
             # Two payload channels per direction on the Type-3 grids.
-            transform = directions * 2 * self.type3.evidence.grid_bytes
+            evidence = self.type3.evidence
+            grid_bytes = 0 if evidence is None else evidence.grid_bytes
+            transform = directions * 2 * grid_bytes
         working = lanes * (geometry + transform + spectrum)
         state = spectrum
         if plan.coherence != "coherent":

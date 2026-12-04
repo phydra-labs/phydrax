@@ -33,6 +33,7 @@ from ._meshcore import (
     BVH_BUILD_MORTON,
     BVH_BUILD_SAH,
     meshcore_available,
+    morton_encode_u64,
 )
 from ._strict import StrictModule
 from ._trainable import NonTrainableState
@@ -320,9 +321,6 @@ def _bit_length(values: np.ndarray, /) -> np.ndarray:
 
 
 def _morton_codes(centers: np.ndarray, code_bits: int, /) -> np.ndarray:
-    # Lazy import: the discretization package imports this module at load time.
-    from .discretization.spatial._morton import morton_encode_integer
-
     dimension = centers.shape[1]
     depth = code_bits // dimension
     lower = np.min(centers, axis=0)
@@ -332,6 +330,16 @@ def _morton_codes(centers: np.ndarray, code_bits: int, /) -> np.ndarray:
     integer = np.floor(
         np.minimum(normalized * resolution, np.nextafter(resolution, 0.0))
     ).astype(np.uint64)
+    if (
+        meshcore_available()
+        and dimension in (1, 2, 3)
+        and depth >= 1
+        and dimension * depth <= 63
+    ):
+        return morton_encode_u64(integer, depth)
+    # Lazy import: the discretization package imports this module at load time.
+    from .discretization.spatial._morton import morton_encode_integer
+
     return np.asarray(
         morton_encode_integer(jnp.asarray(integer, dtype=jnp.uint64), depth)
     )
@@ -1469,6 +1477,31 @@ def _nearest_items_one(
     )
 
 
+def _native_point_tree_valid(tree: tuple[np.ndarray, ...], /) -> bool:
+    node_min, node_max, left, right, leaf, leaf_items, item_min, item_max = tree
+    node_count = node_min.shape[0]
+    leaf_count = leaf_items.shape[0]
+    item_count = item_min.shape[0]
+    if (
+        node_count < 1
+        or leaf_items.ndim != 2
+        or leaf_items.shape[1] < 1
+        or not np.array_equal(item_min, item_max)
+        or not np.all(np.isfinite(node_min))
+        or not np.all(np.isfinite(node_max))
+        or not np.all(np.isfinite(item_min))
+    ):
+        return False
+    if np.any(leaf >= leaf_count):
+        return False
+    internal = leaf < 0
+    if np.any((left[internal] < 0) | (left[internal] >= node_count)):
+        return False
+    if np.any((right[internal] < 0) | (right[internal] >= node_count)):
+        return False
+    return not np.any(leaf_items >= item_count)
+
+
 def bvh_nearest_items(
     bvh: PackedBVH,
     points: ArrayLike,
@@ -1497,6 +1530,41 @@ def bvh_nearest_items(
         values = values[None, :]
     if values.ndim != 2 or values.shape[1] != bvh.dimension:
         raise ValueError("points must have shape (queries, dimension) or (dimension,).")
+    if not single and int(query_batch_capacity) <= 0:
+        raise ValueError("query_batch_capacity must be positive.")
+
+    if (
+        item_distance_squared is None
+        and bvh.dimension == 3
+        and bvh.bbox_min.dtype == jnp.float64
+        and k <= np.iinfo(np.int32).max
+    ):
+        from ._bvh_native import bvh_query_nearest_points, native_point_queries
+
+        if native_point_queries(bvh, values):
+            tree = host_tree_arrays(bvh)
+            if _native_point_tree_valid(tree):
+                native = bvh_query_nearest_points(
+                    tree,
+                    tree[6],
+                    np.asarray(values, dtype=np.float64),
+                    k=k,
+                    exclude_self_index=False,
+                )
+                if single:
+                    return BVHNearestResult(
+                        items=jnp.asarray(native.indices[0], dtype=jnp.int32),
+                        distance_squared=jnp.asarray(
+                            native.distance_squared[0], dtype=jnp.float64
+                        ),
+                    )
+                return BVHNearestResult(
+                    items=jnp.asarray(native.indices, dtype=jnp.int32),
+                    distance_squared=jnp.asarray(
+                        native.distance_squared, dtype=jnp.float64
+                    ),
+                )
+
     distance = (
         _item_box_distance(bvh)
         if item_distance_squared is None

@@ -34,13 +34,14 @@ def component_library(name: str) -> Path:
             | "cudss_mgmn"
             | "graph_pipeline"
             | "ray_trace"
+            | "cusparse_precond"
         ):
             pass
         case _:
             raise ValueError(
                 f"Unknown CUDA component {name!r}; expected cudss, amgx, quda, "
                 "cutensor, cutensornet, cuest, collective, cudecomp, cudss_mgmn, "
-                "graph_pipeline, or ray_trace."
+                "graph_pipeline, ray_trace, or cusparse_precond."
             )
     root = Path(__file__).resolve().parent
     manifest = root / "components.json"

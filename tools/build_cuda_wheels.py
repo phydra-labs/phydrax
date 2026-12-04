@@ -65,9 +65,9 @@ type Json = None | bool | int | float | str | Sequence[Json] | Mapping[str, Json
 ROOT = Path(__file__).resolve().parents[1]
 COMPONENTS = ("cudss", "amgx", "quda", "cutensor", "cutensornet", "cuest")
 WINDOWS_COMPONENTS = ("cudss", "amgx", "quda", "cutensor")
-OPTIONAL_COMPONENTS = ("graph_pipeline", "ray_trace")
+OPTIONAL_COMPONENTS = ("graph_pipeline", "ray_trace", "cusparse_precond")
 HOST_ONLY_COMPONENTS = frozenset(
-    ("cudss", "cutensor", "cutensornet", "cuest", "graph_pipeline")
+    ("cudss", "cutensor", "cutensornet", "cuest", "graph_pipeline", "cusparse_precond")
 )
 DRIVER_LIBRARIES = frozenset(("libcuda.so.1", "libnvidia-ml.so.1"))
 CLEAN_ENVIRONMENT = ("LD_LIBRARY_PATH", "CUDA_HOME", "CUDA_PATH", "CUDA_ROOT")

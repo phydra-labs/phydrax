@@ -25,7 +25,9 @@ import numpy as np
 from jax.typing import ArrayLike
 
 from ... import ein
-from ..._bvh import bvh_nearest_items, BVHBuildPolicy, prepare_bvh
+from ..._bvh import bvh_nearest_items, BVHBuildPolicy, host_tree_arrays, prepare_bvh
+from ..._bvh_native import bvh_query_nearest_points
+from ..._meshcore import meshcore_available
 from ..._strict import StrictModule
 from ..._trainable import NonTrainableState
 from ..._validation import positive_integer
@@ -177,6 +179,15 @@ def nearest_neighbors(
 
     count = points.shape[0]
     hierarchy = prepare_bvh(points, points, policy=_NEIGHBOR_POLICY, dtype=jnp.float64)
+    if meshcore_available() and neighborhood_size <= np.iinfo(np.int32).max:
+        native = bvh_query_nearest_points(
+            host_tree_arrays(hierarchy),
+            points,
+            points,
+            k=neighborhood_size,
+            exclude_self_index=True,
+        )
+        return native.indices.astype(np.int32), np.sqrt(native.distance_squared)
     nearest = bvh_nearest_items(
         hierarchy,
         points,

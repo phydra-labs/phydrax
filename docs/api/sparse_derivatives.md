@@ -155,8 +155,12 @@ Compiler resolution is deterministic:
 
 Native automatic Jacobian coloring evaluates row and column candidates and uses
 the smaller color count, breaking ties toward forward mode. Native Hessian
-coloring uses deterministic collision-free column coloring over the symmetric
-structural pattern.
+coloring uses deterministic symmetric star coloring over the symmetric
+structural pattern (enabling direct recovery of off-diagonal Hessian entries with
+fewer compressed HVPs than distance-2 column coloring). When `phydrax[compute]`
+(`phydrax-compute`) is installed, global JAXPR structural dependency propagation,
+forward/reverse Jacobian coloring, and symmetric star Hessian coloring execute
+through native C++20 kernels with identical deterministic fallbacks when absent.
 
 ## Modes and chunking
 

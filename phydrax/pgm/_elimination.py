@@ -18,6 +18,12 @@ import numpy as np
 from jax import Array
 from jax.typing import ArrayLike
 
+from .._compute._contraction import (
+    contraction_compute_available,
+    pgm_elimination_order,
+    pgm_junction_tree,
+)
+from .._compute._runtime import ComputeStatus
 from .._fingerprint import canonical_fingerprint
 from .._probability import AbstractProbabilityLaw
 from .._strict import StrictModule
@@ -113,6 +119,30 @@ def _initial_scopes(graph: DiscreteFactorGraph) -> list[set[int]]:
     return scopes
 
 
+def _pack_factor_scopes_csr(
+    graph: DiscreteFactorGraph,
+    /,
+) -> tuple[np.ndarray, np.ndarray]:
+    scopes: list[np.ndarray] = []
+    for scope_array in graph._host_topology.factor_scopes:
+        arr = np.asarray(scope_array, dtype=np.int32)
+        for row_index in range(arr.shape[0]):
+            scopes.append(arr[row_index])
+    offsets = np.empty((len(scopes) + 1,), dtype=np.int64)
+    offsets[0] = 0
+    total = 0
+    for index, row in enumerate(scopes):
+        total += row.shape[0]
+        offsets[index + 1] = total
+    flat = np.empty((total,), dtype=np.int32)
+    cursor = 0
+    for row in scopes:
+        width = row.shape[0]
+        flat[cursor : cursor + width] = row
+        cursor += width
+    return offsets, flat
+
+
 def _choose_order(
     graph: DiscreteFactorGraph, method: VariableEliminationMethod
 ) -> tuple[tuple[int, ...], tuple[tuple[int, ...], ...], int, int]:
@@ -121,6 +151,38 @@ def _choose_order(
             raise RuntimeError("The given-order elimination method is missing its order.")
         if sorted(method.order) != list(range(graph.num_variables)):
             raise ValueError("Elimination order must be a permutation of all variables.")
+
+    if contraction_compute_available():
+        int64_max = int(np.iinfo(np.int64).max)
+        cards_tuple = graph._host_topology.cardinalities
+        if all(int(c) <= int64_max for c in cards_tuple):
+            mode_map = {"min-fill": 0, "min-degree": 1, "given": 2}
+            factor_offsets, factor_vars = _pack_factor_scopes_csr(graph)
+            cards_arr = np.asarray(cards_tuple, dtype=np.int64)
+            given_arr = (
+                None if method.order is None else np.asarray(method.order, dtype=np.int32)
+            )
+            status, native = pgm_elimination_order(
+                graph.num_variables,
+                factor_offsets,
+                factor_vars,
+                cards_arr,
+                ordering_mode=mode_map[method.ordering],
+                given_order=given_arr,
+                preserve_multiplicity=True,
+                build_junction_tree=False,
+            )
+            if status is ComputeStatus.OK and native is not None:
+                return (
+                    native.order,
+                    native.induced_scopes,
+                    native.treewidth,
+                    native.max_workspace_elements,
+                )
+
+    if method.ordering == "given":
+        if method.order is None:
+            raise RuntimeError("The given-order elimination method is missing its order.")
         order = method.order
     else:
         active = _initial_scopes(graph)
@@ -396,6 +458,40 @@ def plan_junction_tree(plan: VariableEliminationPlan, /) -> JunctionTreePlan:
     """Build a deterministic running-intersection tree from induced elimination cliques."""
     if not isinstance(plan, VariableEliminationPlan):
         raise TypeError("plan must be VariableEliminationPlan.")
+    if contraction_compute_available():
+        num_scopes = len(plan.induced_scopes)
+        scope_offsets = np.empty((num_scopes + 1,), dtype=np.int64)
+        scope_offsets[0] = 0
+        total = 0
+        for index, scope in enumerate(plan.induced_scopes):
+            total += len(scope)
+            scope_offsets[index + 1] = total
+        scope_vars = np.empty((total,), dtype=np.int32)
+        cursor = 0
+        for scope in plan.induced_scopes:
+            width = len(scope)
+            scope_vars[cursor : cursor + width] = scope
+            cursor += width
+        status, cliques_native, separators_native, parents_native = pgm_junction_tree(
+            plan.graph.num_variables, scope_offsets, scope_vars
+        )
+        if status is ComputeStatus.INVALID_INPUT:
+            raise RuntimeError("Elimination cliques violate running intersection.")
+        plan_id_native = canonical_fingerprint(
+            {
+                "kind": "junction-tree-plan",
+                "elimination": plan.plan_id,
+                "cliques": [list(scope) for scope in cliques_native],
+                "parents": list(parents_native),
+            }
+        )
+        return JunctionTreePlan(
+            elimination=plan,
+            cliques=cliques_native,
+            separators=separators_native,
+            parents=parents_native,
+            plan_id=plan_id_native,
+        )
     cliques: list[tuple[int, ...]] = []
     for scope in plan.induced_scopes:
         if (

@@ -18,7 +18,24 @@ from xml.sax.saxutils import escape
 
 import numpy as np
 
+from .._meshcore import _codecs as _native_codecs
 from ._mesh_table import NativeCellBlock, NativeMeshData
+
+
+_NP_TO_IO_DTYPE: Mapping[str, _native_codecs.MeshIoDType] = MappingProxyType(
+    {
+        "int8": _native_codecs.MeshIoDType.INT8,
+        "uint8": _native_codecs.MeshIoDType.UINT8,
+        "int16": _native_codecs.MeshIoDType.INT16,
+        "uint16": _native_codecs.MeshIoDType.UINT16,
+        "int32": _native_codecs.MeshIoDType.INT32,
+        "uint32": _native_codecs.MeshIoDType.UINT32,
+        "int64": _native_codecs.MeshIoDType.INT64,
+        "uint64": _native_codecs.MeshIoDType.UINT64,
+        "float32": _native_codecs.MeshIoDType.FLOAT32,
+        "float64": _native_codecs.MeshIoDType.FLOAT64,
+    }
+)
 
 
 VTK_TYPE_TO_CELL: Mapping[int, str] = MappingProxyType(
@@ -203,7 +220,7 @@ def _unique_polyhedron_vertices(face_stream: np.ndarray, /) -> np.ndarray:
 
 def _extract_block_connectivity(
     block: NativeCellBlock, /
-) -> tuple[list[np.ndarray], list[np.ndarray] | None]:
+) -> tuple[np.ndarray | list[np.ndarray], list[np.ndarray] | None]:
     vtk_type = _vtk_type_for_cell(block.cell_type)
     if vtk_type == 42:
         if block.faces is None or block.face_offsets is None:
@@ -239,7 +256,7 @@ def _extract_block_connectivity(
             start = stop
         return cells, None
     data = _permute_wedge(block.data) if vtk_type == 13 else block.data
-    return [np.asarray(row, dtype=np.int64) for row in data], None
+    return np.ascontiguousarray(data, dtype=np.int64), None
 
 
 def _build_cell_blocks(
@@ -258,19 +275,26 @@ def _build_cell_blocks(
     if n_cells > 1:
         starts[1:] = offsets[:-1]
     counts = offsets - starts
+    if n_cells > 1:
+        type_change = types[1:] != types[:-1]
+        count_change = (counts[1:] != counts[:-1]) & (types[:-1] != 42)
+        breaks = np.flatnonzero(type_change | count_change) + 1
+        run_starts = np.concatenate((np.asarray([0], dtype=np.int64), breaks))
+        run_ends = np.concatenate((breaks, np.asarray([n_cells], dtype=np.int64)))
+    else:
+        run_starts = np.asarray([0], dtype=np.int64)
+        run_ends = np.asarray([n_cells], dtype=np.int64)
     blocks: list[NativeCellBlock] = []
     spans: list[tuple[int, int]] = []
     face_cursor = 0
-    index = 0
-    while index < n_cells:
+    for start_raw, end_raw in zip(run_starts.tolist(), run_ends.tolist(), strict=True):
+        index = int(start_raw)
+        end = int(end_raw)
         vtk_type = int(types[index])
         cell_type = VTK_TYPE_TO_CELL.get(vtk_type)
         if cell_type is None:
             raise ValueError(f"Unsupported VTK cell type ID {vtk_type}.")
         if vtk_type == 42:
-            end = index + 1
-            while end < n_cells and int(types[end]) == 42:
-                end += 1
             block, face_cursor = _decode_polyhedron_run(
                 connectivity,
                 starts,
@@ -283,19 +307,14 @@ def _build_cell_blocks(
             )
             blocks.append(block)
             spans.append((index, end))
-            index = end
             continue
         width = int(counts[index])
-        end = index + 1
-        while end < n_cells and int(types[end]) == vtk_type and int(counts[end]) == width:
-            end += 1
         run_conn = connectivity[int(starts[index]) : int(offsets[end - 1])]
         matrix = np.asarray(run_conn, dtype=np.int64).reshape((end - index, width))
         if vtk_type == 13:
             matrix = _permute_wedge(matrix)
         blocks.append(NativeCellBlock(cell_type, matrix))
         spans.append((index, end))
-        index = end
     return tuple(blocks), tuple(spans)
 
 
@@ -632,6 +651,11 @@ def _encode_vtu_array_body(
         flat = prepared.reshape((-1,))
         if flat.size == 0:
             return ""
+        io_code = _NP_TO_IO_DTYPE.get(prepared.dtype.name)
+        if io_code is not None:
+            native_bytes = _native_codecs.vtk_format_ascii_array(flat, io_code)
+            if native_bytes is not None:
+                return native_bytes.rstrip(b"\n").decode("ascii")
         if prepared.dtype.kind == "f":
             return " ".join(f"{float(value):.17g}" for value in flat)
         return " ".join(str(int(value)) for value in flat)
@@ -694,38 +718,63 @@ def _assemble_vtu_cells(
     cells: Sequence[NativeCellBlock], /
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None]:
     conn_parts: list[np.ndarray] = []
-    offsets_list: list[int] = []
-    types_list: list[int] = []
+    offset_parts: list[np.ndarray] = []
+    type_parts: list[np.ndarray] = []
     has_polyhedron = any(_vtk_type_for_cell(b.cell_type) == 42 for b in cells)
     face_parts: list[np.ndarray] = []
-    face_offsets_list: list[int] = []
+    face_offset_parts: list[np.ndarray] = []
     running_conn = 0
     running_faces = 0
     for block in cells:
         vtk_type = _vtk_type_for_cell(block.cell_type)
-        vertex_lists, face_streams = _extract_block_connectivity(block)
-        for idx, vertices in enumerate(vertex_lists):
+        vertices_or_mat, face_streams = _extract_block_connectivity(block)
+        if isinstance(vertices_or_mat, np.ndarray):
+            n_cells, arity = vertices_or_mat.shape
+            if n_cells:
+                conn_parts.append(vertices_or_mat.reshape(-1))
+                offset_parts.append(
+                    running_conn + np.arange(1, n_cells + 1, dtype=np.int64) * arity
+                )
+                running_conn += n_cells * arity
+                type_parts.append(np.full((n_cells,), vtk_type, dtype=np.uint8))
+                if has_polyhedron:
+                    face_offset_parts.append(np.full((n_cells,), -1, dtype=np.int64))
+            continue
+        if not vertices_or_mat:
+            continue
+        local_offsets: list[int] = []
+        local_face_offsets: list[int] = []
+        for idx, vertices in enumerate(vertices_or_mat):
             conn_parts.append(vertices)
             running_conn += vertices.size
-            offsets_list.append(running_conn)
-            types_list.append(vtk_type)
+            local_offsets.append(running_conn)
             if has_polyhedron:
                 if face_streams is not None:
                     stream = face_streams[idx]
                     face_parts.append(stream)
                     running_faces += stream.size
-                    face_offsets_list.append(running_faces)
+                    local_face_offsets.append(running_faces)
                 else:
-                    face_offsets_list.append(-1)
+                    local_face_offsets.append(-1)
+        offset_parts.append(np.asarray(local_offsets, dtype=np.int64))
+        type_parts.append(np.full((len(vertices_or_mat),), vtk_type, dtype=np.uint8))
+        if has_polyhedron:
+            face_offset_parts.append(np.asarray(local_face_offsets, dtype=np.int64))
     connectivity = (
         np.concatenate(conn_parts) if conn_parts else np.zeros((0,), dtype=np.int64)
     )
-    offsets = np.asarray(offsets_list, dtype=np.int64)
-    types = np.asarray(types_list, dtype=np.uint8)
+    offsets = (
+        np.concatenate(offset_parts) if offset_parts else np.zeros((0,), dtype=np.int64)
+    )
+    types = np.concatenate(type_parts) if type_parts else np.zeros((0,), dtype=np.uint8)
     if not has_polyhedron:
         return connectivity, offsets, types, None, None
     faces = np.concatenate(face_parts) if face_parts else np.zeros((0,), dtype=np.int64)
-    face_offsets = np.asarray(face_offsets_list, dtype=np.int64)
+    face_offsets = (
+        np.concatenate(face_offset_parts)
+        if face_offset_parts
+        else np.zeros((0,), dtype=np.int64)
+    )
     return connectivity, offsets, types, faces, face_offsets
 
 
@@ -875,6 +924,16 @@ class _LegacyVtkCursor:
             self.pos += 1
 
     def _read_ascii_values(self, count: int, dtype: np.dtype[Any]) -> np.ndarray:
+        io_code = _NP_TO_IO_DTYPE.get(dtype.name)
+        if io_code is not None:
+            native = _native_codecs.vtk_parse_ascii_array(
+                self.data, self.pos, count, io_code, dtype
+            )
+            if native is not None:
+                arr, next_pos = native
+                self.pos = next_pos
+                return arr
+
         tokens: list[str] = []
         while len(tokens) < count:
             line = self.next_line()
@@ -904,6 +963,21 @@ def _read_legacy_cell_list(
         )
         return connectivity, offsets_full[1:]
     raw = cursor.read_values(total_size, "int").astype(np.int64, copy=False)
+    if n_entries == 0:
+        return np.zeros((0,), dtype=np.int64), np.zeros((0,), dtype=np.int64)
+    if raw.size > 0:
+        first_k = int(raw[0])
+        stride = first_k + 1
+        if first_k >= 0 and n_entries * stride == raw.size:
+            matrix = raw.reshape((n_entries, stride))
+            if np.all(matrix[:, 0] == first_k):
+                connectivity = np.ascontiguousarray(matrix[:, 1:]).reshape(-1)
+                offsets = np.arange(1, n_entries + 1, dtype=np.int64) * first_k
+                return connectivity, offsets
+    native_split = _native_codecs.vtk_split_legacy_cells(n_entries, raw)
+    if native_split is not None:
+        return native_split[0], native_split[1]
+
     conn_list: list[np.ndarray] = []
     offsets_list: list[int] = []
     pos = 0
@@ -913,7 +987,7 @@ def _read_legacy_cell_list(
             raise ValueError("Truncated VTK legacy CELLS array.")
         k = int(raw[pos])
         pos += 1
-        if pos + k > raw.size:
+        if k < 0 or pos + k > raw.size:
             raise ValueError("Truncated VTK legacy cell vertex list.")
         conn_list.append(raw[pos : pos + k])
         pos += k
@@ -937,33 +1011,76 @@ def _decode_legacy_unstructured_cells(
     starts[0] = 0
     if n_cells > 1:
         starts[1:] = offsets[:-1]
+    is_poly = types == 42
+    if n_cells > 1:
+        breaks = np.flatnonzero(is_poly[1:] != is_poly[:-1]) + 1
+        run_starts = np.concatenate((np.asarray([0], dtype=np.int64), breaks))
+        run_ends = np.concatenate((breaks, np.asarray([n_cells], dtype=np.int64)))
+    else:
+        run_starts = np.asarray([0], dtype=np.int64)
+        run_ends = np.asarray([n_cells], dtype=np.int64)
     new_conn: list[np.ndarray] = []
-    new_offsets: list[int] = []
+    new_offset_parts: list[np.ndarray] = []
     face_parts: list[np.ndarray] = []
-    face_offsets: list[int] = []
+    face_offset_parts: list[np.ndarray] = []
     running_c = 0
     running_f = 0
-    for i in range(n_cells):
-        chunk = connectivity[int(starts[i]) : int(offsets[i])]
-        if int(types[i]) == 42:
+    for start_raw, end_raw in zip(run_starts.tolist(), run_ends.tolist(), strict=True):
+        r_start = int(start_raw)
+        r_end = int(end_raw)
+        if not bool(is_poly[r_start]):
+            conn_start = int(starts[r_start])
+            conn_end = int(offsets[r_end - 1])
+            chunk = connectivity[conn_start:conn_end]
+            new_conn.append(chunk)
+            new_offset_parts.append(running_c + (offsets[r_start:r_end] - conn_start))
+            running_c += chunk.size
+            face_offset_parts.append(np.full((r_end - r_start,), -1, dtype=np.int64))
+            continue
+        if _native_codecs.mesh_io_available("phx_mc_vtk_decode_polyhedron_streams"):
+            conn_start = int(starts[r_start])
+            conn_end = int(offsets[r_end - 1])
+            run_data = connectivity[conn_start:conn_end]
+            run_offs = np.empty((r_end - r_start + 1,), dtype=np.int64)
+            run_offs[0] = 0
+            run_offs[1:] = offsets[r_start:r_end] - conn_start
+            native_poly = _native_codecs.vtk_decode_polyhedron_streams(
+                run_offs, run_data, strict_min_faces=False
+            )
+            if (
+                native_poly is not None
+                and native_poly.error_kind is _native_codecs.MeshIoErrorKind.NONE
+            ):
+                new_conn.append(native_poly.unique_vertices)
+                new_offset_parts.append(running_c + native_poly.cell_unique_offsets[1:])
+                running_c += native_poly.unique_vertices.size
+                face_parts.append(run_data)
+                face_offset_parts.append(running_f + run_offs[1:])
+                running_f += run_data.size
+                continue
+        poly_conn_offsets: list[int] = []
+        poly_face_offsets: list[int] = []
+        for i in range(r_start, r_end):
+            chunk = connectivity[int(starts[i]) : int(offsets[i])]
             verts = _unique_polyhedron_vertices(chunk)
             new_conn.append(verts)
             running_c += verts.size
-            new_offsets.append(running_c)
+            poly_conn_offsets.append(running_c)
             face_parts.append(chunk)
             running_f += chunk.size
-            face_offsets.append(running_f)
-        else:
-            new_conn.append(chunk)
-            running_c += chunk.size
-            new_offsets.append(running_c)
-            face_offsets.append(-1)
+            poly_face_offsets.append(running_f)
+        new_offset_parts.append(np.asarray(poly_conn_offsets, dtype=np.int64))
+        face_offset_parts.append(np.asarray(poly_face_offsets, dtype=np.int64))
     return _build_cell_blocks(
         np.concatenate(new_conn) if new_conn else np.zeros((0,), dtype=np.int64),
-        np.asarray(new_offsets, dtype=np.int64),
+        np.concatenate(new_offset_parts)
+        if new_offset_parts
+        else np.zeros((0,), dtype=np.int64),
         types,
         np.concatenate(face_parts) if face_parts else np.zeros((0,), dtype=np.int64),
-        np.asarray(face_offsets, dtype=np.int64),
+        np.concatenate(face_offset_parts)
+        if face_offset_parts
+        else np.zeros((0,), dtype=np.int64),
     )
 
 
@@ -1220,6 +1337,11 @@ def _encode_legacy_values(array: np.ndarray, *, binary: bool) -> bytes:
             + b"\n"
         )
     flat = prepared.reshape((-1,))
+    io_code = _NP_TO_IO_DTYPE.get(prepared.dtype.name)
+    if io_code is not None:
+        native_bytes = _native_codecs.vtk_format_ascii_array(flat, io_code)
+        if native_bytes is not None:
+            return native_bytes if native_bytes.endswith(b"\n") else native_bytes + b"\n"
     if prepared.dtype.kind == "f":
         return (" ".join(f"{float(v):.17g}" for v in flat) + "\n").encode("ascii")
     return (" ".join(str(int(v)) for v in flat) + "\n").encode("ascii")
@@ -1285,24 +1407,43 @@ def encode_vtk_bytes(mesh: NativeMeshData, /, *, binary: bool = True) -> bytes:
     chunks.append(_encode_legacy_values(points, binary=binary))
 
     cell_records: list[np.ndarray] = []
-    cell_types: list[int] = []
+    cell_type_parts: list[np.ndarray] = []
+    n_cells = 0
     for block in mesh.cells:
         vtk_type = _vtk_type_for_cell(block.cell_type)
-        vertex_lists, face_streams = _extract_block_connectivity(block)
-        entries = face_streams if face_streams is not None else vertex_lists
+        vertices_or_mat, face_streams = _extract_block_connectivity(block)
+        if face_streams is not None:
+            entries: list[np.ndarray] = face_streams
+        elif isinstance(vertices_or_mat, np.ndarray):
+            block_cells, arity = vertices_or_mat.shape
+            if block_cells:
+                records = np.empty((block_cells, arity + 1), dtype=np.int32)
+                records[:, 0] = arity
+                records[:, 1:] = vertices_or_mat
+                cell_records.append(records.reshape(-1))
+                cell_type_parts.append(np.full((block_cells,), vtk_type, dtype=np.int32))
+                n_cells += block_cells
+            continue
+        else:
+            entries = vertices_or_mat
         for entry in entries:
             record = np.empty((entry.size + 1,), dtype=np.int32)
             record[0] = entry.size
             record[1:] = entry.astype(np.int32, copy=False)
             cell_records.append(record)
-            cell_types.append(vtk_type)
-    n_cells = len(cell_types)
+        if entries:
+            cell_type_parts.append(np.full((len(entries),), vtk_type, dtype=np.int32))
+            n_cells += len(entries)
     flat_cells = (
         np.concatenate(cell_records) if cell_records else np.zeros((0,), dtype=np.int32)
     )
     chunks.append(f"CELLS {n_cells} {flat_cells.size}\n".encode("ascii"))
     chunks.append(_encode_legacy_values(flat_cells, binary=binary))
-    types_arr = np.asarray(cell_types, dtype=np.int32)
+    types_arr = (
+        np.concatenate(cell_type_parts)
+        if cell_type_parts
+        else np.zeros((0,), dtype=np.int32)
+    )
     chunks.append(f"CELL_TYPES {n_cells}\n".encode("ascii"))
     chunks.append(_encode_legacy_values(types_arr, binary=binary))
 

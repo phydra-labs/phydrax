@@ -2764,6 +2764,56 @@ def _flip_to_physical_angles(
             )
         return cell_roots[key]
 
+    from ..._meshcore._wave2_meshing import surface_physical_angle_flips
+
+    vertex_count = len(chart.points)
+    if (
+        vertex_count > 0
+        and all(row in mapping for row in range(vertex_count))
+        and all(
+            Fraction.from_float(float(u)) == u and Fraction.from_float(float(v)) == v
+            for u, v in chart.points
+        )
+    ):
+        chart_phys = np.asarray(
+            [physical[mapping[row]] for row in range(vertex_count)], dtype=np.float64
+        )
+        tri_array = np.asarray(triangles, dtype=np.int64).reshape((-1, 3))
+        prot_array = (
+            np.asarray(sorted(chart.boundary_edges), dtype=np.int64).reshape((-1, 2))
+            if chart.boundary_edges
+            else None
+        )
+        root_array: np.ndarray | None = None
+        if roots:
+            resolved_roots = [cell_root(cell) for cell in triangles]
+            root_array = np.asarray(
+                [-1 if value is None else value for value in resolved_roots],
+                dtype=np.int64,
+            )
+        locked_array: np.ndarray | None = None
+        if pole_rows:
+            locked_array = np.zeros((vertex_count,), dtype=np.uint8)
+            for row in pole_rows:
+                if 0 <= row < vertex_count:
+                    locked_array[row] = 1
+        native = surface_physical_angle_flips(
+            point_values,
+            chart_phys,
+            tri_array,
+            prot_array,
+            root_array,
+            locked_array,
+            minimum_angle,
+            _FLIP_ANGLE_GAIN,
+        )
+        if native is not None:
+            flipped_tris, _ = native
+            triangles[:] = [
+                (int(row[0]), int(row[1]), int(row[2])) for row in flipped_tris
+            ]
+            return
+
     while True:
         cells_by_edge: dict[tuple[int, int], list[int]] = {}
         for index, triangle in enumerate(triangles):

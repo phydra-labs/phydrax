@@ -105,6 +105,21 @@ def solve_exact[T: ExactField](
         and all(type(value) is Fraction for row in matrix for value in row)
         and all(type(value) is Fraction for row in right for value in row)
     ):
+        from ..backends.flint import (
+            _rational_solve_with_module,
+            optional_flint_module,
+        )
+
+        flint_module = optional_flint_module()
+        if flint_module is not None:
+            flint_solution = _rational_solve_with_module(
+                flint_module,
+                cast(Sequence[Sequence[Fraction]], matrix),
+                cast(Sequence[Sequence[Fraction]], right),
+            )
+            if flint_solution is None:
+                raise singular_error(singular_message)
+            return cast(list[list[T]], flint_solution)
         solution = _solve_rational_lifting(
             cast(Sequence[Sequence[Fraction]], matrix),
             cast(Sequence[Sequence[Fraction]], right),

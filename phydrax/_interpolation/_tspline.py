@@ -27,6 +27,14 @@ from jax import Array, core as jax_core
 from jax.typing import ArrayLike
 
 from .._fingerprint import array_tree_fingerprint, canonical_fingerprint
+from .._meshcore._splines import (
+    bernstein_product_2d_exact,
+    bspline_basis_extract_exact,
+    tspline_junction_extensions,
+    tspline_piece_jacobian_bounds,
+    tspline_solve_local_transfer,
+    tspline_verify_trace_continuity,
+)
 from .._strict import StrictModule
 from .._trainable import NonTrainableState
 from ..ein import contract
@@ -818,12 +826,84 @@ def _vertex_directions(
     return frozenset(directions)
 
 
+def _t_junction_extensions_native(
+    vertices: Sequence[TVertex2D],
+    edges: Sequence[TEdge2D],
+    domain: tuple[Fraction, Fraction, Fraction, Fraction],
+    /,
+) -> tuple[TJunctionExtension2D, ...] | None:
+    if not all(vertex.vertex_id == index for index, vertex in enumerate(vertices)):
+        return None
+    denom = lcm(
+        *(value.denominator for vertex in vertices for value in vertex.parameter),
+        *(value.denominator for value in domain),
+    )
+    limit = 1 << 62
+    scaled_domain = tuple(
+        value.numerator * (denom // value.denominator) for value in domain
+    )
+    if any(abs(value) > limit for value in scaled_domain):
+        return None
+    vertex_uv = np.empty((len(vertices), 2), dtype=np.int64)
+    for index, vertex in enumerate(vertices):
+        su = vertex.parameter[0].numerator * (denom // vertex.parameter[0].denominator)
+        sv = vertex.parameter[1].numerator * (denom // vertex.parameter[1].denominator)
+        if abs(su) > limit or abs(sv) > limit:
+            return None
+        vertex_uv[index, 0] = su
+        vertex_uv[index, 1] = sv
+    edge_verts = np.empty((len(edges), 2), dtype=np.int32)
+    edge_axis = np.empty((len(edges),), dtype=np.uint8)
+    for index, edge in enumerate(edges):
+        edge_verts[index, 0] = edge.vertex_ids[0]
+        edge_verts[index, 1] = edge.vertex_ids[1]
+        edge_axis[index] = 0 if edge.axis == "u" else 1
+    native = tspline_junction_extensions(
+        vertex_uv, edge_verts, edge_axis, np.asarray(scaled_domain, dtype=np.int64)
+    )
+    if native is None:
+        return None
+    records, _ = native
+    out: list[TJunctionExtension2D] = []
+    for vid, axis_code, missing_code, backward_c, forward_c, seg in records:
+        axis_str: Literal["u", "v"] = "u" if axis_code == 0 else "v"
+        missing_str: Literal["left", "right", "down", "up"]
+        match missing_code:
+            case 0:
+                missing_str = "left"
+            case 1:
+                missing_str = "right"
+            case 2:
+                missing_str = "down"
+            case _:
+                missing_str = "up"
+        out.append(
+            TJunctionExtension2D(
+                vid,
+                axis_str,
+                missing_str,
+                (
+                    Fraction(seg[0], denom),
+                    Fraction(seg[1], denom),
+                    Fraction(seg[2], denom),
+                    Fraction(seg[3], denom),
+                ),
+                backward_crossings=backward_c,
+                forward_crossings=forward_c,
+            )
+        )
+    return tuple(out)
+
+
 def _t_junction_extensions(
     vertices: Sequence[TVertex2D],
     edges: Sequence[TEdge2D],
     domain: tuple[Fraction, Fraction, Fraction, Fraction],
     /,
 ) -> tuple[TJunctionExtension2D, ...]:
+    native = _t_junction_extensions_native(vertices, edges, domain)
+    if native is not None:
+        return native
     u0, u1, v0, v1 = domain
     result = []
     for vertex in vertices:
@@ -1201,6 +1281,11 @@ def _univariate_extraction(
         return Fraction(0), Fraction(0), Fraction(0), Fraction(0)
     if any(lower < knot < upper for knot in knot_vector):
         raise ValueError("A local knot line cuts the interior of one extraction cell.")
+    native = bspline_basis_extract_exact(
+        knot_vector, _BICUBIC_DEGREE, basis_index, lower, upper
+    )
+    if native is not None and len(native) == 4:
+        return (native[0], native[1], native[2], native[3])
     count = len(knot_vector) - _BICUBIC_DEGREE - 1
     coefficients = tuple(
         tuple(Fraction(int(row == column)) for column in range(count))
@@ -2180,6 +2265,21 @@ def _traces_are_continuous(
     *,
     continuity_order: int = 2,
 ) -> bool:
+    if extractions and 0 <= continuity_order <= _BICUBIC_DEGREE:
+        piece_bounds = tuple(item.parameter_bounds for item in extractions)
+        offsets: list[int] = [0]
+        anchor_rows: list[int] = []
+        ops_flat: list[Fraction] = []
+        for item in extractions:
+            anchor_rows.extend(item.coefficient_row_ids)
+            for row in item.exact_extraction_operator:
+                ops_flat.extend(row)
+            offsets.append(len(anchor_rows))
+        native = tspline_verify_trace_continuity(
+            piece_bounds, offsets, anchor_rows, ops_flat, continuity_order
+        )
+        if native is not None:
+            return native
     row_by_anchor = {anchor.anchor_id: row for row, anchor in enumerate(mesh.anchors)}
     for first_index, first in enumerate(extractions):
         a0, a1, b0, b1 = first.parameter_bounds
@@ -2298,6 +2398,9 @@ def _bernstein_product(
         len(row) != right_v + 1 for row in right
     ):
         raise ValueError("Bernstein polynomial coefficient nets must be rectangular.")
+    native = bernstein_product_2d_exact(left, right)
+    if native is not None:
+        return native
     result = [
         [Fraction(0) for _ in range(left_v + right_v + 1)]
         for _ in range(left_u + right_u + 1)
@@ -2740,13 +2843,56 @@ def _bound_tspline_piece_jacobians(
     /,
 ) -> tuple[_JacobianIntervals, _DenominatorBounds, bool]:
     """Bound the represented rational derivatives on their exact Bernstein pieces."""
-    derivative_bounds: _JacobianIntervals = {}
-    piece_denominator_lower_bounds: _DenominatorBounds = []
-    denominator_positive = True
-    for extraction in realization.extractions:
-        homogeneous_piece = realization.exact_homogeneous_piece(
-            extraction.piece_id, exact_geometry
+    extractions = realization.extractions
+    homogeneous_pieces = tuple(
+        realization.exact_homogeneous_piece(extraction.piece_id, exact_geometry)
+        for extraction in extractions
+    )
+    if extractions:
+        homogeneous_flat = [
+            value
+            for piece in homogeneous_pieces
+            for control in piece
+            for value in control
+        ]
+        widths_flat = [
+            width
+            for extraction in extractions
+            for width in (
+                extraction.parameter_bounds[1] - extraction.parameter_bounds[0],
+                extraction.parameter_bounds[3] - extraction.parameter_bounds[2],
+            )
+        ]
+        native = tspline_piece_jacobian_bounds(
+            homogeneous_flat, widths_flat, len(extractions), ambient_dimension
         )
+        if native is not None:
+            denom_positive, valid_flags, denom_lowers, deriv_pairs = native
+            derivative_bounds: _JacobianIntervals = {}
+            piece_denominator_lower_bounds: _DenominatorBounds = []
+            for p_idx, extraction in enumerate(extractions):
+                piece_denominator_lower_bounds.append(
+                    (extraction.cell_id, extraction.piece_id, denom_lowers[p_idx])
+                )
+                if not valid_flags[p_idx]:
+                    continue
+                base = p_idx * ambient_dimension * 2
+                for phys_axis in range(ambient_dimension):
+                    for param_axis in (0, 1):
+                        derivative_bounds.setdefault((phys_axis, param_axis), []).append(
+                            deriv_pairs[base + phys_axis * 2 + param_axis]
+                        )
+            return (
+                derivative_bounds,
+                piece_denominator_lower_bounds,
+                denom_positive,
+            )
+    derivative_bounds = {}
+    piece_denominator_lower_bounds = []
+    denominator_positive = True
+    for extraction, homogeneous_piece in zip(
+        extractions, homogeneous_pieces, strict=True
+    ):
         nets = tuple(
             tuple(
                 tuple(
@@ -3989,27 +4135,64 @@ def _exact_basis_transfer_routes(
                     matrix.append(operator_row)
                     right.append(right_row)
                     equation_ids.append(piece_index * 16 + coefficient)
-        try:
-            solutions, evidence = solve_exact_sparse(
-                matrix,
-                right,
-                len(target_rows),
-                row_ids=equation_ids,
+        solutions_native: tuple[tuple[Fraction, ...], ...] | None = None
+        row_count = len(matrix)
+        col_count = len(target_rows)
+        rhs_count = len(source_rows)
+        if (
+            row_count > 0
+            and col_count > 0
+            and rhs_count > 0
+            and row_count * col_count <= 65536
+            and row_count * rhs_count <= 65536
+        ):
+            zero_frac = Fraction(0)
+            a_flat = [zero_frac] * (row_count * col_count)
+            for r_idx, op_row in enumerate(matrix):
+                base = r_idx * col_count
+                for c_idx, val in op_row.items():
+                    a_flat[base + c_idx] = val
+            b_flat = [val for rhs_row in right for val in rhs_row]
+            native_solve = tspline_solve_local_transfer(
+                a_flat, b_flat, row_count, col_count, rhs_count
             )
-        except (ExactInconsistentSystemError, ExactRankDeficientSystemError) as error:
-            source_anchor_ids = tuple(
-                source_anchor_by_row[row].anchor_id for row in source_rows
-            )
-            error.add_note(
-                "Exact ASTS basis inclusion source anchor IDs: "
-                f"{source_anchor_ids}; target anchor rows: {target_rows}."
-            )
-            raise
-        expected_pivots = tuple(range(len(target_rows)))
-        if evidence.rank != len(target_rows) or evidence.pivot_columns != expected_pivots:
-            raise ValueError(
-                "Exact local transfer factorization did not establish full target rank."
-            )
+            if (
+                native_solve is not None
+                and native_solve[0] == col_count
+                and native_solve[1]
+                and native_solve[2] is not None
+            ):
+                solutions_native = native_solve[2]
+        if solutions_native is not None:
+            solutions = solutions_native
+        else:
+            try:
+                solutions, evidence = solve_exact_sparse(
+                    matrix,
+                    right,
+                    len(target_rows),
+                    row_ids=equation_ids,
+                )
+            except (
+                ExactInconsistentSystemError,
+                ExactRankDeficientSystemError,
+            ) as error:
+                source_anchor_ids = tuple(
+                    source_anchor_by_row[row].anchor_id for row in source_rows
+                )
+                error.add_note(
+                    "Exact ASTS basis inclusion source anchor IDs: "
+                    f"{source_anchor_ids}; target anchor rows: {target_rows}."
+                )
+                raise
+            expected_pivots = tuple(range(len(target_rows)))
+            if (
+                evidence.rank != len(target_rows)
+                or evidence.pivot_columns != expected_pivots
+            ):
+                raise ValueError(
+                    "Exact local transfer factorization did not establish full target rank."
+                )
         for target_column, target_row in enumerate(target_rows):
             for source_column, source_row in enumerate(source_rows):
                 coefficient = solutions[target_column][source_column]

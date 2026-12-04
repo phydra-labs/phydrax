@@ -9,6 +9,8 @@ from fractions import Fraction
 
 import numpy as np
 
+from .._compute._runtime import ComputeStatus
+from .._compute._tda import tda_compute_available, tda_reduce_columns
 from ._coefficients import PrimeField
 from ._complex import CompactBoundary
 from ._resources import TopologyResourceError, TopologyResourcePolicy
@@ -147,6 +149,76 @@ class ColumnReduction:
     stats: ReductionStats
 
 
+def _pack_field_columns(
+    columns: list[FieldVector],
+    /,
+) -> tuple[int, np.ndarray, np.ndarray, np.ndarray] | None:
+    """Pack sparse FieldVector columns into contiguous CSC buffers for native reduction."""
+    num_cols = len(columns)
+    offsets = np.empty((num_cols + 1,), dtype=np.int64)
+    offsets[0] = 0
+    total_nnz = 0
+    for index, column in enumerate(columns):
+        total_nnz += len(column)
+        offsets[index + 1] = total_nnz
+    rows = np.empty((total_nnz,), dtype=np.int32)
+    vals = np.empty((total_nnz,), dtype=np.int64)
+    int32_max = int(np.iinfo(np.int32).max)
+    max_row = -1
+    cursor = 0
+    for column in columns:
+        for row in sorted(column):
+            if row < 0 or row > int32_max:
+                return None
+            if row > max_row:
+                max_row = row
+            rows[cursor] = row
+            vals[cursor] = column[row]
+            cursor += 1
+    return max_row + 1, offsets, rows, vals
+
+
+def _raise_native_reduction_limit(exceeded_limit: int, /) -> None:
+    if exceeded_limit == 1:
+        raise TopologyResourceError("Exact topology reduction exceeded max_operations.")
+    if exceeded_limit == 2:
+        raise TopologyResourceError(
+            "Exact topology reduction exceeded max_reduction_entries."
+        )
+    if exceeded_limit == 3:
+        raise TopologyResourceError(
+            "Exact topology representatives exceed max_representative_entries."
+        )
+    raise TopologyResourceError("Exact topology reduction exceeded resource limits.")
+
+
+def _unpack_csc_vectors(
+    offsets: np.ndarray,
+    rows: np.ndarray,
+    vals: np.ndarray,
+    /,
+) -> list[FieldVector]:
+    num_cols = offsets.shape[0] - 1
+    result: list[FieldVector] = []
+    for col in range(num_cols):
+        start = int(offsets[col])
+        stop = int(offsets[col + 1])
+        if start == stop:
+            result.append({})
+        else:
+            result.append(
+                {
+                    int(row): int(val)
+                    for row, val in zip(
+                        rows[start:stop].tolist(),
+                        vals[start:stop].tolist(),
+                        strict=True,
+                    )
+                }
+            )
+    return result
+
+
 def reduce_columns(
     columns: list[FieldVector],
     field: PrimeField,
@@ -157,10 +229,79 @@ def reduce_columns(
     stats: ReductionStats | None = None,
 ) -> ColumnReduction:
     state = ReductionStats() if stats is None else stats
+    if tda_compute_available():
+        packed = _pack_field_columns(columns)
+        if packed is not None:
+            num_rows, col_offsets, row_indices, values = packed
+            native = tda_reduce_columns(
+                num_rows,
+                len(columns),
+                col_offsets,
+                row_indices,
+                values,
+                field.modulus,
+                track_transformations=track_transformations,
+                use_clearing=False,
+                max_operations=policy.max_operations,
+                max_reduction_entries=policy.max_reduction_entries,
+                max_representative_entries=policy.max_representative_entries,
+                initial_operations=state.operations,
+                initial_peak_entries=state.peak_entries,
+                initial_representative_entries=state.representative_entries,
+                rank_only=False,
+            )
+            state.operations = native.operations
+            state.peak_entries = native.peak_entries
+            state.representative_entries = native.representative_entries
+            if native.status is ComputeStatus.CAPACITY_EXCEEDED:
+                _raise_native_reduction_limit(native.exceeded_limit)
+            if (
+                native.reduced_offsets is None
+                or native.reduced_rows is None
+                or native.reduced_vals is None
+                or native.pivot_rows is None
+                or native.pivot_cols is None
+                or native.zero_cols is None
+            ):
+                raise RuntimeError("Native column reduction returned incomplete buffers.")
+            reduced_native = _unpack_csc_vectors(
+                native.reduced_offsets, native.reduced_rows, native.reduced_vals
+            )
+            transforms_native = (
+                _unpack_csc_vectors(
+                    native.transform_offsets,
+                    native.transform_rows,
+                    native.transform_vals,
+                )
+                if track_transformations
+                and native.transform_offsets is not None
+                and native.transform_rows is not None
+                and native.transform_vals is not None
+                else None
+            )
+            pivots_native = {
+                int(row): int(col)
+                for row, col in zip(
+                    native.pivot_rows.tolist(),
+                    native.pivot_cols.tolist(),
+                    strict=True,
+                )
+            }
+            zeros_native = tuple(int(col) for col in native.zero_cols.tolist())
+            return ColumnReduction(
+                reduced_native,
+                transforms_native,
+                pivots_native,
+                zeros_native,
+                state,
+            )
+
     reduced: list[FieldVector] = []
-    transformations = [] if track_transformations else None
+    transformations: list[FieldVector] | None = [] if track_transformations else None
     pivot_to_column: dict[int, int] = {}
-    zeros = []
+    zeros: list[int] = []
+    reduced_entries = 0
+    transform_entries = 0
     for column_index, source_column in enumerate(columns):
         column = dict(source_column)
         transform = {column_index: 1} if track_transformations else None
@@ -195,11 +336,22 @@ def reduce_columns(
         if not column:
             zeros.append(column_index)
         reduced.append(column)
+        reduced_entries += len(column)
+        if reduced_entries > state.peak_entries:
+            state.peak_entries = reduced_entries
+        if reduced_entries > policy.max_reduction_entries:
+            raise TopologyResourceError(
+                "Exact topology reduction exceeded max_reduction_entries."
+            )
         if transformations is not None and transform is not None:
             transformations.append(transform)
-        state.observe(reduced, policy)
-        if transformations is not None:
-            state.representatives(transformations, policy)
+            transform_entries += len(transform)
+            if transform_entries > state.representative_entries:
+                state.representative_entries = transform_entries
+            if state.representative_entries > policy.max_representative_entries:
+                raise TopologyResourceError(
+                    "Exact topology representatives exceed max_representative_entries."
+                )
     return ColumnReduction(
         reduced,
         transformations,
@@ -305,6 +457,34 @@ def field_rank(
     *,
     stats: ReductionStats | None = None,
 ) -> tuple[int, ReductionStats]:
+    if tda_compute_available():
+        state = ReductionStats() if stats is None else stats
+        packed = _pack_field_columns(columns)
+        if packed is not None:
+            num_rows, col_offsets, row_indices, values = packed
+            native = tda_reduce_columns(
+                num_rows,
+                len(columns),
+                col_offsets,
+                row_indices,
+                values,
+                field.modulus,
+                track_transformations=False,
+                use_clearing=False,
+                max_operations=policy.max_operations,
+                max_reduction_entries=policy.max_reduction_entries,
+                max_representative_entries=policy.max_representative_entries,
+                initial_operations=state.operations,
+                initial_peak_entries=state.peak_entries,
+                initial_representative_entries=state.representative_entries,
+                rank_only=True,
+            )
+            state.operations = native.operations
+            state.peak_entries = native.peak_entries
+            state.representative_entries = native.representative_entries
+            if native.status is ComputeStatus.CAPACITY_EXCEEDED:
+                _raise_native_reduction_limit(native.exceeded_limit)
+            return native.pivot_count, state
     reduction = reduce_columns(
         columns,
         field,
