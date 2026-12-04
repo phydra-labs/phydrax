@@ -78,7 +78,7 @@ class MonteCarloPathBatch(StrictModule):
             "path times must be finite and strictly increasing.",
         )
         counts = jnp.sum(valid_, axis=1, dtype=jnp.int32)
-        prefix = jnp.arange(times_.size)[None, :] < counts[:, None]
+        prefix = jnp.arange(times_.size, dtype=jnp.int32)[None, :] < counts[:, None]
         valid_ = eqx.error_if(
             valid_,
             jnp.any(valid_ != prefix) | jnp.any(counts < 2),

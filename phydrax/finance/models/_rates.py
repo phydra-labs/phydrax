@@ -9,10 +9,11 @@ the three descriptors are deliberately not interchangeable.
 from __future__ import annotations
 
 from math import isfinite
-from typing import Literal, TypeAlias
+from typing import final, Literal
 
 import equinox as eqx
 import jax
+import jax.core as jax_core
 import jax.numpy as jnp
 import numpy as np
 from jax import Array
@@ -23,72 +24,175 @@ from phydrax._interpolation import linear_interpolate
 
 from ..._fingerprint import canonical_fingerprint
 from ..._strict import StrictModule
+from ...linalg import (
+    DenseLinearOperator,
+    FactorizationPolicy,
+    factorize,
+    HermitianSpectrum,
+    OperatorProperties,
+)
 from ...stochastic import WienerRealization
 from ...typing import checked, parse
 from ..core import PhysicalLaw, PricingLaw, StressLaw
 
 
-RatesLaw: TypeAlias = PhysicalLaw | PricingLaw | StressLaw
-LMMMeasure: TypeAlias = Literal["spot", "terminal"]
+type RatesLaw = PhysicalLaw | PricingLaw | StressLaw
+type LMMMeasure = Literal["spot", "terminal"]
 
 
-def _identifier(value: str, name: str, /) -> str:
+def _validate_identifier(value: str, name: str, /) -> str:
     if not isinstance(value, str) or not value or value != value.strip():
         raise ValueError(f"{name} must be a canonical non-empty string.")
     return value
 
 
-def _scalar(value: ArrayLike, name: str, /, *, positive: bool = False) -> Array:
+def _validate_host_or_traced(array: Array, invalid: Array, message: str, /) -> Array:
+    if isinstance(invalid, jax_core.Tracer):
+        return eqx.error_if(array, invalid, message)
+    if bool(np.asarray(invalid)):
+        raise ValueError(message)
+    return array
+
+
+def _validate_scalar(value: ArrayLike, name: str, /, *, positive: bool = False) -> Array:
     result = jnp.asarray(value, dtype=jnp.float64)
     if result.shape != ():
         raise ValueError(f"{name} must be scalar.")
-    host = float(np.asarray(jax.device_get(result)))
-    if not isfinite(host) or (positive and host <= 0.0):
-        qualifier = "finite and positive" if positive else "finite"
-        raise ValueError(f"{name} must be {qualifier}.")
-    return result
+    invalid = ~jnp.isfinite(result)
+    if positive:
+        invalid = invalid | (result <= 0.0)
+    qualifier = "finite and positive" if positive else "finite"
+    return _validate_host_or_traced(result, invalid, f"{name} must be {qualifier}.")
 
 
-def _nonnegative_scalar(value: ArrayLike, name: str, /) -> Array:
-    result = _scalar(value, name)
-    if float(np.asarray(jax.device_get(result))) < 0.0:
-        raise ValueError(f"{name} must be nonnegative.")
-    return result
+def _validate_nonnegative_scalar(value: ArrayLike, name: str, /) -> Array:
+    result = _validate_scalar(value, name)
+    return _validate_host_or_traced(result, result < 0.0, f"{name} must be nonnegative.")
 
 
-def _finite_vector(value: ArrayLike, name: str, /, *, minimum_size: int = 1) -> Array:
+def _validate_finite_vector(
+    value: ArrayLike, name: str, /, *, minimum_size: int = 1
+) -> Array:
     result = jnp.asarray(value, dtype=jnp.float64)
-    host = np.asarray(jax.device_get(result))
     if result.ndim != 1 or result.shape[0] < minimum_size:
         raise ValueError(f"{name} must be a vector with at least {minimum_size} entries.")
-    if not np.all(np.isfinite(host)):
-        raise ValueError(f"{name} must be finite.")
-    return result
+    return _validate_host_or_traced(
+        result,
+        ~jnp.all(jnp.isfinite(result)),
+        f"{name} must be finite.",
+    )
 
 
-def _strict_grid(value: ArrayLike, name: str, /, *, minimum_size: int = 2) -> Array:
-    result = _finite_vector(value, name, minimum_size=minimum_size)
-    host = np.asarray(jax.device_get(result))
-    if host[0] < 0.0 or np.any(np.diff(host) <= 0.0):
-        raise ValueError(f"{name} must be nonnegative and strictly increasing.")
-    return result
+def _validate_strict_grid(
+    value: ArrayLike, name: str, /, *, minimum_size: int = 2
+) -> Array:
+    result = _validate_finite_vector(value, name, minimum_size=minimum_size)
+    return _validate_host_or_traced(
+        result,
+        (result[0] < 0.0) | jnp.any(jnp.diff(result) <= 0.0),
+        f"{name} must be nonnegative and strictly increasing.",
+    )
 
 
-def _correlation(value: ArrayLike, factor_count: int, /) -> Array:
+def _validate_correlation(value: ArrayLike, factor_count: int, /) -> Array:
     result = jnp.asarray(value, dtype=jnp.float64)
-    host = np.asarray(jax.device_get(result))
     expected = (factor_count, factor_count)
     if result.shape != expected:
         raise ValueError(f"factor_correlation must have shape {expected}.")
-    if not np.all(np.isfinite(host)):
-        raise ValueError("factor_correlation must be finite.")
-    if not np.allclose(host, host.T, rtol=0.0, atol=1.0e-10):
-        raise ValueError("factor_correlation must be symmetric.")
-    if not np.allclose(np.diag(host), 1.0, rtol=0.0, atol=1.0e-10):
-        raise ValueError("factor_correlation must have a unit diagonal.")
-    if float(np.min(np.linalg.eigvalsh(host))) < -1.0e-10:
-        raise ValueError("factor_correlation must be positive semidefinite.")
-    return result
+    result = _validate_host_or_traced(
+        result,
+        ~jnp.all(jnp.isfinite(result)),
+        "factor_correlation must be finite.",
+    )
+    result = _validate_host_or_traced(
+        result,
+        jnp.max(jnp.abs(result - result.T)) > 1.0e-10,
+        "factor_correlation must be symmetric.",
+    )
+    result = _validate_host_or_traced(
+        result,
+        jnp.max(jnp.abs(jnp.diag(result) - 1.0)) > 1.0e-10,
+        "factor_correlation must have a unit diagonal.",
+    )
+    spectrum = HermitianSpectrum(result, tolerance=1.0e-12)
+    return _validate_host_or_traced(
+        result,
+        spectrum.minimum_eigenvalue < -1.0e-10,
+        "factor_correlation must be positive semidefinite.",
+    )
+
+
+def _dynamic_finite_vector(
+    value: ArrayLike, name: str, /, *, minimum_size: int = 1
+) -> Array:
+    result = jnp.asarray(value, dtype=jnp.float64)
+    if result.ndim != 1 or result.shape[0] < minimum_size:
+        raise ValueError(f"{name} must be a vector with at least {minimum_size} entries.")
+    return eqx.error_if(
+        result,
+        ~jnp.all(jnp.isfinite(result)),
+        f"{name} must be finite.",
+    )
+
+
+def _dynamic_strict_grid(
+    value: ArrayLike, name: str, /, *, minimum_size: int = 2
+) -> Array:
+    result = _dynamic_finite_vector(value, name, minimum_size=minimum_size)
+    return eqx.error_if(
+        result,
+        (result[0] < 0.0) | jnp.any(jnp.diff(result) <= 0.0),
+        f"{name} must be nonnegative and strictly increasing.",
+    )
+
+
+def _realization_identity(realization: WienerRealization, traced_value: Array, /) -> str:
+    leaves = (
+        traced_value,
+        realization.root_key,
+        realization.path_indices,
+        realization.path_signs,
+    )
+    if any(isinstance(leaf, jax_core.Tracer) for leaf in leaves):
+        return realization.law_id
+    return realization.realization_id
+
+
+def _factor_correlation_root(correlation: Array, /) -> Array:
+    """Factor a PSD correlation matrix into ``L`` with ``L @ L.T == correlation``."""
+
+    properties = OperatorProperties(
+        self_adjoint=True,
+        positive_definite=True,
+        evidence={
+            "self_adjoint": "verified",
+            "positive_semidefinite": "verified",
+            "positive_definite": "verified",
+        },
+    )
+    prepared = factorize(
+        DenseLinearOperator(correlation, properties=properties),
+        FactorizationPolicy("cholesky"),
+    )
+    state = prepared.prepared_solve.state
+    cholesky_factor = state.factor
+    invalid = state.invalid
+    safe_cholesky = jnp.where(
+        invalid,
+        jnp.eye(correlation.shape[0], dtype=correlation.dtype),
+        cholesky_factor,
+    )
+
+    def _spectral_root(matrix: Array) -> Array:
+        spectrum = HermitianSpectrum(matrix, tolerance=1.0e-12)
+        eigenvalues = eqx.error_if(
+            spectrum.eigenvalues,
+            jnp.min(spectrum.eigenvalues) < -1.0e-10,
+            "factor_correlation must be positive semidefinite.",
+        )
+        return spectrum.eigenvectors * jnp.sqrt(jnp.maximum(eigenvalues, 0.0))[None, :]
+
+    return jax.lax.cond(invalid, _spectral_root, lambda _: safe_cholesky, correlation)
 
 
 def _law_id(law: RatesLaw, /) -> str:
@@ -118,6 +222,7 @@ def _require_law(
             raise ValueError("Pricing-law measure is incompatible with the rates model.")
 
 
+@final
 class VasicekModel(StrictModule):
     """One-factor Gaussian mean-reverting short-rate structure."""
 
@@ -139,14 +244,17 @@ class VasicekModel(StrictModule):
         state_layout_id: str,
         model_id: str,
     ) -> None:
-        self.mean_reversion = _scalar(mean_reversion, "mean_reversion", positive=True)
-        self.long_run_rate = _scalar(long_run_rate, "long_run_rate")
-        self.volatility = _nonnegative_scalar(volatility, "volatility")
-        self.currency_id = _identifier(currency_id, "currency_id")
-        self.state_layout_id = _identifier(state_layout_id, "state_layout_id")
-        self.model_id = _identifier(model_id, "model_id")
+        self.mean_reversion = _validate_scalar(
+            mean_reversion, "mean_reversion", positive=True
+        )
+        self.long_run_rate = _validate_scalar(long_run_rate, "long_run_rate")
+        self.volatility = _validate_nonnegative_scalar(volatility, "volatility")
+        self.currency_id = _validate_identifier(currency_id, "currency_id")
+        self.state_layout_id = _validate_identifier(state_layout_id, "state_layout_id")
+        self.model_id = _validate_identifier(model_id, "model_id")
 
 
+@final
 class HullWhiteModel(StrictModule):
     """One-factor Hull--White structure with an explicit deterministic mean curve."""
 
@@ -170,19 +278,22 @@ class HullWhiteModel(StrictModule):
         state_layout_id: str,
         model_id: str,
     ) -> None:
-        times = _strict_grid(mean_times, "mean_times")
-        values = _finite_vector(mean_values, "mean_values", minimum_size=2)
+        times = _validate_strict_grid(mean_times, "mean_times")
+        values = _validate_finite_vector(mean_values, "mean_values", minimum_size=2)
         if values.shape != times.shape:
             raise ValueError("mean_values must match mean_times.")
-        self.mean_reversion = _scalar(mean_reversion, "mean_reversion", positive=True)
-        self.volatility = _nonnegative_scalar(volatility, "volatility")
+        self.mean_reversion = _validate_scalar(
+            mean_reversion, "mean_reversion", positive=True
+        )
+        self.volatility = _validate_nonnegative_scalar(volatility, "volatility")
         self.mean_times = times
         self.mean_values = values
-        self.currency_id = _identifier(currency_id, "currency_id")
-        self.state_layout_id = _identifier(state_layout_id, "state_layout_id")
-        self.model_id = _identifier(model_id, "model_id")
+        self.currency_id = _validate_identifier(currency_id, "currency_id")
+        self.state_layout_id = _validate_identifier(state_layout_id, "state_layout_id")
+        self.model_id = _validate_identifier(model_id, "model_id")
 
 
+@final
 class CIRModel(StrictModule):
     """Cox--Ingersoll--Ross square-root short-rate structure."""
 
@@ -204,12 +315,16 @@ class CIRModel(StrictModule):
         state_layout_id: str,
         model_id: str,
     ) -> None:
-        self.mean_reversion = _scalar(mean_reversion, "mean_reversion", positive=True)
-        self.long_run_rate = _scalar(long_run_rate, "long_run_rate", positive=True)
-        self.volatility = _scalar(volatility, "volatility", positive=True)
-        self.currency_id = _identifier(currency_id, "currency_id")
-        self.state_layout_id = _identifier(state_layout_id, "state_layout_id")
-        self.model_id = _identifier(model_id, "model_id")
+        self.mean_reversion = _validate_scalar(
+            mean_reversion, "mean_reversion", positive=True
+        )
+        self.long_run_rate = _validate_scalar(
+            long_run_rate, "long_run_rate", positive=True
+        )
+        self.volatility = _validate_scalar(volatility, "volatility", positive=True)
+        self.currency_id = _validate_identifier(currency_id, "currency_id")
+        self.state_layout_id = _validate_identifier(state_layout_id, "state_layout_id")
+        self.model_id = _validate_identifier(model_id, "model_id")
 
     @property
     def feller_margin(self) -> Array:
@@ -220,6 +335,7 @@ class CIRModel(StrictModule):
         return self.feller_margin >= 0.0
 
 
+@final
 class CIRPlusPlusModel(StrictModule):
     """CIR factor plus an explicit piecewise-linear deterministic shift."""
 
@@ -238,14 +354,14 @@ class CIRPlusPlusModel(StrictModule):
         *,
         model_id: str,
     ) -> None:
-        times = _strict_grid(shift_times, "shift_times")
-        values = _finite_vector(shift_values, "shift_values", minimum_size=2)
+        times = _validate_strict_grid(shift_times, "shift_times")
+        values = _validate_finite_vector(shift_values, "shift_values", minimum_size=2)
         if values.shape != times.shape:
             raise ValueError("shift_values must match shift_times.")
         self.base = base
         self.shift_times = times
         self.shift_values = values
-        self.model_id = _identifier(model_id, "model_id")
+        self.model_id = _validate_identifier(model_id, "model_id")
 
     @property
     def currency_id(self) -> str:
@@ -256,6 +372,7 @@ class CIRPlusPlusModel(StrictModule):
         return self.base.state_layout_id
 
 
+@final
 class FiniteFactorHJMModel(StrictModule):
     """Finite-factor HJM model on one fixed maturity grid.
 
@@ -286,30 +403,35 @@ class FiniteFactorHJMModel(StrictModule):
         state_layout_id: str,
         model_id: str,
     ) -> None:
-        times = _strict_grid(tenor_times, "tenor_times")
-        ids = tuple(_identifier(value, "factor_id") for value in factor_ids)
+        times = _validate_strict_grid(tenor_times, "tenor_times")
+        ids = tuple(_validate_identifier(value, "factor_id") for value in factor_ids)
         if not ids or len(set(ids)) != len(ids):
             raise ValueError("factor_ids must be non-empty and unique.")
         sigma = jnp.asarray(volatility, dtype=jnp.float64)
-        sigma_host = np.asarray(jax.device_get(sigma))
         if sigma.shape != (times.shape[0], len(ids)):
             raise ValueError("volatility must have shape (tenor, factor).")
-        if not np.all(np.isfinite(sigma_host)):
-            raise ValueError("volatility must be finite.")
+        sigma = _validate_host_or_traced(
+            sigma,
+            ~jnp.all(jnp.isfinite(sigma)),
+            "volatility must be finite.",
+        )
         self.tenor_times = times
         self.volatility = sigma
-        self.factor_correlation = _correlation(factor_correlation, len(ids))
+        self.factor_correlation = _validate_correlation(factor_correlation, len(ids))
         self.factor_ids = ids
-        self.currency_id = _identifier(currency_id, "currency_id")
-        self.pricing_measure_id = _identifier(pricing_measure_id, "pricing_measure_id")
-        self.state_layout_id = _identifier(state_layout_id, "state_layout_id")
-        self.model_id = _identifier(model_id, "model_id")
+        self.currency_id = _validate_identifier(currency_id, "currency_id")
+        self.pricing_measure_id = _validate_identifier(
+            pricing_measure_id, "pricing_measure_id"
+        )
+        self.state_layout_id = _validate_identifier(state_layout_id, "state_layout_id")
+        self.model_id = _validate_identifier(model_id, "model_id")
 
     @property
     def factor_count(self) -> int:
         return len(self.factor_ids)
 
 
+@final
 class LiborMarketModel(StrictModule):
     """Displaced finite-factor market model on a fixed forward-tenor grid."""
 
@@ -339,30 +461,35 @@ class LiborMarketModel(StrictModule):
         state_layout_id: str,
         model_id: str,
     ) -> None:
-        times = _strict_grid(tenor_times, "tenor_times")
-        ids = tuple(_identifier(value, "factor_id") for value in factor_ids)
+        times = _validate_strict_grid(tenor_times, "tenor_times")
+        ids = tuple(_validate_identifier(value, "factor_id") for value in factor_ids)
         if not ids or len(set(ids)) != len(ids):
             raise ValueError("factor_ids must be non-empty and unique.")
         measure = parse(measure, LMMMeasure, "measure")
         forward_count = times.shape[0] - 1
-        shifts = _finite_vector(displacements, "displacements", minimum_size=1)
+        shifts = _validate_finite_vector(displacements, "displacements", minimum_size=1)
         sigma = jnp.asarray(volatility, dtype=jnp.float64)
         if shifts.shape != (forward_count,):
             raise ValueError("displacements must have one value per forward tenor.")
         if sigma.shape != (forward_count, len(ids)):
             raise ValueError("volatility must have shape (forward_tenor, factor).")
-        if not np.all(np.isfinite(np.asarray(jax.device_get(sigma)))):
-            raise ValueError("volatility must be finite.")
+        sigma = _validate_host_or_traced(
+            sigma,
+            ~jnp.all(jnp.isfinite(sigma)),
+            "volatility must be finite.",
+        )
         self.tenor_times = times
         self.displacements = shifts
         self.volatility = sigma
-        self.factor_correlation = _correlation(factor_correlation, len(ids))
+        self.factor_correlation = _validate_correlation(factor_correlation, len(ids))
         self.factor_ids = ids
         self.measure = measure
-        self.currency_id = _identifier(currency_id, "currency_id")
-        self.pricing_measure_id = _identifier(pricing_measure_id, "pricing_measure_id")
-        self.state_layout_id = _identifier(state_layout_id, "state_layout_id")
-        self.model_id = _identifier(model_id, "model_id")
+        self.currency_id = _validate_identifier(currency_id, "currency_id")
+        self.pricing_measure_id = _validate_identifier(
+            pricing_measure_id, "pricing_measure_id"
+        )
+        self.state_layout_id = _validate_identifier(state_layout_id, "state_layout_id")
+        self.model_id = _validate_identifier(model_id, "model_id")
 
     @property
     def factor_count(self) -> int:
@@ -373,6 +500,7 @@ class LiborMarketModel(StrictModule):
         return self.tenor_times.shape[0] - 1
 
 
+@final
 class RatesPathBatch(StrictModule):
     """Fixed-grid rate paths with explicit law and realization identity."""
 
@@ -408,10 +536,10 @@ class RatesPathBatch(StrictModule):
         self.times = nodes
         self.values = paths
         self.valid = path_valid
-        self.model_id = _identifier(model_id, "model_id")
-        self.law_id = _identifier(law_id, "law_id")
-        self.realization_id = _identifier(realization_id, "realization_id")
-        self.state_layout_id = _identifier(state_layout_id, "state_layout_id")
+        self.model_id = _validate_identifier(model_id, "model_id")
+        self.law_id = _validate_identifier(law_id, "law_id")
+        self.realization_id = _validate_identifier(realization_id, "realization_id")
+        self.state_layout_id = _validate_identifier(state_layout_id, "state_layout_id")
 
 
 def vasicek_zero_coupon_bond(
@@ -503,11 +631,12 @@ def cir_zero_coupon_bond(
     theta = model.long_run_rate
     sigma = model.volatility
     gamma = jnp.sqrt(kappa**2 + 2.0 * sigma**2)
-    expm1 = jnp.expm1(gamma * tau)
-    denominator = (gamma + kappa) * expm1 + 2.0 * gamma
-    b = 2.0 * expm1 / denominator
+    em = jnp.exp(-gamma * tau)
+    om = -jnp.expm1(-gamma * tau)
+    denominator = (gamma + kappa) * om + 2.0 * gamma * em
+    b = 2.0 * om / denominator
     log_a = (2.0 * kappa * theta / sigma**2) * (
-        jnp.log(2.0 * gamma) + 0.5 * (kappa + gamma) * tau - jnp.log(denominator)
+        jnp.log(2.0 * gamma) + 0.5 * (kappa - gamma) * tau - jnp.log(denominator)
     )
     return jnp.exp(log_a - b * rate)
 
@@ -556,6 +685,32 @@ def cir_plus_plus_zero_coupon_bond(
     return base_value * jnp.exp(-cir_plus_plus_shift_integral(model, time, maturity))
 
 
+def _hjm_integrals(model: FiniteFactorHJMModel, /) -> Array:
+    widths = jnp.diff(model.tenor_times)
+    segment_volatility = 0.5 * (model.volatility[:-1] + model.volatility[1:])
+    return jnp.concatenate(
+        (
+            jnp.zeros((1, model.factor_count), dtype=model.volatility.dtype),
+            jnp.cumsum(segment_volatility * widths[:, None], axis=0),
+        ),
+        axis=0,
+    )
+
+
+def _hjm_drift_at_index(
+    model: FiniteFactorHJMModel,
+    integrals: Array,
+    observation_index: Array,
+    /,
+) -> Array:
+    maturity_count = model.tenor_times.shape[0]
+    from_observation = integrals - integrals[observation_index]
+    covariance_integral = from_observation @ model.factor_correlation.T
+    drift = jnp.sum(model.volatility * covariance_integral, axis=-1)
+    maturity_mask = jnp.arange(maturity_count, dtype=jnp.int32) >= observation_index
+    return jnp.where(maturity_mask, drift, 0.0)
+
+
 def hjm_risk_neutral_drift(
     model: FiniteFactorHJMModel,
     law: PricingLaw,
@@ -572,24 +727,64 @@ def hjm_risk_neutral_drift(
         pricing_measure_id=model.pricing_measure_id,
         pricing_only=True,
     )
-    index = int(observation_index)
+    if isinstance(observation_index, bool) or not isinstance(observation_index, int):
+        raise TypeError("observation_index must be an integer.")
     maturity_count = model.tenor_times.shape[0]
-    if index < 0 or index >= maturity_count:
+    if observation_index < 0 or observation_index >= maturity_count:
         raise ValueError("observation_index lies outside the tenor grid.")
-    widths = jnp.diff(model.tenor_times)
-    segment_volatility = 0.5 * (model.volatility[:-1] + model.volatility[1:])
-    integrals = jnp.concatenate(
-        (
-            jnp.zeros((1, model.factor_count), dtype=model.volatility.dtype),
-            jnp.cumsum(segment_volatility * widths[:, None], axis=0),
-        ),
-        axis=0,
+    return _hjm_drift_at_index(
+        model,
+        _hjm_integrals(model),
+        jnp.asarray(observation_index, dtype=jnp.int32),
     )
-    from_observation = integrals - integrals[index]
-    covariance_integral = from_observation @ model.factor_correlation.T
-    drift = jnp.sum(model.volatility * covariance_integral, axis=-1)
-    maturity_mask = jnp.arange(maturity_count) >= index
-    return jnp.where(maturity_mask, drift, 0.0)
+
+
+def _lmm_drift_unchecked(
+    model: LiborMarketModel,
+    shifted: Array,
+    denominator: Array,
+    accrual: Array,
+    covariance: Array,
+    alive_index: Array,
+    /,
+) -> Array:
+    loading = accrual * shifted / denominator
+    indices = jnp.arange(model.forward_count, dtype=jnp.int32)
+    live = indices >= alive_index
+    if model.measure == "terminal":
+        mask = (indices[None, :] > indices[:, None]) & live[None, :]
+        sign = -1.0
+    else:
+        mask = (indices[None, :] <= indices[:, None]) & live[None, :]
+        sign = 1.0
+    weighted = jnp.where(mask, covariance, 0.0)
+    drift = sign * ein.contract("...j,ij->...i", loading, weighted)
+    return jnp.where(live, drift, 0.0)
+
+
+def _lmm_drift_from_covariance(
+    model: LiborMarketModel,
+    rates: Array,
+    accrual: Array,
+    covariance: Array,
+    alive_index: Array,
+    /,
+) -> Array:
+    shifted = rates + model.displacements
+    shifted = eqx.error_if(
+        shifted,
+        jnp.any(shifted <= 0.0),
+        "Displaced forwards must be positive.",
+    )
+    denominator = 1.0 + accrual * rates
+    denominator = eqx.error_if(
+        denominator,
+        jnp.any(denominator <= 0.0),
+        "LMM compounding denominators must be positive.",
+    )
+    return _lmm_drift_unchecked(
+        model, shifted, denominator, accrual, covariance, alive_index
+    )
 
 
 def lmm_drift(
@@ -617,32 +812,22 @@ def lmm_drift(
     rates = jnp.asarray(forwards, dtype=jnp.float64)
     if rates.shape[-1:] != (model.forward_count,):
         raise ValueError("forwards must end in the model forward-tenor axis.")
-    shifted = rates + model.displacements
-    shifted = eqx.error_if(
-        shifted,
-        jnp.any(shifted <= 0.0),
-        "Displaced forwards must be positive.",
-    )
     accrual = jnp.diff(model.tenor_times)
-    denominator = 1.0 + accrual * rates
-    denominator = eqx.error_if(
-        denominator,
-        jnp.any(denominator <= 0.0),
-        "LMM compounding denominators must be positive.",
-    )
-    loading = accrual * shifted / denominator
     covariance = model.volatility @ model.factor_correlation @ model.volatility.T
-    indices = jnp.arange(model.forward_count)
-    live = indices >= alive_index
-    if model.measure == "terminal":
-        mask = (indices[None, :] > indices[:, None]) & live[None, :]
-        sign = -1.0
-    else:
-        mask = (indices[None, :] <= indices[:, None]) & live[None, :]
-        sign = 1.0
-    weighted = jnp.where(mask, covariance, 0.0)
-    drift = sign * ein.contract("...j,ij->...i", loading, weighted)
-    return jnp.where(live, drift, 0.0)
+    return _lmm_drift_from_covariance(
+        model,
+        rates,
+        accrual,
+        covariance,
+        jnp.asarray(alive_index, dtype=jnp.int32),
+    )
+
+
+def _validate_tolerance(tolerance: float, /) -> float:
+    tol = float(tolerance)
+    if not isfinite(tol) or tol < 0.0:
+        raise ValueError("tolerance must be finite and nonnegative.")
+    return tol
 
 
 def require_tenor_compatibility(
@@ -656,16 +841,21 @@ def require_tenor_compatibility(
 
     if not isinstance(model, (FiniteFactorHJMModel, LiborMarketModel)):
         raise TypeError("model must be a FiniteFactorHJMModel or LiborMarketModel.")
-    values = np.asarray(jax.device_get(jnp.asarray(cashflow_times, dtype=jnp.float64)))
-    if values.ndim != 1 or not np.all(np.isfinite(values)):
+    tol = _validate_tolerance(tolerance)
+    values = jnp.asarray(cashflow_times, dtype=jnp.float64)
+    if values.ndim != 1:
         raise ValueError("cashflow_times must be one-dimensional and finite.")
-    tol = float(tolerance)
-    if not isfinite(tol) or tol < 0.0:
-        raise ValueError("tolerance must be finite and nonnegative.")
-    tenor = np.asarray(jax.device_get(model.tenor_times))
-    distance = np.min(np.abs(values[:, None] - tenor[None, :]), axis=1)
-    if np.any(distance > tol):
-        raise ValueError("Cashflow tenor is incompatible with the model tenor grid.")
+    values = _validate_host_or_traced(
+        values,
+        ~jnp.all(jnp.isfinite(values)),
+        "cashflow_times must be one-dimensional and finite.",
+    )
+    distance = jnp.min(jnp.abs(values[:, None] - model.tenor_times[None, :]), axis=1)
+    _validate_host_or_traced(
+        values,
+        jnp.any(distance > tol),
+        "Cashflow tenor is incompatible with the model tenor grid.",
+    )
 
 
 def simulate_short_rate_paths(
@@ -688,10 +878,12 @@ def simulate_short_rate_paths(
         raise TypeError("realization must be a WienerRealization.")
     state_layout_id = model.state_layout_id
     _require_law(law, state_layout_id=state_layout_id)
-    nodes = _strict_grid(times, "times")
-    host_nodes = np.asarray(jax.device_get(nodes))
-    if host_nodes[0] < realization.support[0] or host_nodes[-1] > realization.support[1]:
-        raise ValueError("Simulation time grid lies outside the Wiener support.")
+    nodes = _dynamic_strict_grid(times, "times")
+    nodes = eqx.error_if(
+        nodes,
+        (nodes[0] < realization.support[0]) | (nodes[-1] > realization.support[1]),
+        "Simulation time grid lies outside the Wiener support.",
+    )
     if realization.noise_shape != (1,):
         raise ValueError("One-factor short-rate simulation requires noise_shape=(1,).")
     initial = jnp.asarray(initial_rate, dtype=jnp.float64)
@@ -722,10 +914,13 @@ def simulate_short_rate_paths(
         else:
             base = model.base if isinstance(model, CIRPlusPlusModel) else model
             positive = jnp.maximum(previous, 0.0)
-            drift = base.mean_reversion * (base.long_run_rate - positive)
-            next_value = (
-                previous + drift * duration + base.volatility * jnp.sqrt(positive) * noise
+            safe_sqrt = jnp.where(
+                positive > 0.0,
+                jnp.sqrt(jnp.where(positive > 0.0, positive, 1.0)),
+                0.0,
             )
+            drift = base.mean_reversion * (base.long_run_rate - positive)
+            next_value = previous + drift * duration + base.volatility * safe_sqrt * noise
             next_value = jnp.maximum(next_value, 0.0)
         return next_value, next_value
 
@@ -745,7 +940,7 @@ def simulate_short_rate_paths(
         valid,
         model_id=model.model_id,
         law_id=_law_id(law),
-        realization_id=realization.realization_id,
+        realization_id=_realization_identity(realization, output),
         state_layout_id=state_layout_id,
     )
 
@@ -770,18 +965,22 @@ def simulate_hjm_paths(
         pricing_measure_id=model.pricing_measure_id,
         pricing_only=True,
     )
-    nodes = _strict_grid(observation_times, "observation_times")
-    require_tenor_compatibility(model, nodes)
-    host_nodes = np.asarray(jax.device_get(nodes))
-    tenor = np.asarray(jax.device_get(model.tenor_times))
-    observation_indices = tuple(
-        int(np.argmin(np.abs(tenor - value))) for value in host_nodes[:-1]
+    nodes = _dynamic_strict_grid(observation_times, "observation_times")
+    distances = jnp.abs(nodes[:, None] - model.tenor_times[None, :])
+    nearest_indices = jnp.argmin(distances, axis=1).astype(jnp.int32)
+    nodes = eqx.error_if(
+        nodes,
+        jnp.any(jnp.min(distances, axis=1) > 1.0e-10),
+        "Cashflow tenor is incompatible with the model tenor grid.",
     )
-    if host_nodes[0] < realization.support[0] or host_nodes[-1] > realization.support[1]:
-        raise ValueError("HJM observation grid lies outside the Wiener support.")
+    nodes = eqx.error_if(
+        nodes,
+        (nodes[0] < realization.support[0]) | (nodes[-1] > realization.support[1]),
+        "HJM observation grid lies outside the Wiener support.",
+    )
     if realization.noise_shape != (model.factor_count,):
         raise ValueError("HJM Wiener noise shape must equal the model factor count.")
-    initial = _finite_vector(
+    initial = _dynamic_finite_vector(
         initial_forward_curve, "initial_forward_curve", minimum_size=2
     )
     if initial.shape != model.tenor_times.shape:
@@ -790,15 +989,33 @@ def simulate_hjm_paths(
     increments = realization.increments(nodes[:-1], nodes[1:]).reshape(
         (path_count, nodes.shape[0] - 1, model.factor_count)
     )
-    current = jnp.broadcast_to(initial, (path_count, initial.shape[0]))
-    history = [current]
-    for step, observation_index in enumerate(observation_indices):
-        duration = nodes[step + 1] - nodes[step]
-        drift = hjm_risk_neutral_drift(model, law, observation_index)
-        shock = ein.contract("pf,mf->pm", increments[:, step, :], model.volatility)
-        current = current + drift[None, :] * duration + shock
-        history.append(current)
-    values = jnp.stack(history, axis=1)
+    durations = jnp.diff(nodes)
+    integrals = _hjm_integrals(model)
+    correlation_root = _factor_correlation_root(model.factor_correlation)
+    correlated_volatility = model.volatility @ correlation_root
+    maturity_indices = jnp.arange(model.tenor_times.shape[0], dtype=jnp.int32)
+    start = jnp.broadcast_to(initial, (path_count, initial.shape[0]))
+
+    def _step(
+        current: Array, step_data: tuple[Array, Array, Array]
+    ) -> tuple[Array, Array]:
+        duration, observation_index, step_increments = step_data
+        drift = _hjm_drift_at_index(model, integrals, observation_index)
+        shock = ein.contract("pf,mf->pm", step_increments, correlated_volatility)
+        live = maturity_indices > observation_index
+        next_curve = jnp.where(
+            live[None, :],
+            current + drift[None, :] * duration + shock,
+            current,
+        )
+        return next_curve, next_curve
+
+    _, evolved = jax.lax.scan(
+        _step,
+        start,
+        (durations, nearest_indices[:-1], jnp.swapaxes(increments, 0, 1)),
+    )
+    values = jnp.concatenate((start[:, None, :], jnp.swapaxes(evolved, 0, 1)), axis=1)
     valid = jnp.all(jnp.isfinite(values), axis=(1, 2))
     return RatesPathBatch(
         nodes,
@@ -806,7 +1023,7 @@ def simulate_hjm_paths(
         valid,
         model_id=model.model_id,
         law_id=law.law_id,
-        realization_id=realization.realization_id,
+        realization_id=_realization_identity(realization, values),
         state_layout_id=model.state_layout_id,
     )
 
@@ -832,10 +1049,12 @@ def simulate_lmm_paths(
         pricing_measure_id=model.pricing_measure_id,
         pricing_only=True,
     )
-    nodes = _strict_grid(observation_times, "observation_times")
-    host_nodes = np.asarray(jax.device_get(nodes))
-    if host_nodes[0] < realization.support[0] or host_nodes[-1] > realization.support[1]:
-        raise ValueError("LMM observation grid lies outside the Wiener support.")
+    nodes = _dynamic_strict_grid(observation_times, "observation_times")
+    nodes = eqx.error_if(
+        nodes,
+        (nodes[0] < realization.support[0]) | (nodes[-1] > realization.support[1]),
+        "LMM observation grid lies outside the Wiener support.",
+    )
     if realization.noise_shape != (model.factor_count,):
         raise ValueError("LMM Wiener noise shape must equal the model factor count.")
     resets = tuple(alive_indices)
@@ -848,32 +1067,76 @@ def simulate_lmm_paths(
         raise ValueError(
             "alive_indices must be a nondecreasing in-range integer per observation interval."
         )
-    initial = _finite_vector(initial_forwards, "initial_forwards")
+    initial = _dynamic_finite_vector(initial_forwards, "initial_forwards")
     if initial.shape != (model.forward_count,):
         raise ValueError("initial_forwards must match the LMM forward-tenor axis.")
-    shifted_initial = initial + model.displacements
-    shifted_initial = eqx.error_if(
-        shifted_initial,
-        jnp.any(shifted_initial <= 0.0),
+    initial = eqx.error_if(
+        initial,
+        jnp.any(initial + model.displacements <= 0.0),
         "Initial displaced forwards must be positive.",
     )
     path_count = realization.num_paths
     increments = realization.increments(nodes[:-1], nodes[1:]).reshape(
         (path_count, nodes.shape[0] - 1, model.factor_count)
     )
-    current = jnp.broadcast_to(initial, (path_count, model.forward_count))
-    history = [current]
-    indices = jnp.arange(model.forward_count)
-    for step, alive_index in enumerate(resets):
-        duration = nodes[step + 1] - nodes[step]
-        drift = lmm_drift(model, law, current, alive_index=alive_index)
-        diffusion = ein.contract("pf,if->pi", increments[:, step, :], model.volatility)
+    durations = jnp.diff(nodes)
+    reset_indices = jnp.asarray(resets, dtype=jnp.int32)
+    accrual = jnp.diff(model.tenor_times)
+    covariance = model.volatility @ model.factor_correlation @ model.volatility.T
+    diag_cov = jnp.diag(covariance)
+    correlation_root = _factor_correlation_root(model.factor_correlation)
+    correlated_volatility = model.volatility @ correlation_root
+    indices = jnp.arange(model.forward_count, dtype=jnp.int32)
+    start = jnp.broadcast_to(initial, (path_count, model.forward_count))
+    init_valid = jnp.all(
+        jnp.isfinite(start)
+        & (start + model.displacements[None, :] > 0.0)
+        & (1.0 + accrual[None, :] * start > 0.0),
+        axis=-1,
+    )
+
+    def _step(
+        carry: tuple[Array, Array], step_data: tuple[Array, Array, Array]
+    ) -> tuple[tuple[Array, Array], Array]:
+        current, path_valid = carry
+        duration, alive_index, step_increments = step_data
         shifted = current + model.displacements
-        candidate = current + shifted * (drift * duration + diffusion)
-        current = jnp.where(indices[None, :] >= alive_index, candidate, current)
-        history.append(current)
-    values = jnp.stack(history, axis=1)
-    valid = jnp.all(
+        denom = 1.0 + accrual * current
+        step_ok = (
+            jnp.all(jnp.isfinite(current), axis=-1)
+            & jnp.all(shifted > 0.0, axis=-1)
+            & jnp.all(denom > 0.0, axis=-1)
+        )
+        safe_shifted = jnp.where(shifted > 0.0, shifted, 1.0)
+        safe_denom = jnp.where(denom > 0.0, denom, 1.0)
+        drift = _lmm_drift_unchecked(
+            model, safe_shifted, safe_denom, accrual, covariance, alive_index
+        )
+        diffusion = ein.contract("pf,if->pi", step_increments, correlated_volatility)
+        shifted_next = safe_shifted * jnp.exp(
+            (drift - 0.5 * diag_cov[None, :]) * duration + diffusion
+        )
+        candidate = shifted_next - model.displacements
+        next_forwards = jnp.where(indices[None, :] >= alive_index, candidate, current)
+        next_ok = (
+            path_valid
+            & step_ok
+            & jnp.all(
+                jnp.isfinite(next_forwards)
+                & (next_forwards + model.displacements > 0.0)
+                & (1.0 + accrual * next_forwards > 0.0),
+                axis=-1,
+            )
+        )
+        return (next_forwards, next_ok), next_forwards
+
+    (_, scan_valid), evolved = jax.lax.scan(
+        _step,
+        (start, init_valid),
+        (durations, reset_indices, jnp.swapaxes(increments, 0, 1)),
+    )
+    values = jnp.concatenate((start[:, None, :], jnp.swapaxes(evolved, 0, 1)), axis=1)
+    valid = scan_valid & jnp.all(
         jnp.isfinite(values) & (values + model.displacements[None, None, :] > 0.0),
         axis=(1, 2),
     )
@@ -883,7 +1146,7 @@ def simulate_lmm_paths(
         valid,
         model_id=model.model_id,
         law_id=law.law_id,
-        realization_id=realization.realization_id,
+        realization_id=_realization_identity(realization, values),
         state_layout_id=model.state_layout_id,
     )
 
