@@ -194,12 +194,14 @@ def _built_wheel(directory: Path, prefix: str, /) -> Path:
 
 def _build_wheels(
     python: Path, directory: Path, /, *, evidence: Path
-) -> tuple[Path, Path]:
+) -> tuple[Path, Path, Path]:
     directory.mkdir(parents=True)
     phydrax_output = directory / "phydrax"
     meshcore_output = directory / "meshcore"
+    compute_output = directory / "compute"
     phydrax_output.mkdir()
     meshcore_output.mkdir()
+    compute_output.mkdir()
     _command(
         [
             "uv",
@@ -226,8 +228,23 @@ def _build_wheels(
         ],
         evidence=evidence,
     )
-    return _built_wheel(phydrax_output, "phydrax-"), _built_wheel(
-        meshcore_output, "phydrax_meshcore-"
+    _command(
+        [
+            "uv",
+            "build",
+            "--wheel",
+            "--python",
+            str(python),
+            "--out-dir",
+            str(compute_output),
+            str(ROOT / "native/compute"),
+        ],
+        evidence=evidence,
+    )
+    return (
+        _built_wheel(phydrax_output, "phydrax-"),
+        _built_wheel(meshcore_output, "phydrax_meshcore-"),
+        _built_wheel(compute_output, "phydrax_compute-"),
     )
 
 
@@ -275,6 +292,7 @@ def _base_refusal(
     code = r"""
 import json, numpy as np, jax.numpy as jnp
 import phydrax as phx
+from phydrax._compute import ComputeUnavailableError, compute_available, load_compute
 from phydrax._meshcore import MeshcoreUnavailableError, meshcore_available
 from phydrax._physical import SpatialCoordinateContract
 from phydrax.geometry.simplicial import SegmentMesh
@@ -284,6 +302,13 @@ from phydrax.meshing._sizing import UniformSizeControl
 from phydrax.meshing.providers import NativeMeshingProvider
 from phydrax.meshing.providers._native_sources import NativeCurveSource
 if meshcore_available(): raise RuntimeError("Base refusal phase unexpectedly has meshcore installed.")
+if compute_available(): raise RuntimeError("Base refusal phase unexpectedly has compute installed.")
+try:
+    load_compute()
+except ComputeUnavailableError:
+    pass
+else:
+    raise RuntimeError("Base refusal phase unexpectedly loaded compute without the compute wheel.")
 segments = SegmentMesh(jnp.asarray(((0.0, 0.0), (1.0, 0.0)), dtype=jnp.float64), jnp.asarray(((0, 1),), dtype=jnp.int32), source_id="installed-missing-meshcore")
 source = NativeCurveSource(segments, "revision-1", curve_entity_ids=np.asarray((1,), dtype=np.int64), vertex_entity_ids=np.asarray((1, 2), dtype=np.int64))
 scope = MeshingScope.whole(source, 1)
@@ -310,6 +335,7 @@ def _native_probe(
     code = r"""
 import importlib.metadata, json, pathlib, sys
 import phydrax as phx
+from phydrax._compute import compute_available, compute_identity, load_compute
 from phydrax._meshcore import load_meshcore, meshcore_available, meshcore_identity
 phydrax_path = pathlib.Path(phx.__file__).resolve()
 if not phydrax_path.is_relative_to(pathlib.Path(sys.prefix).resolve()):
@@ -320,7 +346,19 @@ phydrax_version = importlib.metadata.version("phydrax")
 meshcore_version = importlib.metadata.version("phydrax-meshcore")
 if phydrax_version != meshcore_version:
     raise RuntimeError(f"Mismatched installed wheels: phydrax {phydrax_version}, meshcore {meshcore_version}.")
-print(json.dumps({"status": "passed", "python": sys.version, "prefix": sys.prefix, "phydrax_path": str(phydrax_path), "phydrax_version": phydrax_version, "meshcore_version": meshcore_version, "meshcore_identity": meshcore_identity(), "meshcore_library_path": str(load_meshcore().path.resolve())}))
+record = {"status": "passed", "python": sys.version, "prefix": sys.prefix, "phydrax_path": str(phydrax_path), "phydrax_version": phydrax_version, "meshcore_version": meshcore_version, "meshcore_identity": meshcore_identity(), "meshcore_library_path": str(load_meshcore().path.resolve())}
+if compute_available():
+    compute_version = importlib.metadata.version("phydrax-compute")
+    if phydrax_version != compute_version:
+        raise RuntimeError(f"Mismatched installed wheels: phydrax {phydrax_version}, compute {compute_version}.")
+    compute_lib = load_compute()
+    if not compute_lib.path.resolve().is_relative_to(pathlib.Path(sys.prefix).resolve()):
+        raise RuntimeError(f"compute loaded outside the isolated environment: {compute_lib.path}")
+    record["compute_version"] = compute_version
+    record["compute_identity"] = compute_identity()
+    record["compute_library_path"] = str(compute_lib.path.resolve())
+    record["compute_blas_registered"] = bool(compute_lib.blas_registered)
+print(json.dumps(record))
 """
     return _json_command(
         python, code, cwd=cwd, environment=environment, evidence=evidence
@@ -513,19 +551,32 @@ def qualify(arguments: argparse.Namespace, *, evidence: Path) -> dict[str, objec
         prefix="phydrax-native-dependency-isolation-"
     ) as directory_name:
         directory = Path(directory_name)
+        compute_wheel: Path | None
         if wheel_arguments[0] is None:
-            phydrax_wheel, meshcore_wheel = _build_wheels(
+            phydrax_wheel, meshcore_wheel, compute_wheel = _build_wheels(
                 python, directory / "wheels", evidence=evidence
             )
         else:
             phydrax_wheel = Path(arguments.wheel).expanduser().resolve()
             meshcore_wheel = Path(arguments.meshcore_wheel).expanduser().resolve()
+            compute_wheel = (
+                None
+                if arguments.compute_wheel is None
+                else Path(arguments.compute_wheel).expanduser().resolve()
+            )
         phydrax_version = _wheel_version(phydrax_wheel, "phydrax")
         meshcore_version = _wheel_version(meshcore_wheel, "phydrax-meshcore")
         if phydrax_version != meshcore_version:
             raise RuntimeError(
                 f"Wheel versions do not match: phydrax {phydrax_version}, meshcore {meshcore_version}."
             )
+        compute_version: str | None = None
+        if compute_wheel is not None:
+            compute_version = _wheel_version(compute_wheel, "phydrax-compute")
+            if phydrax_version != compute_version:
+                raise RuntimeError(
+                    f"Wheel versions do not match: phydrax {phydrax_version}, compute {compute_version}."
+                )
         environment_path = directory / "venv"
         _command(
             ["uv", "venv", "--python", str(python), str(environment_path)],
@@ -562,6 +613,9 @@ def qualify(arguments: argparse.Namespace, *, evidence: Path) -> dict[str, objec
                 "base_missing_meshcore_refusal": missing_meshcore,
                 "native": "not-requested",
             }
+        native_wheels = [str(meshcore_wheel)]
+        if compute_wheel is not None:
+            native_wheels.append(str(compute_wheel))
         _command(
             [
                 "uv",
@@ -570,7 +624,7 @@ def qualify(arguments: argparse.Namespace, *, evidence: Path) -> dict[str, objec
                 "--python",
                 str(installed_python),
                 "--no-deps",
-                str(meshcore_wheel),
+                *native_wheels,
             ],
             cwd=directory,
             env=isolated_env,
@@ -603,7 +657,12 @@ def qualify(arguments: argparse.Namespace, *, evidence: Path) -> dict[str, objec
             "python": str(python),
             "phydrax_wheel": str(phydrax_wheel),
             "meshcore_wheel": str(meshcore_wheel),
-            "versions": {"phydrax": phydrax_version, "meshcore": meshcore_version},
+            "compute_wheel": None if compute_wheel is None else str(compute_wheel),
+            "versions": {
+                "phydrax": phydrax_version,
+                "meshcore": meshcore_version,
+                "compute": compute_version,
+            },
             "base_missing_meshcore_refusal": missing_meshcore,
             "installed_runtime": native_identity,
             "native_scenarios": sorted(records),
@@ -617,6 +676,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--python", default="3.13")
     parser.add_argument("--wheel", type=Path)
     parser.add_argument("--meshcore-wheel", type=Path)
+    parser.add_argument("--compute-wheel", type=Path)
     parser.add_argument("--all-native", action="store_true")
     parser.add_argument(
         "--output-dir",

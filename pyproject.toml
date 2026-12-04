@@ -119,6 +119,12 @@ tpu = [
 meshcore = [
   "phydrax-meshcore==0.2.2",
 ]
+compute = [
+  "phydrax-compute==0.2.2",
+]
+libcint = [
+  "phydrax-libcint==0.2.2",
+]
 
 # Scientific domain bundles
 atomistic = [
@@ -174,9 +180,15 @@ uq = [
 diffrax = [
   "diffrax>=0.7.2,<0.8",
 ]
+flint = [
+  "python-flint>=0.9.0,<0.10",
+]
 grib = [
   "cfgrib>=0.9.15.1,<0.10",
   "eccodes>=2.50.1,<3",
+]
+highs = [
+  "highspy>=1.10.0,<2",
 ]
 ipopt = [
   "cyipopt>=1.7.0,<2",
@@ -187,6 +199,9 @@ iree = [
 ]
 layout = [
   "gdstk>=1.0.2,<2",
+]
+nufft = [
+  "finufft>=2.3.0,<3",
 ]
 onnx = [
   "onnxruntime>=1.32.0,<2",
@@ -272,6 +287,8 @@ mlir-tensorrt-runtime = [
 ]
 tensorrt-cu13-libs = { index = "nvidia" }
 phydrax-meshcore = { path = "native/meshcore" }
+phydrax-compute = { path = "native/compute" }
+phydrax-libcint = { path = "native/libcint_ffi" }
 phydrax-cuda-major = { path = "packaging/cuda-major/13" }
 phydrax-cuda13 = { path = "native/cuda13", extra = "cuda13" }
 phydrax-cuda13-pjrt = { path = "native/cuda13_pjrt", extra = "cuda13" }
@@ -371,6 +388,8 @@ include = [
   "examples",
   "mkdocstrings_setup.py",
   "native/meshcore/python",
+  "native/compute/python",
+  "native/libcint_ffi/python",
   "native/cuda13",
   "native/cuda13_pjrt",
   "native/cuest_runtime",
@@ -390,15 +409,19 @@ replace-imports-with-any = [
   "arviz.**",
   "ase.**",
   "blackjax.**",
+  "cufinufft.**",
   "cvxpy.**",
   "dafoam.**",
   "design.**",
   "diffrax.**",
   "e3nn.**",
+  "finufft.**",
+  "flint.**",
   "gpt.**",
   # Imported only by the docs-build hook mkdocstrings_setup.py (docs extra).
   "griffe.**",
   "h5py.h5o",
+  "highspy.**",
   "lineax.**",
   "mace.**",
   "marimo.**",
@@ -464,6 +487,8 @@ markers = [
     "typecheck: runs the pinned ty checker over static typing fixtures",
     "strict_jax: enforces strict dtype/rank promotion and warnings at native-JAX contract surfaces",
     "meshcore: requires the native phydrax-meshcore library (installed or PHYDRAX_MESHCORE_LIBRARY)",
+    "compute_native: requires the native phydrax-compute library (installed or PHYDRAX_COMPUTE_LIBRARY)",
+    "libcint_native: requires the native phydrax-libcint library (installed or PHYDRAX_LIBCINT_LIBRARY)",
     "cuda_native: requires a Phydrax CUDA companion library (installed or PHYDRAX_CUDA_<COMPONENT>_LIBRARY)",
     "metal_native: requires the installed Phydrax Metal companion and a real Apple GPU",
 ]

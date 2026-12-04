@@ -42,6 +42,8 @@ FIRST_PARTY = (
     "examples",
     "mkdocstrings_setup.py",
     "native/meshcore/python",
+    "native/compute/python",
+    "native/libcint_ffi/python",
     "native/cuda13",
     "native/cuda13_pjrt",
     "native/cuest_runtime",

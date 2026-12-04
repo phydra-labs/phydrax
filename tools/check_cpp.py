@@ -40,6 +40,12 @@ FIRST_PARTY_ROOTS = (
     "native/meshcore/include",
     "native/meshcore/src",
     "native/meshcore/tests",
+    "native/compute/include",
+    "native/compute/src",
+    "native/compute/tests",
+    "native/libcint_ffi/include",
+    "native/libcint_ffi/src",
+    "native/libcint_ffi/tests",
     "native/cuda/include",
     "native/cuda/src",
     "tools/metal_ioreport_probe.cpp",
@@ -51,8 +57,10 @@ CPP_EXTENSIONS = frozenset(
 )
 EXCLUDED_PREFIXES = ("packaging/rocm/licenses/",)
 DEFAULT_MESHCORE_BUILD_DIR = Path("build/cpp-qa/meshcore")
+DEFAULT_COMPUTE_BUILD_DIR = Path("build/cpp-qa/compute")
+DEFAULT_LIBCINT_BUILD_DIR = Path("build/cpp-qa/libcint_ffi")
 
-type LintTarget = Literal["all", "meshcore", "standalone"]
+type LintTarget = Literal["all", "meshcore", "compute", "libcint", "standalone"]
 type ToolName = Literal["clang-format", "clang-tidy"]
 
 _TOOL_MODULES: Mapping[ToolName, str] = {
@@ -396,17 +404,31 @@ def _macos_sdk_args() -> tuple[str, ...]:
     return ("--extra-arg=-isysroot", f"--extra-arg={sdk}")
 
 
-def ensure_meshcore_compile_commands(
-    root: Path, build_dir: Path, /, *, reconfigure: bool = False
+def _ensure_cmake_compile_commands(
+    root: Path,
+    source_rel: str,
+    build_dir: Path,
+    cmake_defines: Sequence[str],
+    /,
+    *,
+    reconfigure: bool = False,
 ) -> Path:
-    """Configure ``native/meshcore`` to produce ``compile_commands.json`` when needed."""
+    """Configure a CMake native component to produce ``compile_commands.json``."""
     resolved_root = root.resolve()
-    source_dir = resolved_root / "native/meshcore"
+    source_dir = resolved_root / source_rel
     resolved_build = (
         build_dir if build_dir.is_absolute() else resolved_root / build_dir
     ).resolve()
     database = resolved_build / "compile_commands.json"
-    inputs = (source_dir / "CMakeLists.txt", source_dir / "pyproject.toml")
+    cmake_dir = source_dir / "cmake"
+    cmake_fragments = (
+        tuple(sorted(cmake_dir.glob("*.cmake"))) if cmake_dir.is_dir() else ()
+    )
+    inputs = (
+        source_dir / "CMakeLists.txt",
+        source_dir / "pyproject.toml",
+        *cmake_fragments,
+    )
     stale = reconfigure or not database.is_file()
     if not stale:
         db_mtime = database.stat().st_mtime
@@ -417,7 +439,7 @@ def ensure_meshcore_compile_commands(
     cmake = shutil.which("cmake")
     if cmake is None:
         raise SystemExit(
-            "cmake is required to generate compile_commands.json for native/meshcore."
+            f"cmake is required to generate compile_commands.json for {source_rel}."
         )
     command = [
         cmake,
@@ -427,7 +449,7 @@ def ensure_meshcore_compile_commands(
         str(resolved_build),
         "-DCMAKE_BUILD_TYPE=Release",
         "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
-        "-DPHX_MC_BUILD_TESTS=ON",
+        *cmake_defines,
     ]
     if (
         shutil.which("ninja") is not None
@@ -439,9 +461,56 @@ def ensure_meshcore_compile_commands(
     )
     if result.returncode != 0 or not database.is_file():
         raise SystemExit(
-            f"cmake configure failed for native/meshcore:\n{result.stdout}{result.stderr}"
+            f"cmake configure failed for {source_rel}:\n{result.stdout}{result.stderr}"
         )
     return resolved_build
+
+
+def ensure_meshcore_compile_commands(
+    root: Path, build_dir: Path, /, *, reconfigure: bool = False
+) -> Path:
+    """Configure ``native/meshcore`` to produce ``compile_commands.json`` when needed."""
+    return _ensure_cmake_compile_commands(
+        root,
+        "native/meshcore",
+        build_dir,
+        ("-DPHX_MC_BUILD_TESTS=ON",),
+        reconfigure=reconfigure,
+    )
+
+
+def ensure_compute_compile_commands(
+    root: Path, build_dir: Path, /, *, reconfigure: bool = False
+) -> Path:
+    """Configure ``native/compute`` to produce ``compile_commands.json`` when needed."""
+    return _ensure_cmake_compile_commands(
+        root,
+        "native/compute",
+        build_dir,
+        (
+            "-DPHX_COMPUTE_BUILD_TESTS=ON",
+            "-DPHX_COMPUTE_ENABLE_XLA_FFI=ON",
+            f"-DPython_EXECUTABLE={sys.executable}",
+        ),
+        reconfigure=reconfigure,
+    )
+
+
+def ensure_libcint_compile_commands(
+    root: Path, build_dir: Path, /, *, reconfigure: bool = False
+) -> Path:
+    """Configure ``native/libcint_ffi`` to produce ``compile_commands.json``."""
+    return _ensure_cmake_compile_commands(
+        root,
+        "native/libcint_ffi",
+        build_dir,
+        (
+            "-DPHX_LIBCINT_BUILD_TESTS=ON",
+            "-DPHX_LIBCINT_ENABLE_XLA_FFI=ON",
+            f"-DPython_EXECUTABLE={sys.executable}",
+        ),
+        reconfigure=reconfigure,
+    )
 
 
 def _parse_tidy_output(
@@ -614,6 +683,8 @@ def lint_diagnostics(
     *,
     target: LintTarget,
     build_dir: Path,
+    compute_build_dir: Path = DEFAULT_COMPUTE_BUILD_DIR,
+    libcint_build_dir: Path = DEFAULT_LIBCINT_BUILD_DIR,
     cuda_build_dir: Path | None,
     paths: Sequence[Path],
     jobs: int,
@@ -627,11 +698,40 @@ def lint_diagnostics(
 
     match target:
         case "meshcore":
-            run_meshcore, run_standalone = True, False
+            run_meshcore, run_compute, run_libcint, run_standalone = (
+                True,
+                False,
+                False,
+                False,
+            )
+        case "compute":
+            run_meshcore, run_compute, run_libcint, run_standalone = (
+                False,
+                True,
+                False,
+                False,
+            )
+        case "libcint":
+            run_meshcore, run_compute, run_libcint, run_standalone = (
+                False,
+                False,
+                True,
+                False,
+            )
         case "standalone":
-            run_meshcore, run_standalone = False, True
+            run_meshcore, run_compute, run_libcint, run_standalone = (
+                False,
+                False,
+                False,
+                True,
+            )
         case "all":
-            run_meshcore, run_standalone = True, True
+            run_meshcore, run_compute, run_libcint, run_standalone = (
+                True,
+                True,
+                True,
+                True,
+            )
         case _:
             assert_never(target)
 
@@ -649,6 +749,42 @@ def lint_diagnostics(
             found.update(
                 _run_clang_tidy_database(
                     root, executable, resolved_build, units, extra_args, jobs
+                )
+            )
+
+    if run_compute and (root / "native/compute/CMakeLists.txt").is_file():
+        compute_selected = (
+            None
+            if selected_files is None
+            else {path for path in selected_files if path.startswith("native/compute/")}
+        )
+        if compute_selected is None or compute_selected:
+            resolved_compute = ensure_compute_compile_commands(
+                root, compute_build_dir, reconfigure=reconfigure
+            )
+            units = _compile_database_files(root, resolved_compute, compute_selected)
+            found.update(
+                _run_clang_tidy_database(
+                    root, executable, resolved_compute, units, extra_args, jobs
+                )
+            )
+
+    if run_libcint and (root / "native/libcint_ffi/CMakeLists.txt").is_file():
+        libcint_selected = (
+            None
+            if selected_files is None
+            else {
+                path for path in selected_files if path.startswith("native/libcint_ffi/")
+            }
+        )
+        if libcint_selected is None or libcint_selected:
+            resolved_libcint = ensure_libcint_compile_commands(
+                root, libcint_build_dir, reconfigure=reconfigure
+            )
+            units = _compile_database_files(root, resolved_libcint, libcint_selected)
+            found.update(
+                _run_clang_tidy_database(
+                    root, executable, resolved_libcint, units, extra_args, jobs
                 )
             )
 
@@ -711,6 +847,10 @@ def _parse_lint_target(value: str, /) -> LintTarget:
             return "all"
         case "meshcore":
             return "meshcore"
+        case "compute":
+            return "compute"
+        case "libcint":
+            return "libcint"
         case "standalone":
             return "standalone"
         case _:
@@ -742,6 +882,12 @@ def _build_parser() -> argparse.ArgumentParser:
             default="all",
         )
         sub.add_argument("--build-dir", type=Path, default=DEFAULT_MESHCORE_BUILD_DIR)
+        sub.add_argument(
+            "--compute-build-dir", type=Path, default=DEFAULT_COMPUTE_BUILD_DIR
+        )
+        sub.add_argument(
+            "--libcint-build-dir", type=Path, default=DEFAULT_LIBCINT_BUILD_DIR
+        )
         sub.add_argument("--cuda-build-dir", type=Path, default=None)
         sub.add_argument("--reconfigure", action="store_true")
         sub.add_argument("--jobs", type=int, default=_default_jobs())
@@ -775,6 +921,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 ROOT,
                 target=target,
                 build_dir=arguments.build_dir,
+                compute_build_dir=arguments.compute_build_dir,
+                libcint_build_dir=arguments.libcint_build_dir,
                 cuda_build_dir=arguments.cuda_build_dir,
                 paths=paths,
                 jobs=jobs,
@@ -799,6 +947,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 ROOT,
                 target=target,
                 build_dir=arguments.build_dir,
+                compute_build_dir=arguments.compute_build_dir,
+                libcint_build_dir=arguments.libcint_build_dir,
                 cuda_build_dir=arguments.cuda_build_dir,
                 paths=paths,
                 jobs=jobs,
@@ -828,6 +978,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 ROOT,
                 target=target,
                 build_dir=arguments.build_dir,
+                compute_build_dir=arguments.compute_build_dir,
+                libcint_build_dir=arguments.libcint_build_dir,
                 cuda_build_dir=arguments.cuda_build_dir,
                 paths=paths,
                 jobs=jobs,
