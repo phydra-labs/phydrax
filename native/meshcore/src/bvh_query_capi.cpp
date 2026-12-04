@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <utility>
 
 #include "bvh_query.hpp"
@@ -19,6 +20,10 @@ struct phx_mc_affine_tet_locator {
   const double* vertices;
   const int32_t* cells;
   double tolerance;
+};
+
+struct phx_mc_polyhedral_locator {
+  phx::mc::bvh::PolyhedralLocator impl;
 };
 
 namespace {
@@ -252,6 +257,206 @@ int32_t phx_mc_bvh_query_rays(
     return phx::mc::bvh::triangle_ray_intersect(*tree, {vertices, faces}, entity_ids, count,
                                                 origins, directions, max_distances, config, output,
                                                 parallelism);
+  });
+}
+
+int32_t phx_mc_bvh_query_nearest_points(const phx_mc_bvh_tree_view* tree, int64_t point_count,
+                                        const double* points, int64_t query_count,
+                                        const double* queries, int32_t k,
+                                        int32_t exclude_self_index, int32_t parallelism,
+                                        int64_t* out_indices, double* out_dist_sq) {
+  if (parallelism < 1) return PHX_MC_INVALID_ARGUMENT;
+  return phx::mc::guarded([&]() -> int32_t {
+    const phx::mc::GradualNearestScope mode;
+    if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
+    if (k < 1 || point_count < 0 || query_count < 0 || !phx::mc::bvh::tree_valid(tree, 3) ||
+        point_count < tree->item_count || !phx::mc::addressable(point_count, 3, sizeof(double)) ||
+        !phx::mc::addressable(query_count, 3, sizeof(double)) ||
+        !phx::mc::addressable(query_count, k, sizeof(int64_t)) ||
+        !phx::mc::addressable(query_count, k, sizeof(double)) ||
+        (tree->item_count > 0 && points == nullptr) ||
+        (query_count > 0 &&
+         (queries == nullptr || out_indices == nullptr || out_dist_sq == nullptr))) {
+      return PHX_MC_INVALID_ARGUMENT;
+    }
+    return phx::mc::bvh::point_nearest(*tree, points, query_count, queries, k,
+                                       exclude_self_index != 0, out_indices, out_dist_sq,
+                                       parallelism);
+  });
+}
+
+int32_t phx_mc_polyhedral_locator_prepare(int64_t vertex_count, const double* vertices,
+                                          int64_t cell_count, const int64_t* cell_tri_offsets,
+                                          int64_t tri_count, const int32_t* tri_vertices,
+                                          const double* cell_lower, const double* cell_upper,
+                                          int64_t leaf_size,
+                                          phx_mc_polyhedral_locator** out_locator) {
+  if (out_locator != nullptr) *out_locator = nullptr;
+  if (out_locator == nullptr) return PHX_MC_INVALID_ARGUMENT;
+  return phx::mc::guarded([&]() -> int32_t {
+    const phx::mc::GradualNearestScope mode;
+    if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
+    if (vertex_count < 0 || cell_count < 0 || tri_count < 0 || leaf_size < 0 ||
+        !phx::mc::addressable(vertex_count, 3, sizeof(double)) ||
+        !phx::mc::addressable(cell_count, 3, sizeof(double)) ||
+        !phx::mc::addressable(tri_count, 3, sizeof(int32_t)) ||
+        (vertex_count > 0 && vertices == nullptr) ||
+        (cell_count > 0 && cell_tri_offsets == nullptr) ||
+        (tri_count > 0 && tri_vertices == nullptr) ||
+        ((cell_lower == nullptr) != (cell_upper == nullptr)) ||
+        (cell_count == 0 && tri_count > 0) ||
+        (cell_count == 0 && cell_tri_offsets != nullptr && cell_tri_offsets[0] != 0)) {
+      return PHX_MC_INVALID_ARGUMENT;
+    }
+    auto handle = std::make_unique<phx_mc_polyhedral_locator>();
+    const int32_t rc = phx::mc::bvh::prepare_polyhedral_locator(
+        vertex_count, vertices, cell_count, cell_tri_offsets, tri_count, tri_vertices, cell_lower,
+        cell_upper, leaf_size, handle->impl);
+    if (rc != PHX_MC_OK) return rc;
+    *out_locator = handle.release();
+    return PHX_MC_OK;
+  });
+}
+
+int32_t phx_mc_polyhedral_locator_query(const phx_mc_polyhedral_locator* locator,
+                                        const uint8_t* cell_mask, int64_t query_count,
+                                        const double* points, int32_t max_cells_per_query,
+                                        int32_t parallelism, int32_t* out_counts,
+                                        int32_t* out_cells, int32_t* out_statuses) {
+  if (locator == nullptr || parallelism < 1) return PHX_MC_INVALID_ARGUMENT;
+  return phx::mc::guarded([&]() -> int32_t {
+    const phx::mc::GradualNearestScope mode;
+    if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
+    if (query_count < 0 || max_cells_per_query < 0 ||
+        !phx::mc::addressable(query_count, 3, sizeof(double)) ||
+        !phx::mc::addressable(query_count, max_cells_per_query, sizeof(int32_t)) ||
+        (query_count > 0 &&
+         (points == nullptr || out_counts == nullptr || out_statuses == nullptr ||
+          (max_cells_per_query > 0 && out_cells == nullptr)))) {
+      return PHX_MC_INVALID_ARGUMENT;
+    }
+    return phx::mc::bvh::polyhedral_locate(locator->impl, cell_mask, query_count, points,
+                                           max_cells_per_query, parallelism, out_counts, out_cells,
+                                           out_statuses);
+  });
+}
+
+void phx_mc_polyhedral_locator_free(phx_mc_polyhedral_locator* locator) { delete locator; }
+
+int32_t phx_mc_bvh_exact_triangle_distance_bounds(
+    const phx_mc_bvh_tree_view* tree, int64_t vertex_count, const double* vertices,
+    const int32_t* faces, int32_t query_mode, int64_t query_count, const double* queries,
+    const int32_t* hint_faces, const double* cutoff_lower, int32_t parallelism, double* out_lower,
+    double* out_upper, int32_t* out_nearest_faces, int32_t* out_item_status) {
+  if (parallelism < 1) return PHX_MC_INVALID_ARGUMENT;
+  return phx::mc::guarded([&]() -> int32_t {
+    const phx::mc::GradualNearestScope mode;
+    if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
+    if (vertex_count < 0 || query_count < 0 ||
+        (query_mode != PHX_MC_EXACT_DIST_POINTS &&
+         query_mode != PHX_MC_EXACT_DIST_TRIANGLE_CENTROIDS)) {
+      return PHX_MC_INVALID_ARGUMENT;
+    }
+    const int64_t q_stride = query_mode == PHX_MC_EXACT_DIST_TRIANGLE_CENTROIDS ? 9 : 3;
+    if (!phx::mc::addressable(vertex_count, 3, sizeof(double)) ||
+        !phx::mc::addressable(query_count, q_stride, sizeof(double)) ||
+        !phx::mc::bvh::tree_valid(tree, 3) ||
+        !simplex_indices_valid(tree->item_count, vertex_count, vertices, faces, 3) ||
+        (query_count > 0 && (queries == nullptr || out_lower == nullptr || out_upper == nullptr ||
+                             out_item_status == nullptr))) {
+      return PHX_MC_INVALID_ARGUMENT;
+    }
+    if (tree->item_count > 0) {
+      for (int64_t i = 0; i < 3 * vertex_count; ++i) {
+        if (!std::isfinite(vertices[i])) return PHX_MC_NONFINITE_INPUT;
+      }
+    }
+    if (hint_faces != nullptr) {
+      for (int64_t q = 0; q < query_count; ++q) {
+        if (hint_faces[q] < -1 || static_cast<int64_t>(hint_faces[q]) >= tree->item_count) {
+          return PHX_MC_INVALID_ARGUMENT;
+        }
+      }
+    }
+    return phx::mc::bvh::exact_triangle_distance_bounds(
+        *tree, {vertices, faces}, query_mode, query_count, queries, hint_faces, cutoff_lower,
+        parallelism, out_lower, out_upper, out_nearest_faces, out_item_status);
+  });
+}
+
+int32_t phx_mc_bvh_sbr_keller_discover(const phx_mc_sbr_keller_request* request,
+                                       phx_mc_sbr_keller_output* output) {
+  return phx::mc::guarded([&]() -> int32_t {
+    if (output != nullptr) {
+      output->valid_path_count = 0;
+      output->total_discovered_count = 0;
+      output->discovery_overflow = 0;
+      output->unresolved_ray_status = 0;
+    }
+    if (request == nullptr || output == nullptr) return PHX_MC_INVALID_ARGUMENT;
+    const phx::mc::GradualNearestScope mode;
+    if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
+
+    if (request->parallelism < 1 || request->max_bounces < 0 || request->max_paths < 1 ||
+        request->num_rays < 0 || request->edge_count < 0 ||
+        (request->include_los != 0 && request->include_los != 1) ||
+        (request->include_specular != 0 && request->include_specular != 1) ||
+        (request->include_diffraction != 0 && request->include_diffraction != 1) ||
+        !std::isfinite(request->visibility_tolerance) || !(request->visibility_tolerance > 0.0) ||
+        request->stack_capacity < 1 || request->max_traversal_steps < 0 ||
+        !std::isfinite(request->determinant_tolerance) || !(request->determinant_tolerance > 0.0) ||
+        !std::isfinite(request->barycentric_tolerance) || request->barycentric_tolerance < 0.0 ||
+        !std::isfinite(request->forward_tolerance) || request->forward_tolerance < 0.0 ||
+        !std::isfinite(request->tie_tolerance) || request->tie_tolerance < 0.0) {
+      return PHX_MC_INVALID_ARGUMENT;
+    }
+    for (int axis = 0; axis < 3; ++axis) {
+      if (!std::isfinite(request->tx[axis]) || !std::isfinite(request->rx[axis])) {
+        return PHX_MC_NONFINITE_INPUT;
+      }
+    }
+    if (request->vertex_count < 0 ||
+        !phx::mc::addressable(request->vertex_count, 3, sizeof(double)) ||
+        !phx::mc::bvh::tree_valid(request->tree, 3) ||
+        !simplex_indices_valid(request->tree->item_count, request->vertex_count, request->vertices,
+                               request->faces, 3)) {
+      return PHX_MC_INVALID_ARGUMENT;
+    }
+    if (request->entity_ids != nullptr && request->tree->item_count > 0) {
+      for (int64_t i = 0; i < request->tree->item_count; ++i) {
+        if (request->entity_ids[i] < 0) return PHX_MC_INVALID_ARGUMENT;
+      }
+    }
+    if (request->face_normals != nullptr &&
+        !phx::mc::addressable(request->tree->item_count, 3, sizeof(double))) {
+      return PHX_MC_INVALID_ARGUMENT;
+    }
+    if (request->ray_directions != nullptr &&
+        !phx::mc::addressable(request->num_rays, 3, sizeof(double))) {
+      return PHX_MC_INVALID_ARGUMENT;
+    }
+    if (request->edge_count > 0) {
+      if (!phx::mc::addressable(request->edge_count, 3, sizeof(double)) ||
+          request->edge_starts == nullptr || request->edge_axes == nullptr ||
+          request->edge_lengths == nullptr || request->edge_normal_zero == nullptr ||
+          request->edge_normal_n == nullptr || request->edge_is_free == nullptr ||
+          request->edge_face_zero == nullptr) {
+        return PHX_MC_INVALID_ARGUMENT;
+      }
+    }
+    const int64_t vert_stride = (static_cast<int64_t>(request->max_bounces) + 2) * 3;
+    if (!phx::mc::addressable(request->max_paths, vert_stride, sizeof(double)) ||
+        output->vertices == nullptr || output->valid_mask == nullptr ||
+        output->bounce_counts == nullptr || output->path_hashes == nullptr) {
+      return PHX_MC_INVALID_ARGUMENT;
+    }
+    if (request->max_bounces > 0 &&
+        (output->normals == nullptr || output->face_indices == nullptr ||
+         output->edge_indices == nullptr || output->interaction_kinds == nullptr ||
+         output->object_indices == nullptr)) {
+      return PHX_MC_INVALID_ARGUMENT;
+    }
+    return phx::mc::bvh::sbr_keller_discover(*request, *output);
   });
 }
 

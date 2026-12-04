@@ -13,6 +13,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <vector>
 
 #include "phx_geom_base.h"
 
@@ -126,5 +127,58 @@ int32_t triangle_ray_intersect(const phx_mc_bvh_tree_view& tree, const TriangleS
                                const double* directions, const double* max_distances,
                                const RayQueryConfig& config, const RayOutput& output,
                                int32_t parallelism);
+
+int32_t point_nearest(const phx_mc_bvh_tree_view& tree, const double* points, int64_t query_count,
+                      const double* queries, int32_t k, bool exclude_self_index,
+                      int64_t* out_indices, double* out_dist_sq, int32_t parallelism);
+
+struct PolyhedralTriangle {
+  int32_t v0;
+  int32_t v1;
+  int32_t v2;
+  int8_t keep0;
+  int8_t keep1;
+  int8_t orient_keep;
+  int8_t orient_yz;
+  double min_y;
+  double max_y;
+  double min_z;
+  double max_z;
+  double max_x;
+};
+
+struct PolyhedralLocator {
+  std::vector<double> vertices;
+  std::vector<int64_t> cell_tri_offsets;
+  std::vector<PolyhedralTriangle> triangles;
+  std::vector<double> cell_min;
+  std::vector<double> cell_max;
+  std::vector<int64_t> leaf_items;
+  LocateTree nodes;
+  int64_t cell_count = 0;
+  int64_t leaf_width = 8;
+  bool mesh_in_exact_domain = true;
+};
+
+int32_t prepare_polyhedral_locator(int64_t vertex_count, const double* vertices, int64_t cell_count,
+                                   const int64_t* cell_tri_offsets, int64_t tri_count,
+                                   const int32_t* tri_vertices, const double* cell_lower,
+                                   const double* cell_upper, int64_t leaf_size,
+                                   PolyhedralLocator& out);
+
+int32_t polyhedral_locate(const PolyhedralLocator& locator, const uint8_t* cell_mask,
+                          int64_t query_count, const double* points, int32_t max_cells_per_query,
+                          int32_t parallelism, int32_t* out_counts, int32_t* out_cells,
+                          int32_t* out_statuses);
+
+int32_t exact_triangle_distance_bounds(const phx_mc_bvh_tree_view& tree, const TriangleSoup& soup,
+                                       int32_t query_mode, int64_t query_count,
+                                       const double* queries, const int32_t* hint_faces,
+                                       const double* cutoff_lower, int32_t parallelism,
+                                       double* out_lower, double* out_upper,
+                                       int32_t* out_nearest_faces, int32_t* out_item_status);
+
+int32_t sbr_keller_discover(const phx_mc_sbr_keller_request& request,
+                            phx_mc_sbr_keller_output& output);
 
 }  // namespace phx::mc::bvh

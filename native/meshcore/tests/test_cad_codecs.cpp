@@ -12,6 +12,7 @@
 
 #include "check.hpp"
 #include "iges_codec.hpp"
+#include "phx_cadcore.h"
 #include "step_codec.hpp"
 
 namespace {
@@ -1073,6 +1074,207 @@ void test_codec_edge_case_regressions() {
   }
 }
 
+void test_bulk_numeric_extractors_capi() {
+  // 1. STEP bulk extractors: cartesian points + 1D/2D int & ref lists.
+  {
+    const std::string step =
+        "ISO-10303-21;\n"
+        "HEADER;\n"
+        "FILE_DESCRIPTION(('AP242 tessellated bulk test'),'2;1');\n"
+        "FILE_NAME('bulk.stp','2026-01-01T00:00:00',(''),(''),'','','');\n"
+        "FILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF'));\n"
+        "ENDSEC;\n"
+        "DATA;\n"
+        "#10 = CARTESIAN_POINT('p3d', (1.5, -2.25, 3.0));\n"
+        "#11 = CARTESIAN_POINT('p2d', (4.0, 5.0));\n"
+        "#12 = DIRECTION('d', (0.0, 1.0, 0.0));\n"
+        "#20 = CARTESIAN_POINT_LIST_3D('pts', ((0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, "
+        "0.0)));\n"
+        "#21 = COORDINATES_LIST('coords', 2, ((2.0, 3.0, 4.0), (5.0, 6.0, 7.0)));\n"
+        "#30 = TRIANGULATED_FACE('tf1', #20, (), $, (1, 2, 3), ((1, 2, 3), (1, 3, 2)));\n"
+        "#31 = TRIANGULATED_FACE('tf2', #20, (), $, $, ((2, 3, 1)));\n"
+        "#40 = ( BOUNDED_CURVE() B_SPLINE_CURVE(3, (#10, #11), .UNSPECIFIED., .F., .F.) "
+        "B_SPLINE_CURVE_WITH_KNOTS((4, 1, 4), (0.0, 0.5, 1.0), .UNSPECIFIED.) "
+        "CURVE() GEOMETRIC_REPRESENTATION_ITEM() REPRESENTATION_ITEM('c') );\n"
+        "#50 = CLOSED_SHELL('sh', (#30, #31));\n"
+        "ENDSEC;\n"
+        "END-ISO-10303-21;\n";
+
+    phx_mc_step_doc* doc = nullptr;
+    phx_mc_step_summary sum{};
+    PHX_CHECK(phx_mc_step_parse(step.data(), static_cast<int64_t>(step.size()), 1, &doc, &sum) ==
+              PHX_MC_OK);
+    PHX_CHECK(doc != nullptr);
+    if (doc != nullptr) {
+      // 1a. Default NULL entity_type_name -> CARTESIAN_POINT (2 points: 3D #10, 2D #11).
+      int64_t count = -1;
+      PHX_CHECK(phx_mc_step_extract_cartesian_points(doc, nullptr, 0, nullptr, nullptr, nullptr,
+                                                     &count) == PHX_MC_OK);
+      PHX_CHECK(count == 2);
+      // Capacity exceeded check.
+      double small_coords[3] = {};
+      int64_t cap_cnt = -1;
+      PHX_CHECK(phx_mc_step_extract_cartesian_points(doc, "CARTESIAN_POINT", 1, nullptr,
+                                                     small_coords, nullptr,
+                                                     &cap_cnt) == PHX_MC_CAPACITY_EXCEEDED);
+      PHX_CHECK(cap_cnt == 2);
+
+      int64_t ids[2] = {};
+      double coords[6] = {};
+      uint8_t dims[2] = {};
+      PHX_CHECK(phx_mc_step_extract_cartesian_points(doc, nullptr, 2, ids, coords, dims, &count) ==
+                PHX_MC_OK);
+      PHX_CHECK(count == 2 && ids[0] == 10 && ids[1] == 11 && dims[0] == 3u && dims[1] == 2u);
+      PHX_CHECK_NEAR(coords[0], 1.5, 1e-15);
+      PHX_CHECK_NEAR(coords[1], -2.25, 1e-15);
+      PHX_CHECK_NEAR(coords[2], 3.0, 1e-15);
+      PHX_CHECK_NEAR(coords[3], 4.0, 1e-15);
+      PHX_CHECK_NEAR(coords[4], 5.0, 1e-15);
+      PHX_CHECK(coords[5] == 0.0);
+
+      // 1b. DIRECTION extraction.
+      int64_t d_id = -1;
+      double d_xyz[3] = {};
+      uint8_t d_dim = 0u;
+      PHX_CHECK(phx_mc_step_extract_cartesian_points(doc, "DIRECTION", 1, &d_id, d_xyz, &d_dim,
+                                                     &count) == PHX_MC_OK);
+      PHX_CHECK(count == 1 && d_id == 12 && d_dim == 3u && d_xyz[1] == 1.0);
+
+      // 1c. CARTESIAN_POINT_LIST_3D (3 points all tagged #20) and COORDINATES_LIST (2 points #21).
+      int64_t pl_ids[3] = {};
+      double pl_xyz[9] = {};
+      PHX_CHECK(phx_mc_step_extract_cartesian_points(doc, "CARTESIAN_POINT_LIST_3D", 3, pl_ids,
+                                                     pl_xyz, nullptr, &count) == PHX_MC_OK);
+      PHX_CHECK(count == 3 && pl_ids[0] == 20 && pl_ids[1] == 20 && pl_ids[2] == 20);
+      PHX_CHECK(pl_xyz[3] == 1.0 && pl_xyz[7] == 1.0);
+
+      int64_t cl_ids[2] = {};
+      double cl_xyz[6] = {};
+      PHX_CHECK(phx_mc_step_extract_cartesian_points(doc, "COORDINATES_LIST", 2, cl_ids, cl_xyz,
+                                                     nullptr, &count) == PHX_MC_OK);
+      PHX_CHECK(count == 2 && cl_ids[0] == 21 && cl_ids[1] == 21);
+      PHX_CHECK(cl_xyz[0] == 2.0 && cl_xyz[5] == 7.0);
+
+      // 1d. 2D int lists: TRIANGULATED_FACE arg 5 (triangles): #30 has 2 tris, #31 has 1 tri.
+      int64_t e_cnt = -1, l_cnt = -1, v_cnt = -1;
+      PHX_CHECK(phx_mc_step_extract_entity_int_lists(doc, "TRIANGULATED_FACE", 5, 0, 0, 0, 0,
+                                                     nullptr, nullptr, nullptr, nullptr, &e_cnt,
+                                                     &l_cnt, &v_cnt) == PHX_MC_OK);
+      PHX_CHECK(e_cnt == 2 && l_cnt == 3 && v_cnt == 9);
+      int64_t e_ids[2], e_off[3], l_off[4], vals[9];
+      PHX_CHECK(phx_mc_step_extract_entity_int_lists(doc, "TRIANGULATED_FACE", 5, 0, 2, 3, 9, e_ids,
+                                                     e_off, l_off, vals, &e_cnt, &l_cnt,
+                                                     &v_cnt) == PHX_MC_OK);
+      PHX_CHECK(e_ids[0] == 30 && e_ids[1] == 31);
+      PHX_CHECK(e_off[0] == 0 && e_off[1] == 2 && e_off[2] == 3);
+      PHX_CHECK(l_off[0] == 0 && l_off[1] == 3 && l_off[2] == 6 && l_off[3] == 9);
+      PHX_CHECK(vals[0] == 1 && vals[1] == 2 && vals[2] == 3 && vals[6] == 2 && vals[8] == 1);
+
+      // 1e. 1D int list with $ null: TRIANGULATED_FACE arg 4 (pnindex): #30 has 1 list, #31 has 0.
+      PHX_CHECK(phx_mc_step_extract_entity_int_lists(doc, "TRIANGULATED_FACE", 4, 0, 0, 0, 0,
+                                                     nullptr, nullptr, nullptr, nullptr, &e_cnt,
+                                                     &l_cnt, &v_cnt) == PHX_MC_OK);
+      PHX_CHECK(e_cnt == 2 && l_cnt == 1 && v_cnt == 3);
+
+      // 1f. Complex entity part lookup: B_SPLINE_CURVE_WITH_KNOTS arg 0 -> (4, 1, 4).
+      PHX_CHECK(phx_mc_step_extract_entity_int_lists(doc, "B_SPLINE_CURVE_WITH_KNOTS", 0, 0, 0, 0,
+                                                     0, nullptr, nullptr, nullptr, nullptr, &e_cnt,
+                                                     &l_cnt, &v_cnt) == PHX_MC_OK);
+      PHX_CHECK(e_cnt == 1 && l_cnt == 1 && v_cnt == 3);
+      int64_t k_eid[1], k_eoff[2], k_loff[2], k_vals[3];
+      PHX_CHECK(phx_mc_step_extract_entity_int_lists(doc, "B_SPLINE_CURVE_WITH_KNOTS", 0, 0, 1, 1,
+                                                     3, k_eid, k_eoff, k_loff, k_vals, &e_cnt,
+                                                     &l_cnt, &v_cnt) == PHX_MC_OK);
+      PHX_CHECK(k_eid[0] == 40 && k_vals[0] == 4 && k_vals[1] == 1 && k_vals[2] == 4);
+
+      // 1g. #ref mode (value_mode == 1): CLOSED_SHELL arg 1 -> (#30, #31).
+      int64_t r_eid[1], r_eoff[2], r_loff[2], r_vals[2];
+      PHX_CHECK(phx_mc_step_extract_entity_int_lists(doc, "CLOSED_SHELL", 1, 1, 1, 1, 2, r_eid,
+                                                     r_eoff, r_loff, r_vals, &e_cnt, &l_cnt,
+                                                     &v_cnt) == PHX_MC_OK);
+      PHX_CHECK(e_cnt == 1 && l_cnt == 1 && v_cnt == 2);
+      PHX_CHECK(r_eid[0] == 50 && r_vals[0] == 30 && r_vals[1] == 31);
+
+      // Unsupported type / invalid arg_index refusals.
+      PHX_CHECK(phx_mc_step_extract_cartesian_points(doc, "UNKNOWN_TYPE", 0, nullptr, nullptr,
+                                                     nullptr, &count) == PHX_MC_INVALID_ARGUMENT);
+      PHX_CHECK(phx_mc_step_extract_entity_int_lists(doc, "CLOSED_SHELL", -1, 0, 0, 0, 0, nullptr,
+                                                     nullptr, nullptr, nullptr, &e_cnt, &l_cnt,
+                                                     &v_cnt) == PHX_MC_INVALID_ARGUMENT);
+      phx_mc_step_free(doc);
+    }
+  }
+
+  // 2. IGES bulk parameter real extractor.
+  {
+    IgesBuilder b;
+    const int32_t de_p1 = b.add({116, 0, 0, 0, 0, "P1", 0, "116,1.25D+01,-2.5,3,0;"});
+    const int32_t de_p2 = b.add({116, 0, 0, 0, 0, "P2", 0, "116,,4.5D-01,6.0,0;"});
+    const int32_t de_s1 =
+        b.add({128, 0, 0, 0, 0, "S1", 0,
+               "128,1,1,1,1,0,0,1,0,0,0.0,0.0,1.0,1.0,0.0,0.0,1.0,1.0,"
+               "1.0,1.0,1.0,1.0,"
+               "0.0,0.0,0.0,1.0,0.0,0.0,0.0,1.0,0.0,1.0,1.0,0.0,0.0,1.0,0.0,1.0;"});
+    const int32_t de_sub = b.add({308, 0, 0, 0, 0, "SUB", 0, "308,0,4HNAME,0;"});
+    const std::string iges = b.build();
+
+    phx_mc_iges_doc* doc = nullptr;
+    phx_mc_iges_summary sum{};
+    PHX_CHECK(phx_mc_iges_parse(iges.data(), static_cast<int64_t>(iges.size()), 1, &doc, &sum) ==
+              PHX_MC_OK);
+    PHX_CHECK(doc != nullptr);
+    if (doc != nullptr) {
+      // 2a. Filter entity_type = 116, start_param = 0, param_count = 3 -> two 3D points.
+      //     Verifies Fortran D exponent, int->double (3 -> 3.0), and empty param -> 0.0.
+      int64_t ec = -1, vc = -1;
+      PHX_CHECK(phx_mc_iges_extract_param_reals(doc, 116, 0, 0, 3, 0, 0, nullptr, nullptr, nullptr,
+                                                &ec, &vc) == PHX_MC_OK);
+      PHX_CHECK(ec == 2 && vc == 6);
+      int32_t des[2] = {};
+      int64_t offs[3] = {};
+      double vals[6] = {};
+      PHX_CHECK(phx_mc_iges_extract_param_reals(doc, 116, 0, 0, 3, 2, 6, des, offs, vals, &ec,
+                                                &vc) == PHX_MC_OK);
+      PHX_CHECK(des[0] == de_p1 && des[1] == de_p2);
+      PHX_CHECK(offs[0] == 0 && offs[1] == 3 && offs[2] == 6);
+      PHX_CHECK_NEAR(vals[0], 12.5, 1e-15);
+      PHX_CHECK_NEAR(vals[1], -2.5, 1e-15);
+      PHX_CHECK_NEAR(vals[2], 3.0, 1e-15);
+      PHX_CHECK(vals[3] == 0.0);  // empty param default 0.0
+      PHX_CHECK_NEAR(vals[4], 0.45, 1e-15);
+      PHX_CHECK_NEAR(vals[5], 6.0, 1e-15);
+
+      // 2b. O(1) single-DE lookup on Type 128 B-spline surface (start_param = 9, param_count = 0
+      //     extracts all remaining knots + weights + poles + bounds).
+      PHX_CHECK(phx_mc_iges_extract_param_reals(doc, 128, de_s1, 9, 0, 0, 0, nullptr, nullptr,
+                                                nullptr, &ec, &vc) == PHX_MC_OK);
+      PHX_CHECK(ec == 1 && vc == 28);
+      int64_t s_offs[2] = {};
+      std::vector<double> s_vals(28);
+      PHX_CHECK(phx_mc_iges_extract_param_reals(doc, 128, de_s1, 9, 0, 1, 28, nullptr, s_offs,
+                                                s_vals.data(), &ec, &vc) == PHX_MC_OK);
+      PHX_CHECK(s_offs[0] == 0 && s_offs[1] == 28);
+      PHX_CHECK(s_vals[2] == 1.0 && s_vals[27] == 1.0);
+
+      // 2c. Capacity exceeded check.
+      std::vector<double> tiny(4);
+      PHX_CHECK(phx_mc_iges_extract_param_reals(doc, 128, de_s1, 9, 0, 1, 4, nullptr, s_offs,
+                                                tiny.data(), &ec, &vc) == PHX_MC_CAPACITY_EXCEEDED);
+      PHX_CHECK(ec == 1 && vc == 28);
+
+      // 2d. String parameter refusal on DE 308 param 1 ("NAME").
+      PHX_CHECK(phx_mc_iges_extract_param_reals(doc, 308, de_sub, 0, 3, 0, 0, nullptr, nullptr,
+                                                nullptr, &ec, &vc) == PHX_MC_INVALID_INPUT);
+
+      // 2e. Out-of-range explicit param_count refusal.
+      PHX_CHECK(phx_mc_iges_extract_param_reals(doc, 116, de_p1, 0, 20, 0, 0, nullptr, nullptr,
+                                                nullptr, &ec, &vc) == PHX_MC_INVALID_INPUT);
+
+      phx_mc_iges_free(doc);
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1087,6 +1289,7 @@ int main() {
   test_iges_custom_delimiters();
   test_iges_refusals();
   test_codec_edge_case_regressions();
+  test_bulk_numeric_extractors_capi();
 
   return phx::mc::test::finish("test_cad_codecs");
 }

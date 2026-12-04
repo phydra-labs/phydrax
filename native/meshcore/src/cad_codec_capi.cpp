@@ -183,6 +183,92 @@ int32_t phx_mc_step_packed_counts(const phx_mc_step_doc* doc, int64_t counts[10]
   });
 }
 
+int32_t phx_mc_step_extract_cartesian_points(const phx_mc_step_doc* doc,
+                                             const char* entity_type_name, int64_t point_capacity,
+                                             int64_t* out_entity_ids, double* out_coords,
+                                             uint8_t* out_dims, int64_t* out_count) {
+  return phx::mc::guarded([&]() -> int32_t {
+    if (out_count != nullptr) *out_count = 0;
+    if (doc == nullptr || !doc->ok || out_count == nullptr || point_capacity < 0 ||
+        !phx::mc::addressable(point_capacity, 3, sizeof(double))) {
+      return PHX_MC_INVALID_ARGUMENT;
+    }
+    phx::mc::codec::StepBulkPoints bulk;
+    const std::string_view type_sv =
+        entity_type_name != nullptr ? std::string_view(entity_type_name) : std::string_view{};
+    const int32_t rc = phx::mc::codec::extract_step_cartesian_points(doc->doc, type_sv, bulk);
+    if (rc != PHX_MC_OK) return rc;
+    const auto n = static_cast<int64_t>(bulk.entity_ids.size());
+    *out_count = n;
+    if (point_capacity == 0 && out_coords == nullptr) return PHX_MC_OK;
+    if (point_capacity < n) return PHX_MC_CAPACITY_EXCEEDED;
+    if (n > 0 && out_coords == nullptr) return PHX_MC_INVALID_ARGUMENT;
+    if (n > 0) {
+      std::memcpy(out_coords, bulk.coords.data(), static_cast<std::size_t>(n) * 3 * sizeof(double));
+      if (out_entity_ids != nullptr) {
+        std::memcpy(out_entity_ids, bulk.entity_ids.data(),
+                    static_cast<std::size_t>(n) * sizeof(int64_t));
+      }
+      if (out_dims != nullptr) {
+        std::memcpy(out_dims, bulk.dims.data(), static_cast<std::size_t>(n) * sizeof(uint8_t));
+      }
+    }
+    return PHX_MC_OK;
+  });
+}
+
+int32_t phx_mc_step_extract_entity_int_lists(
+    const phx_mc_step_doc* doc, const char* entity_type_name, int32_t arg_index, int32_t value_mode,
+    int64_t entity_capacity, int64_t list_capacity, int64_t value_capacity, int64_t* out_entity_ids,
+    int64_t* out_entity_offsets, int64_t* out_list_offsets, int64_t* out_values,
+    int64_t* out_entity_count, int64_t* out_list_count, int64_t* out_value_count) {
+  return phx::mc::guarded([&]() -> int32_t {
+    if (out_entity_count != nullptr) *out_entity_count = 0;
+    if (out_list_count != nullptr) *out_list_count = 0;
+    if (out_value_count != nullptr) *out_value_count = 0;
+    if (doc == nullptr || !doc->ok || entity_type_name == nullptr || out_entity_count == nullptr ||
+        out_list_count == nullptr || out_value_count == nullptr || entity_capacity < 0 ||
+        list_capacity < 0 || value_capacity < 0) {
+      return PHX_MC_INVALID_ARGUMENT;
+    }
+    phx::mc::codec::StepBulkIntLists bulk;
+    const int32_t rc = phx::mc::codec::extract_step_entity_int_lists(
+        doc->doc, std::string_view(entity_type_name), arg_index, value_mode, bulk);
+    if (rc != PHX_MC_OK) return rc;
+    const auto n_ent = static_cast<int64_t>(bulk.entity_ids.size());
+    const auto n_list = static_cast<int64_t>(bulk.list_offsets.size()) - 1;
+    const auto n_val = static_cast<int64_t>(bulk.values.size());
+    *out_entity_count = n_ent;
+    *out_list_count = n_list;
+    *out_value_count = n_val;
+    if (entity_capacity == 0 && list_capacity == 0 && value_capacity == 0 &&
+        out_entity_ids == nullptr && out_entity_offsets == nullptr && out_list_offsets == nullptr &&
+        out_values == nullptr) {
+      return PHX_MC_OK;
+    }
+    if (entity_capacity < n_ent || list_capacity < n_list || value_capacity < n_val) {
+      return PHX_MC_CAPACITY_EXCEEDED;
+    }
+    if (out_entity_offsets == nullptr || out_list_offsets == nullptr ||
+        (n_ent > 0 && out_entity_ids == nullptr) || (n_val > 0 && out_values == nullptr)) {
+      return PHX_MC_INVALID_ARGUMENT;
+    }
+    std::memcpy(out_entity_offsets, bulk.entity_offsets.data(),
+                static_cast<std::size_t>(n_ent + 1) * sizeof(int64_t));
+    std::memcpy(out_list_offsets, bulk.list_offsets.data(),
+                static_cast<std::size_t>(n_list + 1) * sizeof(int64_t));
+    if (n_ent > 0) {
+      std::memcpy(out_entity_ids, bulk.entity_ids.data(),
+                  static_cast<std::size_t>(n_ent) * sizeof(int64_t));
+    }
+    if (n_val > 0) {
+      std::memcpy(out_values, bulk.values.data(),
+                  static_cast<std::size_t>(n_val) * sizeof(int64_t));
+    }
+    return PHX_MC_OK;
+  });
+}
+
 void phx_mc_step_free(phx_mc_step_doc* doc) { delete doc; }
 
 int32_t phx_mc_iges_parse(const char* data, int64_t length, int32_t validate_graph,
@@ -292,6 +378,50 @@ int32_t phx_mc_iges_export_ast(const phx_mc_iges_doc* doc, int64_t entry_capacit
     }
     if (n_arena > 0) {
       std::memcpy(arena, doc->doc.param_arena.data(), static_cast<std::size_t>(n_arena));
+    }
+    return PHX_MC_OK;
+  });
+}
+
+int32_t phx_mc_iges_extract_param_reals(const phx_mc_iges_doc* doc, int32_t entity_type,
+                                        int32_t de_pointer, int32_t start_param,
+                                        int32_t param_count, int64_t entry_capacity,
+                                        int64_t value_capacity, int32_t* out_de_pointers,
+                                        int64_t* out_offsets, double* out_values,
+                                        int64_t* out_entry_count, int64_t* out_value_count) {
+  return phx::mc::guarded([&]() -> int32_t {
+    if (out_entry_count != nullptr) *out_entry_count = 0;
+    if (out_value_count != nullptr) *out_value_count = 0;
+    if (doc == nullptr || !doc->ok || out_entry_count == nullptr || out_value_count == nullptr ||
+        entry_capacity < 0 || value_capacity < 0) {
+      return PHX_MC_INVALID_ARGUMENT;
+    }
+    phx::mc::codec::IgesBulkParamReals bulk;
+    const int32_t rc = phx::mc::codec::extract_iges_param_reals(doc->doc, entity_type, de_pointer,
+                                                                start_param, param_count, bulk);
+    if (rc != PHX_MC_OK) return rc;
+    const auto n_ent = static_cast<int64_t>(bulk.de_pointers.size());
+    const auto n_val = static_cast<int64_t>(bulk.values.size());
+    *out_entry_count = n_ent;
+    *out_value_count = n_val;
+    if (entry_capacity == 0 && value_capacity == 0 && out_offsets == nullptr &&
+        out_values == nullptr) {
+      return PHX_MC_OK;
+    }
+    if (entry_capacity < n_ent || value_capacity < n_val) {
+      return PHX_MC_CAPACITY_EXCEEDED;
+    }
+    if (out_offsets == nullptr || (n_val > 0 && out_values == nullptr)) {
+      return PHX_MC_INVALID_ARGUMENT;
+    }
+    std::memcpy(out_offsets, bulk.offsets.data(),
+                static_cast<std::size_t>(n_ent + 1) * sizeof(int64_t));
+    if (n_ent > 0 && out_de_pointers != nullptr) {
+      std::memcpy(out_de_pointers, bulk.de_pointers.data(),
+                  static_cast<std::size_t>(n_ent) * sizeof(int32_t));
+    }
+    if (n_val > 0) {
+      std::memcpy(out_values, bulk.values.data(), static_cast<std::size_t>(n_val) * sizeof(double));
     }
     return PHX_MC_OK;
   });

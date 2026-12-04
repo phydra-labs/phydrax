@@ -678,6 +678,201 @@ PHX_MC_API int32_t phx_mc_bvh_query_rays(
 PHX_MC_API int32_t phx_mc_invert_small_matrices(int64_t count, int32_t dim, const double* matrices,
                                                 double* inverses);
 
+/* ------------------------------------------- BVH point clouds & exact bounds */
+/* Exact k nearest 3D points over a caller-built packed BVH whose items are
+ * points (point_count >= tree->item_count, row-major (point_count, 3)).
+ * Ties break deterministically by ascending (dist_sq, item_index). Coincident
+ * points at squared distance 0 are retained; when exclude_self_index != 0,
+ * item_index == query_index is skipped by index (not by distance). Rows with
+ * fewer than k finite candidates are padded with -1 and +inf. Results are
+ * bit-identical for every parallelism >= 1. */
+PHX_MC_API int32_t phx_mc_bvh_query_nearest_points(const phx_mc_bvh_tree_view* tree,
+                                                   int64_t point_count, const double* points,
+                                                   int64_t query_count, const double* queries,
+                                                   int32_t k, int32_t exclude_self_index,
+                                                   int32_t parallelism, int64_t* out_indices,
+                                                   double* out_dist_sq);
+
+/* Exact 3D point location in planar-face polyhedral cell complexes.
+ * Prepares an owned SAH BVH over cell AABBs plus precomputed exact triangle
+ * projection metadata from caller vertices (vertex_count, 3), CSR cell triangle
+ * offsets (cell_count + 1), and triangle vertex triples (tri_count, 3).
+ * cell_lower / cell_upper (cell_count, 3) are optional: when both are NULL,
+ * outward-stepped cell AABBs are derived from each cell's triangle vertices.
+ * leaf_size == 0 selects default leaf width 8.
+ * Queries evaluate exact Shewchuk orient2d/orient3d (+x ray parity with SoS
+ * perturbation matching phydrax.discretization._polyhedral_locator, plus exact
+ * coplanar boundary touch) in parallel, returning all containing cells sorted
+ * ascending up to max_cells_per_query (out_counts records total matches even
+ * when exceeding max_cells_per_query; unused slots are padded with -1). */
+enum phx_mc_polyhedral_locate_status {
+  PHX_MC_POLY_LOCATE_OUTSIDE = 0,
+  PHX_MC_POLY_LOCATE_INTERIOR = 1,
+  PHX_MC_POLY_LOCATE_BOUNDARY = 2,
+  PHX_MC_POLY_LOCATE_NONFINITE = 3
+};
+typedef struct phx_mc_polyhedral_locator phx_mc_polyhedral_locator;
+PHX_MC_API int32_t phx_mc_polyhedral_locator_prepare(int64_t vertex_count, const double* vertices,
+                                                     int64_t cell_count,
+                                                     const int64_t* cell_tri_offsets,
+                                                     int64_t tri_count, const int32_t* tri_vertices,
+                                                     const double* cell_lower,
+                                                     const double* cell_upper, int64_t leaf_size,
+                                                     phx_mc_polyhedral_locator** out_locator);
+PHX_MC_API int32_t phx_mc_polyhedral_locator_query(const phx_mc_polyhedral_locator* locator,
+                                                   const uint8_t* cell_mask, int64_t query_count,
+                                                   const double* points,
+                                                   int32_t max_cells_per_query, int32_t parallelism,
+                                                   int32_t* out_counts, int32_t* out_cells,
+                                                   int32_t* out_statuses);
+PHX_MC_API void phx_mc_polyhedral_locator_free(phx_mc_polyhedral_locator* locator);
+
+/* Certified outward-rounded binary64 distance bounds [out_lower, out_upper]
+ * from query points (query_mode == 0: queries is (query_count, 3)) or exact
+ * triangle centroids (query_mode == 1: queries is (query_count, 9), query point
+ * is (v0 + v1 + v2) / 3) to a triangle surface indexed by a PackedBVH.
+ * Uses outward-rounded AABB lower-bound priority-queue traversal and exact
+ * checked wide-integer point-triangle squared distance. When exact wide-integer
+ * arithmetic overflows for an item, out_item_status[q] is set to
+ * PHX_MC_RANGE_ERROR (other items remain unaffected) so the caller can escalate
+ * that item to arbitrary-precision rationals. hint_faces (optional),
+ * cutoff_lower (optional: early-exits with out_lower[q] = 0.0 once a certified
+ * candidate proves exact floor_sqrt(dist_sq) <= cutoff_lower[q]), and
+ * out_nearest_faces (optional) may be NULL. */
+enum phx_mc_exact_dist_query_mode {
+  PHX_MC_EXACT_DIST_POINTS = 0,
+  PHX_MC_EXACT_DIST_TRIANGLE_CENTROIDS = 1
+};
+PHX_MC_API int32_t phx_mc_bvh_exact_triangle_distance_bounds(
+    const phx_mc_bvh_tree_view* tree, int64_t vertex_count, const double* vertices,
+    const int32_t* faces, int32_t query_mode, int64_t query_count, const double* queries,
+    const int32_t* hint_faces, const double* cutoff_lower, int32_t parallelism, double* out_lower,
+    double* out_upper, int32_t* out_nearest_faces, int32_t* out_item_status);
+
+/* Batched deterministic LoS, SBR specular bounce + image-method visibility, and
+ * Keller wedge-edge diffraction discovery directly over a PackedBVH.
+ * Matches phydrax.geometry._path_discovery: short-segment (<= 2 * vis_tol)
+ * rejection, exact FNV-1a 64-bit path hash sort order, max_paths truncation
+ * via output->discovery_overflow, and unresolved visibility ray reporting via
+ * PHX_MC_UNRESOLVED + output->unresolved_ray_status. Results are bit-identical
+ * across every parallelism >= 1. */
+enum phx_mc_path_interaction_kind {
+  PHX_MC_PATH_INTERACTION_EMISSION = 0,
+  PHX_MC_PATH_INTERACTION_SPECULAR = 1,
+  PHX_MC_PATH_INTERACTION_DIFFRACTION = 2
+};
+typedef struct phx_mc_sbr_keller_request {
+  const phx_mc_bvh_tree_view* tree;
+  int64_t vertex_count;
+  const double* vertices;         /* (vertex_count, 3) */
+  const int32_t* faces;           /* (tree->item_count, 3) */
+  const int32_t* entity_ids;      /* optional: (tree->item_count,) */
+  const int32_t* face_object_ids; /* optional: (tree->item_count,) */
+  const double* face_normals;     /* optional: (tree->item_count, 3) unit normals */
+  double tx[3];
+  double rx[3];
+  int32_t max_bounces;            /* >= 0 */
+  int32_t max_paths;              /* >= 1 */
+  int32_t num_rays;               /* >= 0; required >= 1 when specular & max_bounces >= 1 */
+  const double* ray_directions;   /* optional: (num_rays, 3); NULL -> Fibonacci sphere */
+  int32_t include_los;            /* 0 or 1 */
+  int32_t include_specular;       /* 0 or 1 */
+  int32_t include_diffraction;    /* 0 or 1 */
+  double visibility_tolerance;    /* > 0 */
+  int32_t stack_capacity;         /* >= 1 */
+  int32_t max_traversal_steps;    /* >= 0 (0 = automatic) */
+  double determinant_tolerance;   /* > 0 */
+  double barycentric_tolerance;   /* >= 0 */
+  double forward_tolerance;       /* >= 0 */
+  double tie_tolerance;           /* >= 0 */
+  int64_t edge_count;             /* >= 0 */
+  const double* edge_starts;      /* (edge_count, 3) when edge_count > 0 */
+  const double* edge_axes;        /* (edge_count, 3) when edge_count > 0 */
+  const double* edge_lengths;     /* (edge_count,) when edge_count > 0 */
+  const double* edge_normal_zero; /* (edge_count, 3) when edge_count > 0 */
+  const double* edge_normal_n;    /* (edge_count, 3) when edge_count > 0 */
+  const uint8_t* edge_is_free;    /* (edge_count,) when edge_count > 0 */
+  const int32_t* edge_face_zero;  /* (edge_count,) when edge_count > 0 */
+  int32_t parallelism;            /* >= 1 */
+} phx_mc_sbr_keller_request;
+
+typedef struct phx_mc_sbr_keller_output {
+  double* vertices;           /* (max_paths, max_bounces + 2, 3) */
+  double* normals;            /* (max_paths, max_bounces, 3) when max_bounces > 0 */
+  int32_t* face_indices;      /* (max_paths, max_bounces) when max_bounces > 0 */
+  int32_t* edge_indices;      /* (max_paths, max_bounces) when max_bounces > 0 */
+  int32_t* interaction_kinds; /* (max_paths, max_bounces) when max_bounces > 0 */
+  int32_t* object_indices;    /* (max_paths, max_bounces) when max_bounces > 0 */
+  uint8_t* valid_mask;        /* (max_paths,) */
+  int32_t* bounce_counts;     /* (max_paths,) */
+  uint64_t* path_hashes;      /* (max_paths,) */
+  int32_t valid_path_count;
+  int32_t total_discovered_count;
+  int32_t discovery_overflow;    /* 1 if total_discovered_count > max_paths, else 0 */
+  int32_t unresolved_ray_status; /* 0 on OK, phx_mc_ray_status on PHX_MC_UNRESOLVED */
+} phx_mc_sbr_keller_output;
+
+PHX_MC_API int32_t phx_mc_bvh_sbr_keller_discover(const phx_mc_sbr_keller_request* request,
+                                                  phx_mc_sbr_keller_output* output);
+
+/* ------------------------------------------- Host Morton, AMR & tet helpers */
+/* Bit-exact 1D/2D/3D uint64 Morton encoding matching morton_encode_integer:
+ * bit b of axis a lands at bit (dim * b + a), requiring dim in {1, 2, 3},
+ * bits_per_axis >= 1, and dim * bits_per_axis <= 63. coords is (count, dim). */
+PHX_MC_API int32_t phx_mc_morton_encode_u64(int32_t dim, int32_t bits_per_axis, int64_t count,
+                                            const uint64_t* coords, uint64_t* out_codes);
+
+/* Iterative ripple 2:1 balance closure over a forest of quadtrees/octrees
+ * (dim in {1, 2, 3}) with periodic axis wrapping, matching
+ * phydrax.discretization.amr._forest:_close_balance.
+ * stencil: 0 = FACE, 1 = EDGE, 2 = CORNER.
+ * Input leaves are in_levels (in_count,) and in_coords (in_count, dim).
+ * max_leaves_limit > 0 aborts early with PHX_MC_CAPACITY_EXCEEDED if closure
+ * would exceed that leaf count; 0 imposes no artificial limit beyond
+ * out_capacity. Two-call protocol: out_capacity == 0 && out_levels == NULL &&
+ * out_coords == NULL writes required *out_count and returns PHX_MC_OK (or
+ * PHX_MC_CAPACITY_EXCEEDED if max_leaves_limit was exceeded). out_keys and
+ * out_refinements are optional (may be NULL). */
+enum phx_mc_amr_balance_stencil {
+  PHX_MC_AMR_STENCIL_FACE = 0,
+  PHX_MC_AMR_STENCIL_EDGE = 1,
+  PHX_MC_AMR_STENCIL_CORNER = 2
+};
+PHX_MC_API int32_t phx_mc_amr_balance_2to1(int32_t dim, int32_t maximum_level, int32_t stencil,
+                                           const int64_t* root_shape, const uint8_t* periodic_axes,
+                                           int64_t in_count, const int64_t* in_levels,
+                                           const int64_t* in_coords, int64_t max_leaves_limit,
+                                           int64_t out_capacity, int64_t* out_levels,
+                                           int64_t* out_coords, int64_t* out_keys,
+                                           int64_t* out_count, int64_t* out_refinements);
+
+/* Batched exact Shewchuk orient3d point-in-tetrahedron classification.
+ * points is (count, 3); tets is (count, 4, 3) (12 doubles per row).
+ * Works for either positively or negatively oriented nondegenerate tetrahedra;
+ * degenerate tetrahedra yield 0. strict_interior != 0 excludes faces/edges/
+ * vertices; strict_interior == 0 tests closed tetrahedra. Coordinates must be
+ * finite and within the native exact domain. Results are bit-identical across
+ * parallelism >= 1. */
+PHX_MC_API int32_t phx_mc_points_in_tetrahedra(int64_t count, const double* points,
+                                               const double* tets, int32_t strict_interior,
+                                               int32_t parallelism, int8_t* out_inside);
+
+/* ------------------------------------------- Castagnoli CRC-32C & E57 pages */
+/* Reflected Castagnoli CRC-32C (polynomial 0x82F63B78). init_crc is the
+ * finalized prior CRC (0 for a fresh buffer; pass prior *out_crc to stream
+ * chunks). Uses hardware CRC32C when available (ARMv8 / SSE4.2) with a
+ * portable slicing-by-8 fallback. */
+PHX_MC_API int32_t phx_mc_crc32c(const uint8_t* data, int64_t length, uint32_t init_crc,
+                                 uint32_t* out_crc);
+
+/* Verify all ASTM E2807 E57 pages in data[0..length). length must be a
+ * nonnegative multiple of page_size (> 4). Each page holds (page_size - 4)
+ * logical payload bytes followed by a big-endian uint32 CRC-32C trailer.
+ * On PHX_MC_OK, *out_bad_page is -1 if all pages verify, or the zero-based
+ * index of the first page whose CRC-32C mismatches. */
+PHX_MC_API int32_t phx_mc_e57_verify_pages(const uint8_t* data, int64_t length, int64_t page_size,
+                                           int64_t* out_bad_page);
+
 #ifdef __cplusplus
 }
 #endif

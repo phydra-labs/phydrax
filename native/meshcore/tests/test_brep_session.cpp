@@ -1059,6 +1059,164 @@ void test_brep_session_edge_case_regressions() {
   }
 }
 
+void test_boolean_lineage_capi() {
+  auto make_capi_box = [](const double lo[3], const double hi[3]) -> phx_mc_brep_session* {
+    const BrepSession box = make_box_session(lo, hi);
+    std::vector<int32_t> edge_verts(static_cast<std::size_t>(box.edge_count()) * 2U);
+    for (int32_t e = 0; e < box.edge_count(); ++e) {
+      const auto eu = static_cast<std::size_t>(e);
+      edge_verts[2U * eu] = box.edge_v0()[eu];
+      edge_verts[2U * eu + 1U] = box.edge_v1()[eu];
+    }
+    std::vector<int64_t> ce_uv_off(static_cast<std::size_t>(box.coedge_count()) + 1U);
+    for (int32_t c = 0; c < box.coedge_count(); ++c) {
+      ce_uv_off[static_cast<std::size_t>(c)] = box.coedge_uv_offset()[static_cast<std::size_t>(c)];
+    }
+    ce_uv_off[static_cast<std::size_t>(box.coedge_count())] =
+        static_cast<int64_t>(box.coedge_uv_points().size() / 2U);
+
+    std::vector<int64_t> loop_ce_off(static_cast<std::size_t>(box.loop_count()) + 1U);
+    for (int32_t l = 0; l < box.loop_count(); ++l) {
+      loop_ce_off[static_cast<std::size_t>(l)] =
+          box.loop_coedge_offset()[static_cast<std::size_t>(l)];
+    }
+    loop_ce_off[static_cast<std::size_t>(box.loop_count())] = box.coedge_count();
+
+    std::vector<int64_t> face_loop_off(static_cast<std::size_t>(box.face_count()) + 1U);
+    for (int32_t f = 0; f < box.face_count(); ++f) {
+      face_loop_off[static_cast<std::size_t>(f)] =
+          box.face_loop_offset()[static_cast<std::size_t>(f)];
+    }
+    face_loop_off[static_cast<std::size_t>(box.face_count())] = box.loop_count();
+
+    phx_mc_brep_session_create_request req{};
+    req.vertex_count = box.vertex_count();
+    req.vertex_points = box.vertex_points().data();
+    req.edge_count = box.edge_count();
+    req.edge_vertices = edge_verts.data();
+    req.coedge_count = box.coedge_count();
+    req.coedge_edges = box.coedge_edge().data();
+    req.coedge_senses = box.coedge_sense().data();
+    req.coedge_uv_offsets = ce_uv_off.data();
+    req.coedge_uv_points = box.coedge_uv_points().data();
+    req.coedge_uv_point_count = static_cast<int64_t>(box.coedge_uv_points().size() / 2U);
+    req.loop_count = box.loop_count();
+    req.loop_faces = box.loop_face().data();
+    req.loop_coedge_offsets = loop_ce_off.data();
+    req.loop_is_outer = box.loop_is_outer().data();
+    req.face_count = box.face_count();
+    req.face_orientations = box.face_orientation().data();
+    req.face_periods = box.face_periods().data();
+    req.face_uv_domains = box.face_uv_domain().data();
+    req.face_loop_offsets = face_loop_off.data();
+    req.face_is_planar = box.face_is_planar().data();
+    req.face_plane_normals = box.face_plane_normal().data();
+    req.face_plane_offsets = box.face_plane_offset().data();
+    req.reconstruct_shells = 1;
+    req.parallelism = 1;
+
+    phx_mc_brep_session* handle = nullptr;
+    PHX_CHECK(phx_mc_brep_session_create(&req, &handle) == PHX_MC_OK);
+    return handle;
+  };
+
+  const double a_min[3] = {0.0, 0.0, 0.0};
+  const double a_max[3] = {2.0, 2.0, 2.0};
+  const double b_min[3] = {1.0, 1.0, 1.0};
+  const double b_max[3] = {3.0, 3.0, 3.0};
+  phx_mc_brep_session* sa = make_capi_box(a_min, a_max);
+  phx_mc_brep_session* sb = make_capi_box(b_min, b_max);
+  if (sa == nullptr || sb == nullptr) {
+    phx_mc_brep_session_free(sa);
+    phx_mc_brep_session_free(sb);
+    return;
+  }
+
+  // Fresh non-boolean session has 0 lineage rows.
+  {
+    int64_t cnt = -1;
+    PHX_CHECK(phx_mc_brep_session_boolean_lineage(sa, 0, nullptr, &cnt) == PHX_MC_OK);
+    PHX_CHECK(cnt == 0);
+  }
+
+  // Test all 4 boolean ops (0=union, 1=intersection, 2=difference, 3=partition) and verify
+  // determinism across parallelism = 1, 2, 4.
+  for (int32_t op = 0; op < 4; ++op) {
+    std::vector<phx_mc_brep_face_lineage_row> ref_rows;
+    for (const int32_t workers : {1, 2, 4}) {
+      phx_mc_brep_session* out = nullptr;
+      int32_t bool_status = -1;
+      int64_t stats[4] = {};
+      int64_t lin_count = -1;
+      PHX_CHECK(phx_mc_brep_session_boolean(sa, sb, op, 1.0e-9, workers, &out, &bool_status, stats,
+                                            &lin_count) == PHX_MC_OK);
+      PHX_CHECK(bool_status == 0);
+      PHX_CHECK(out != nullptr);
+      if (out == nullptr) continue;
+
+      int64_t counts[7] = {};
+      PHX_CHECK(phx_mc_brep_session_counts(out, counts) == PHX_MC_OK);
+      PHX_CHECK(lin_count == counts[4]);
+      PHX_CHECK(lin_count > 0);
+
+      // Two-call protocol: query count first.
+      int64_t queried = -1;
+      PHX_CHECK(phx_mc_brep_session_boolean_lineage(out, 0, nullptr, &queried) == PHX_MC_OK);
+      PHX_CHECK(queried == lin_count);
+
+      // Insufficient capacity must fail closed with PHX_MC_CAPACITY_EXCEEDED.
+      std::vector<phx_mc_brep_face_lineage_row> small(static_cast<std::size_t>(lin_count - 1));
+      int64_t cap_cnt = -1;
+      PHX_CHECK(phx_mc_brep_session_boolean_lineage(out, lin_count - 1, small.data(), &cap_cnt) ==
+                PHX_MC_CAPACITY_EXCEEDED);
+      PHX_CHECK(cap_cnt == lin_count);
+
+      // Full extraction.
+      std::vector<phx_mc_brep_face_lineage_row> rows(static_cast<std::size_t>(lin_count));
+      int64_t out_cnt = -1;
+      PHX_CHECK(phx_mc_brep_session_boolean_lineage(out, lin_count, rows.data(), &out_cnt) ==
+                PHX_MC_OK);
+      PHX_CHECK(out_cnt == lin_count);
+
+      bool seen_a = false;
+      bool seen_b = false;
+      for (int64_t i = 0; i < lin_count; ++i) {
+        const auto& r = rows[static_cast<std::size_t>(i)];
+        PHX_CHECK(r.result_face == static_cast<int32_t>(i));
+        PHX_CHECK(r.source_operand == 0 || r.source_operand == 1);
+        PHX_CHECK(r.source_face >= 0 && r.source_face < 6);
+        if (r.source_operand == 0) seen_a = true;
+        if (r.source_operand == 1) seen_b = true;
+      }
+      PHX_CHECK(seen_a && seen_b);
+
+      if (workers == 1) {
+        ref_rows = rows;
+      } else {
+        PHX_CHECK(rows.size() == ref_rows.size());
+        for (std::size_t i = 0; i < rows.size(); ++i) {
+          PHX_CHECK(rows[i].result_face == ref_rows[i].result_face);
+          PHX_CHECK(rows[i].source_operand == ref_rows[i].source_operand);
+          PHX_CHECK(rows[i].source_face == ref_rows[i].source_face);
+        }
+      }
+      phx_mc_brep_session_free(out);
+    }
+  }
+
+  // Invalid argument refusals.
+  int64_t dummy_cnt = 0;
+  PHX_CHECK(phx_mc_brep_session_boolean_lineage(nullptr, 0, nullptr, &dummy_cnt) ==
+            PHX_MC_INVALID_ARGUMENT);
+  PHX_CHECK(phx_mc_brep_session_boolean_lineage(sa, 0, nullptr, nullptr) ==
+            PHX_MC_INVALID_ARGUMENT);
+  PHX_CHECK(phx_mc_brep_session_boolean_lineage(sa, -1, nullptr, &dummy_cnt) ==
+            PHX_MC_INVALID_ARGUMENT);
+
+  phx_mc_brep_session_free(sa);
+  phx_mc_brep_session_free(sb);
+}
+
 }  // namespace
 
 int main() {
@@ -1068,5 +1226,6 @@ int main() {
   test_curved_ssi_hook();
   test_industrial_1000_face_boolean_benchmark();
   test_brep_session_edge_case_regressions();
+  test_boolean_lineage_capi();
   return phx::mc::test::finish("test_brep_session");
 }

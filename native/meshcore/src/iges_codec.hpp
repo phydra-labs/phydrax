@@ -173,4 +173,15 @@ struct IgesCsrGraph {
 
 IgesCsrGraph extract_reference_graph(const IgesDocument& doc);
 
+struct IgesBulkParamReals {
+  std::vector<int32_t> de_pointers;
+  std::vector<int64_t> offsets;  // size = de_pointers.size() + 1
+  std::vector<double> values;
+};
+
+// Bulk-extract binary64 real parameters from matching IGES entries without AST
+// hydration. Returns PHX_MC_OK, PHX_MC_INVALID_ARGUMENT, or PHX_MC_INVALID_INPUT.
+int32_t extract_iges_param_reals(const IgesDocument& doc, int32_t entity_type, int32_t de_pointer,
+                                 int32_t start_param, int32_t param_count, IgesBulkParamReals& out);
+
 }  // namespace phx::mc::codec

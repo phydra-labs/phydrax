@@ -23,7 +23,9 @@
 #include "directed_interval.hpp"
 #include "flat_hash.hpp"
 #include "floating_point_mode.hpp"
+#include "intersections.hpp"
 #include "parallel.hpp"
+#include "phx_mesh_wave2.h"
 #include "predicates.hpp"
 
 namespace phx::mc::overset {
@@ -1489,5 +1491,836 @@ class Assembly {
 }  // namespace
 
 void assemble(const Input& input, const Output& output) { Assembly(input, output).run(); }
+
+namespace {
+
+inline bool segments_intersect_2d(const double* a, const double* b, const double* c,
+                                  const double* d) noexcept {
+  const int o1 = orient2d_filtered(a, b, c);
+  const int o2 = orient2d_filtered(a, b, d);
+  const int o3 = orient2d_filtered(c, d, a);
+  const int o4 = orient2d_filtered(c, d, b);
+  if ((o1 > 0 && o2 < 0) || (o1 < 0 && o2 > 0)) {
+    if ((o3 > 0 && o4 < 0) || (o3 < 0 && o4 > 0)) return true;
+  }
+  auto on_seg = [](const double* p, const double* q, const double* r) noexcept {
+    return r[0] >= std::min(p[0], q[0]) && r[0] <= std::max(p[0], q[0]) &&
+           r[1] >= std::min(p[1], q[1]) && r[1] <= std::max(p[1], q[1]);
+  };
+  if (o1 == 0 && on_seg(a, b, c)) return true;
+  if (o2 == 0 && on_seg(a, b, d)) return true;
+  if (o3 == 0 && on_seg(c, d, a)) return true;
+  if (o4 == 0 && on_seg(c, d, b)) return true;
+  return false;
+}
+
+inline void ray_segment_2d(const double* a, const double* b, const double* p, bool& crossing,
+                           bool& touching) noexcept {
+  const int sign = orient2d_filtered(a, b, p);
+  if (sign == 0 && p[0] >= std::min(a[0], b[0]) && p[0] <= std::max(a[0], b[0]) &&
+      p[1] >= std::min(a[1], b[1]) && p[1] <= std::max(a[1], b[1])) {
+    touching = true;
+  }
+  if ((a[1] > p[1]) != (b[1] > p[1])) {
+    const int dir = b[1] > a[1] ? 1 : -1;
+    if (sign * dir > 0) crossing = !crossing;
+  }
+}
+
+struct Location2D {
+  bool candidate = false;
+  bool converged = false;
+  double ref[2]{0.0, 0.0};
+  double residual = std::numeric_limits<double>::infinity();
+};
+
+void bilinear_eval(const double v[4][2], const double xi[2], double p[2], double jac[2][2]) {
+  const double r = xi[0];
+  const double s = xi[1];
+  const double mr = 1.0 - r;
+  const double ms = 1.0 - s;
+  const double w[4] = {mr * ms, r * ms, r * s, mr * s};
+  const double dr[4] = {-ms, ms, s, -s};
+  const double ds[4] = {-mr, -r, r, mr};
+  for (int d = 0; d < 2; ++d) {
+    p[d] = 0.0;
+    jac[d][0] = 0.0;
+    jac[d][1] = 0.0;
+    for (int k = 0; k < 4; ++k) {
+      p[d] += w[k] * v[k][d];
+      jac[d][0] += dr[k] * v[k][d];
+      jac[d][1] += ds[k] * v[k][d];
+    }
+  }
+}
+
+bool locate_cell_2d(const double* verts, const int32_t* cell, const double* p, double band,
+                    bool prove, Location2D& out) {
+  out = Location2D{};
+  const bool is_quad = cell[3] >= 0;
+  if (!is_quad) {
+    const double* a = verts + 2 * cell[0];
+    const double* b = verts + 2 * cell[1];
+    const double* c = verts + 2 * cell[2];
+    const double e1x = b[0] - a[0];
+    const double e1y = b[1] - a[1];
+    const double e2x = c[0] - a[0];
+    const double e2y = c[1] - a[1];
+    const double det = e1x * e2y - e1y * e2x;
+    if (det == 0.0 || !std::isfinite(det)) return false;
+    const double px = p[0] - a[0];
+    const double py = p[1] - a[1];
+    const double r = (px * e2y - py * e2x) / det;
+    const double s = (e1x * py - e1y * px) / det;
+    if (!std::isfinite(r) || !std::isfinite(s)) return false;
+    const double margin = std::min({r, s, 1.0 - r - s});
+    const double rx = (a[0] + r * e1x + s * e2x) - p[0];
+    const double ry = (a[1] + r * e1y + s * e2y) - p[1];
+    out.ref[0] = r;
+    out.ref[1] = s;
+    out.residual = std::sqrt(rx * rx + ry * ry);
+    out.converged = true;
+    if (prove) {
+      const int tri_sign = orient2d_filtered(a, b, c);
+      if (tri_sign == 0) return false;
+      const bool inside = orient2d_filtered(a, b, p) * tri_sign >= 0 &&
+                          orient2d_filtered(b, c, p) * tri_sign >= 0 &&
+                          orient2d_filtered(c, a, p) * tri_sign >= 0;
+      out.candidate = inside;
+      return inside;
+    }
+    out.candidate = margin >= -band;
+    return out.candidate;
+  }
+
+  // Bilinear quad Q1 Newton inversion + optional convex/Krawczyk check.
+  double v[4][2];
+  for (int k = 0; k < 4; ++k) {
+    v[k][0] = verts[2 * cell[k] + 0];
+    v[k][1] = verts[2 * cell[k] + 1];
+  }
+  double xi[2] = {0.5, 0.5};
+  double scale = 1.0;
+  for (int k = 0; k < 4; ++k) {
+    scale = std::max(scale, std::fabs(v[k][0]) + std::fabs(v[k][1]));
+  }
+  bool conv = false;
+  double res = std::numeric_limits<double>::infinity();
+  for (int iter = 0; iter < 24; ++iter) {
+    double cur[2], jac[2][2];
+    bilinear_eval(v, xi, cur, jac);
+    const double fx = cur[0] - p[0];
+    const double fy = cur[1] - p[1];
+    res = std::sqrt(fx * fx + fy * fy);
+    if (res <= 1.0e-13 * scale) {
+      conv = true;
+      break;
+    }
+    const double det = jac[0][0] * jac[1][1] - jac[0][1] * jac[1][0];
+    if (!(std::fabs(det) > 0.0) || !std::isfinite(det)) break;
+    const double dr = (fx * jac[1][1] - fy * jac[0][1]) / det;
+    const double ds = (jac[0][0] * fy - jac[1][0] * fx) / det;
+    xi[0] -= dr;
+    xi[1] -= ds;
+    if (!std::isfinite(xi[0]) || !std::isfinite(xi[1]) || std::fabs(xi[0]) > 10.0 ||
+        std::fabs(xi[1]) > 10.0) {
+      break;
+    }
+    if (std::max(std::fabs(dr), std::fabs(ds)) <= 1.0e-13) {
+      bilinear_eval(v, xi, cur, jac);
+      res = std::sqrt((cur[0] - p[0]) * (cur[0] - p[0]) + (cur[1] - p[1]) * (cur[1] - p[1]));
+      conv = (res <= 1.0e-10 * scale);
+      break;
+    }
+  }
+  out.ref[0] = xi[0];
+  out.ref[1] = xi[1];
+  out.residual = res;
+  out.converged = conv;
+  if (!conv) return false;
+  const double margin = std::min({xi[0], xi[1], 1.0 - xi[0], 1.0 - xi[1]});
+  if (prove) {
+    // Verify via exact orient2d against the 4 quad edges when strictly convex or inside tol.
+    const int s0 = orient2d_filtered(v[0], v[1], p);
+    const int s1 = orient2d_filtered(v[1], v[2], p);
+    const int s2 = orient2d_filtered(v[2], v[3], p);
+    const int s3 = orient2d_filtered(v[3], v[0], p);
+    const int qsign = orient2d_filtered(v[0], v[1], v[2]);
+    if (qsign != 0 && s0 * qsign >= 0 && s1 * qsign >= 0 && s2 * qsign >= 0 && s3 * qsign >= 0) {
+      out.candidate = true;
+      return true;
+    }
+    out.candidate = (margin >= -kUnprovedBand && res <= 1.0e-10 * scale);
+    return out.candidate;
+  }
+  out.candidate = margin >= -band;
+  return out.candidate;
+}
+
+double cell_measure_2d(const double* verts, const int32_t* cell) noexcept {
+  const double* p0 = verts + 2 * cell[0];
+  const double* p1 = verts + 2 * cell[1];
+  const double* p2 = verts + 2 * cell[2];
+  double area =
+      0.5 * std::fabs((p1[0] - p0[0]) * (p2[1] - p0[1]) - (p1[1] - p0[1]) * (p2[0] - p0[0]));
+  if (cell[3] >= 0) {
+    const double* p3 = verts + 2 * cell[3];
+    area += 0.5 * std::fabs((p2[0] - p0[0]) * (p3[1] - p0[1]) - (p2[1] - p0[1]) * (p3[0] - p0[0]));
+  }
+  return area;
+}
+
+}  // namespace
+
+void assemble_2d(const phx_mc_overset_2d_parts& in, const phx_mc_overset_2d_result& out) {
+  const Clock::time_point t0 = Clock::now();
+  for (int i = 0; i < kStatCount; ++i)
+    out.stats[i] = 0.0;
+  const int64_t total_v = in.vertex_offsets[in.part_count];
+  const int64_t total_c = in.cell_offsets[in.part_count];
+
+  std::vector<uint8_t> holes(static_cast<size_t>(total_v), 0);
+  std::vector<uint8_t> contact(static_cast<size_t>(total_v), 0);
+  std::vector<uint8_t> cut(static_cast<size_t>(total_c), 0);
+  std::vector<uint8_t> boundary_v(static_cast<size_t>(total_v), 0);
+  std::vector<uint8_t> protected_v(static_cast<size_t>(total_v), 0);
+
+  // Per-part wall edge lists and wall bounding boxes.
+  struct Wall2D {
+    std::vector<int64_t> edges;
+    Box bounds = empty_box();
+  };
+  std::vector<Wall2D> walls(static_cast<size_t>(in.part_count));
+  for (int32_t p = 0; p < in.part_count; ++p) {
+    for (int64_t e = in.edge_offsets[p]; e < in.edge_offsets[p + 1]; ++e) {
+      const int32_t a = in.edges[2 * e + 0];
+      const int32_t b = in.edges[2 * e + 1];
+      if (in.edge_roles[e] == kRoleWall) {
+        walls[static_cast<size_t>(p)].edges.push_back(e);
+        const double pa[3] = {in.vertices[2 * a], in.vertices[2 * a + 1], 0.0};
+        const double pb[3] = {in.vertices[2 * b], in.vertices[2 * b + 1], 0.0};
+        extend(walls[static_cast<size_t>(p)].bounds, pa);
+        extend(walls[static_cast<size_t>(p)].bounds, pb);
+        protected_v[static_cast<size_t>(a)] = 1;
+        protected_v[static_cast<size_t>(b)] = 1;
+      } else if (in.edge_roles[e] == kRoleBoundary) {
+        boundary_v[static_cast<size_t>(a)] = 1;
+        boundary_v[static_cast<size_t>(b)] = 1;
+      }
+    }
+  }
+
+  // 1. Hole blanking & cut cells.
+  std::vector<Box> cell_boxes(static_cast<size_t>(total_c));
+  for (int64_t c = 0; c < total_c; ++c) {
+    Box b = empty_box();
+    const int32_t* r = in.cells + 4 * c;
+    const int arity = r[3] >= 0 ? 4 : 3;
+    for (int k = 0; k < arity; ++k) {
+      const double pt[3] = {in.vertices[2 * r[k]], in.vertices[2 * r[k] + 1], 0.0};
+      extend(b, pt);
+    }
+    cell_boxes[static_cast<size_t>(c)] = b;
+  }
+
+  for (int32_t p = 0; p < in.part_count; ++p) {
+    for (int32_t other = 0; other < in.part_count; ++other) {
+      if (other == p || walls[static_cast<size_t>(other)].edges.empty()) continue;
+      const auto& wall = walls[static_cast<size_t>(other)];
+      for (int64_t v = in.vertex_offsets[p]; v < in.vertex_offsets[p + 1]; ++v) {
+        const double pt[3] = {in.vertices[2 * v], in.vertices[2 * v + 1], 0.0};
+        if (!contains(wall.bounds, pt)) continue;
+        bool cross = false;
+        bool touch = false;
+        for (int64_t e : wall.edges) {
+          ray_segment_2d(in.vertices + 2 * in.edges[2 * e + 0],
+                         in.vertices + 2 * in.edges[2 * e + 1], pt, cross, touch);
+        }
+        if (cross || touch) holes[static_cast<size_t>(v)] = 1;
+        if (touch) contact[static_cast<size_t>(v)] = 1;
+      }
+      // Cut cell check against wall segments.
+      for (int64_t c = in.cell_offsets[p]; c < in.cell_offsets[p + 1]; ++c) {
+        if (!overlaps(cell_boxes[static_cast<size_t>(c)], wall.bounds)) continue;
+        const int32_t* r = in.cells + 4 * c;
+        const int arity = r[3] >= 0 ? 4 : 3;
+        bool is_cut = false;
+        for (int64_t e : wall.edges) {
+          const double* wa = in.vertices + 2 * in.edges[2 * e + 0];
+          const double* wb = in.vertices + 2 * in.edges[2 * e + 1];
+          for (int k = 0; k < arity; ++k) {
+            const double* ca = in.vertices + 2 * r[k];
+            const double* cb = in.vertices + 2 * r[(k + 1) % arity];
+            if (segments_intersect_2d(ca, cb, wa, wb)) {
+              is_cut = true;
+              break;
+            }
+          }
+          if (is_cut) break;
+          Location2D loc;
+          if (locate_cell_2d(in.vertices, r, wa, 0.0, true, loc) ||
+              locate_cell_2d(in.vertices, r, wb, 0.0, true, loc)) {
+            is_cut = true;
+            break;
+          }
+        }
+        if (is_cut) cut[static_cast<size_t>(c)] = 1;
+      }
+    }
+  }
+
+  // 2. Fringe layering per part.
+  std::vector<int64_t> receptors;
+  std::vector<int32_t> receptor_part;
+  for (int32_t p = 0; p < in.part_count; ++p) {
+    const int64_t v0 = in.vertex_offsets[p];
+    const int64_t v1 = in.vertex_offsets[p + 1];
+    const int64_t c0 = in.cell_offsets[p];
+    const int64_t c1 = in.cell_offsets[p + 1];
+    std::vector<uint8_t> enclosing(static_cast<size_t>(c1 - c0), 0);
+    std::vector<uint8_t> cell_hole(static_cast<size_t>(c1 - c0), 0);
+    std::vector<uint8_t> touched(static_cast<size_t>(v1 - v0), 0);
+    for (int64_t c = c0; c < c1; ++c) {
+      const int32_t* r = in.cells + 4 * c;
+      const int arity = r[3] >= 0 ? 4 : 3;
+      bool enc = false;
+      for (int k = 0; k < arity; ++k) {
+        if (holes[static_cast<size_t>(r[k])]) enc = true;
+      }
+      enclosing[static_cast<size_t>(c - c0)] = enc ? 1 : 0;
+      const bool ch = enc || cut[static_cast<size_t>(c)] || in.cell_excluded[c];
+      cell_hole[static_cast<size_t>(c - c0)] = ch ? 1 : 0;
+      if (ch) {
+        for (int k = 0; k < arity; ++k)
+          touched[static_cast<size_t>(r[k] - v0)] = 1;
+      }
+    }
+
+    std::vector<int32_t> layer(static_cast<size_t>(v1 - v0), 0);
+    std::vector<uint8_t> frontier(static_cast<size_t>(v1 - v0), 0);
+    for (int64_t v = v0; v < v1; ++v) {
+      const size_t lv = static_cast<size_t>(v - v0);
+      if ((touched[lv] || boundary_v[static_cast<size_t>(v)]) && !holes[static_cast<size_t>(v)]) {
+        layer[lv] = 1;
+        frontier[lv] = 1;
+      }
+    }
+    for (int32_t depth = 2; depth <= in.fringe_layers; ++depth) {
+      std::vector<uint8_t> next_f(static_cast<size_t>(v1 - v0), 0);
+      for (int64_t c = c0; c < c1; ++c) {
+        if (cell_hole[static_cast<size_t>(c - c0)]) continue;
+        const int32_t* r = in.cells + 4 * c;
+        const int arity = r[3] >= 0 ? 4 : 3;
+        bool hits = false;
+        for (int k = 0; k < arity; ++k) {
+          if (frontier[static_cast<size_t>(r[k] - v0)]) {
+            hits = true;
+            break;
+          }
+        }
+        if (hits) {
+          for (int k = 0; k < arity; ++k) {
+            const size_t lv = static_cast<size_t>(r[k] - v0);
+            if (!holes[static_cast<size_t>(r[k])] && layer[lv] == 0) {
+              layer[lv] = depth;
+              next_f[lv] = 1;
+            }
+          }
+        }
+      }
+      frontier.swap(next_f);
+    }
+
+    for (int64_t v = v0; v < v1; ++v) {
+      const size_t lv = static_cast<size_t>(v - v0);
+      if (protected_v[static_cast<size_t>(v)] && !holes[static_cast<size_t>(v)]) layer[lv] = 0;
+      const int8_t vs = holes[static_cast<size_t>(v)]
+                            ? kVertexHole
+                            : (layer[lv] > 0 ? kVertexReceptor : kVertexActive);
+      out.vertex_status[v] = vs;
+      out.fringe_layer[v] = layer[lv];
+      out.wall_contact[v] = contact[static_cast<size_t>(v)];
+      out.protected_conflict[v] =
+          (protected_v[static_cast<size_t>(v)] && vs != kVertexActive) ? 1 : 0;
+      out.donor_status[v] = kOutside;
+      out.donor_cell[v] = -1;
+      out.donor_reference[2 * v + 0] = 0.0;
+      out.donor_reference[2 * v + 1] = 0.0;
+      out.donor_residual[v] = std::numeric_limits<double>::infinity();
+      out.donor_measure[v] = std::numeric_limits<double>::infinity();
+      out.candidate_parts[v] = 0;
+      if (vs == kVertexReceptor) {
+        receptors.push_back(v);
+        receptor_part.push_back(p);
+      }
+    }
+    for (int64_t c = c0; c < c1; ++c) {
+      const size_t lc = static_cast<size_t>(c - c0);
+      const int32_t* r = in.cells + 4 * c;
+      const int arity = r[3] >= 0 ? 4 : 3;
+      bool any_rec = false;
+      for (int k = 0; k < arity; ++k) {
+        if (layer[static_cast<size_t>(r[k] - v0)] > 0) any_rec = true;
+      }
+      out.cell_status[c] = cell_hole[lc] ? kCellHole : (any_rec ? kCellFringe : kCellActive);
+      out.ambiguous[c] = (cut[static_cast<size_t>(c)] && !enclosing[lc]) ? 1 : 0;
+    }
+  }
+
+  // 3. Spatial bins per donor part & donor search.
+  struct DonorBins2D {
+    Bins bins;
+    std::vector<Box> boxes;
+    std::vector<int64_t> cells;
+  };
+  std::vector<DonorBins2D> donor_idx(static_cast<size_t>(in.part_count));
+  for (int32_t p = 0; p < in.part_count; ++p) {
+    auto& d = donor_idx[static_cast<size_t>(p)];
+    for (int64_t c = in.cell_offsets[p]; c < in.cell_offsets[p + 1]; ++c) {
+      d.boxes.push_back(cell_boxes[static_cast<size_t>(c)]);
+      d.cells.push_back(c);
+    }
+    d.bins.build(d.boxes, true);
+  }
+
+  int64_t orphans = 0;
+  for (size_t ridx = 0; ridx < receptors.size(); ++ridx) {
+    const int64_t v = receptors[ridx];
+    const int32_t own_part = receptor_part[ridx];
+    const double pt[3] = {in.vertices[2 * v], in.vertices[2 * v + 1], 0.0};
+    struct Cand2D {
+      int32_t tier;
+      double first;
+      double second;
+      int32_t name_rank;
+      int64_t cell_id;
+      int64_t cell;
+      double measure;
+      Location2D loc;
+    };
+    bool has_best = false;
+    Cand2D best{};
+    bool blocked = false;
+    std::vector<uint8_t> seen_part(static_cast<size_t>(in.part_count), 0);
+
+    auto better_than = [](const Cand2D& a, const Cand2D& b) noexcept {
+      if (a.tier != b.tier) return a.tier < b.tier;
+      if (a.first != b.first) return a.first < b.first;
+      if (a.second != b.second) return a.second < b.second;
+      if (a.name_rank != b.name_rank) return a.name_rank < b.name_rank;
+      return a.cell_id < b.cell_id;
+    };
+
+    for (int32_t donor = 0; donor < in.part_count; ++donor) {
+      if (donor == own_part) continue;
+      const auto& idx = donor_idx[static_cast<size_t>(donor)];
+      idx.bins.visit_point(pt, [&](int32_t slot) {
+        if (!contains(idx.boxes[static_cast<size_t>(slot)], pt)) return;
+        const int64_t cell = idx.cells[static_cast<size_t>(slot)];
+        Location2D loc;
+        if (!locate_cell_2d(in.vertices, in.cells + 4 * cell, pt, kUnprovedBand, in.prove != 0,
+                            loc)) {
+          return;
+        }
+        const bool is_hole = out.cell_status[cell] == kCellHole || out.ambiguous[cell] != 0;
+        const bool is_fringe = out.cell_status[cell] == kCellFringe;
+        if (is_hole || (is_fringe && !in.fringe_donors)) {
+          blocked = true;
+          return;
+        }
+        seen_part[static_cast<size_t>(donor)] = 1;
+        const double measure = cell_measure_2d(in.vertices, in.cells + 4 * cell);
+        const double prio = -static_cast<double>(in.priorities[donor]);
+        Cand2D cand{is_fringe ? 1 : 0,
+                    in.donor_priority == 0 ? measure : prio,
+                    in.donor_priority == 0 ? prio : measure,
+                    in.name_ranks[donor],
+                    in.cell_ids[cell],
+                    cell,
+                    measure,
+                    loc};
+        if (!has_best || better_than(cand, best)) {
+          best = cand;
+          has_best = true;
+        }
+      });
+    }
+    int32_t part_cnt = 0;
+    for (uint8_t s : seen_part)
+      part_cnt += s;
+    out.candidate_parts[v] = part_cnt;
+    if (has_best) {
+      out.donor_status[v] = kFound;
+      out.donor_cell[v] = best.cell;
+      out.donor_reference[2 * v + 0] = best.loc.ref[0];
+      out.donor_reference[2 * v + 1] = best.loc.ref[1];
+      out.donor_residual[v] = best.loc.residual;
+      out.donor_measure[v] = best.measure;
+    } else {
+      out.donor_status[v] = blocked ? kExcludedDonor : kOutside;
+      ++orphans;
+    }
+  }
+  out.stats[6] = seconds_since(t0);
+  out.stats[9] = static_cast<double>(receptors.size());
+  out.stats[10] = static_cast<double>(orphans);
+}
+
+void assemble_polyhedral(const phx_mc_overset_poly_parts& in,
+                         const phx_mc_overset_poly_result& out) {
+  const Clock::time_point t0 = Clock::now();
+  for (int i = 0; i < kStatCount; ++i)
+    out.stats[i] = 0.0;
+  const int64_t total_v = in.vertex_offsets[in.part_count];
+  const int64_t total_c = in.cell_offsets[in.part_count];
+
+  std::vector<uint8_t> holes(static_cast<size_t>(total_v), 0);
+  std::vector<uint8_t> contact(static_cast<size_t>(total_v), 0);
+  std::vector<uint8_t> cut(static_cast<size_t>(total_c), 0);
+  std::vector<uint8_t> boundary_v(static_cast<size_t>(total_v), 0);
+  std::vector<uint8_t> protected_v(static_cast<size_t>(total_v), 0);
+
+  // Build triangulated walls per part.
+  struct PolyWall {
+    std::vector<std::array<int32_t, 3>> tris;
+    std::vector<Box> tri_boxes;
+    Bins bins;
+    Box bounds = empty_box();
+  };
+  std::vector<PolyWall> walls(static_cast<size_t>(in.part_count));
+  for (int32_t p = 0; p < in.part_count; ++p) {
+    auto& w = walls[static_cast<size_t>(p)];
+    for (int64_t e = in.ext_face_offsets[p]; e < in.ext_face_offsets[p + 1]; ++e) {
+      const int32_t f = in.ext_face_indices[e];
+      const uint8_t role = in.ext_face_roles[e];
+      const int64_t f0 = in.face_vertex_offsets[f];
+      const int64_t f1 = in.face_vertex_offsets[f + 1];
+      if (role == kRoleWall) {
+        for (int64_t k = f0; k < f1; ++k)
+          protected_v[static_cast<size_t>(in.face_vertices[k])] = 1;
+        const int32_t a = in.face_vertices[f0];
+        for (int64_t k = f0 + 1; k + 1 < f1; ++k) {
+          const int32_t b = in.face_vertices[k];
+          const int32_t c = in.face_vertices[k + 1];
+          w.tris.push_back({a, b, c});
+          Box tb = empty_box();
+          extend(tb, in.vertices + 3 * a);
+          extend(tb, in.vertices + 3 * b);
+          extend(tb, in.vertices + 3 * c);
+          w.tri_boxes.push_back(tb);
+          extend(w.bounds, tb);
+        }
+      } else if (role == kRoleBoundary) {
+        for (int64_t k = f0; k < f1; ++k)
+          boundary_v[static_cast<size_t>(in.face_vertices[k])] = 1;
+      }
+    }
+    if (!w.tris.empty()) w.bins.build(w.tri_boxes, false);
+  }
+
+  // Cell AABBs, unique cell vertices, and signed volumes.
+  std::vector<Box> cell_boxes(static_cast<size_t>(total_c));
+  std::vector<double> cell_vol(static_cast<size_t>(total_c), 0.0);
+  std::vector<std::vector<int32_t>> cell_verts(static_cast<size_t>(total_c));
+  std::vector<std::vector<std::array<int32_t, 3>>> cell_tris(static_cast<size_t>(total_c));
+
+  for (int64_t c = 0; c < total_c; ++c) {
+    Box b = empty_box();
+    auto& cv = cell_verts[static_cast<size_t>(c)];
+    auto& ct = cell_tris[static_cast<size_t>(c)];
+    for (int64_t cf = in.cell_face_offsets[c]; cf < in.cell_face_offsets[c + 1]; ++cf) {
+      const int32_t f = in.cell_faces[cf];
+      const uint8_t orient_out = in.cell_face_orient[cf];
+      const int64_t f0 = in.face_vertex_offsets[f];
+      const int64_t f1 = in.face_vertex_offsets[f + 1];
+      for (int64_t k = f0; k < f1; ++k) {
+        const int32_t v = in.face_vertices[k];
+        cv.push_back(v);
+        extend(b, in.vertices + 3 * v);
+      }
+      const int32_t a = in.face_vertices[f0];
+      for (int64_t k = f0 + 1; k + 1 < f1; ++k) {
+        const int32_t v1 = in.face_vertices[k];
+        const int32_t v2 = in.face_vertices[k + 1];
+        if (orient_out) {
+          ct.push_back({a, v1, v2});
+        } else {
+          ct.push_back({a, v2, v1});
+        }
+      }
+    }
+    std::sort(cv.begin(), cv.end());
+    cv.erase(std::unique(cv.begin(), cv.end()), cv.end());
+    cell_boxes[static_cast<size_t>(c)] = b;
+    double ref[3] = {0.0, 0.0, 0.0};
+    for (int32_t v : cv) {
+      ref[0] += in.vertices[3 * v + 0];
+      ref[1] += in.vertices[3 * v + 1];
+      ref[2] += in.vertices[3 * v + 2];
+    }
+    if (!cv.empty()) {
+      const double inv = 1.0 / static_cast<double>(cv.size());
+      ref[0] *= inv;
+      ref[1] *= inv;
+      ref[2] *= inv;
+    }
+    double vol6 = 0.0;
+    for (const auto& t : ct) {
+      const double* p0 = in.vertices + 3 * t[0];
+      const double* p1 = in.vertices + 3 * t[1];
+      const double* p2 = in.vertices + 3 * t[2];
+      const double ax = p0[0] - ref[0], ay = p0[1] - ref[1], az = p0[2] - ref[2];
+      const double bx = p1[0] - ref[0], by = p1[1] - ref[1], bz = p1[2] - ref[2];
+      const double cx = p2[0] - ref[0], cy = p2[1] - ref[1], cz = p2[2] - ref[2];
+      vol6 += ax * (by * cz - bz * cy) + ay * (bz * cx - bx * cz) + az * (bx * cy - by * cx);
+    }
+    cell_vol[static_cast<size_t>(c)] = std::fabs(vol6) / 6.0;
+  }
+
+  auto point_in_poly_cell = [&](int64_t cell, const double* p) -> bool {
+    bool cross = false;
+    bool touch = false;
+    for (const auto& t : cell_tris[static_cast<size_t>(cell)]) {
+      ray_triangle(in.vertices + 3 * t[0], in.vertices + 3 * t[1], in.vertices + 3 * t[2], p, cross,
+                   touch);
+      if (touch) return true;
+    }
+    return cross;
+  };
+
+  // 1. Hole blanking & cut cells.
+  for (int32_t p = 0; p < in.part_count; ++p) {
+    for (int32_t other = 0; other < in.part_count; ++other) {
+      if (other == p || walls[static_cast<size_t>(other)].tris.empty()) continue;
+      const auto& w = walls[static_cast<size_t>(other)];
+      for (int64_t v = in.vertex_offsets[p]; v < in.vertex_offsets[p + 1]; ++v) {
+        const double* pt = in.vertices + 3 * v;
+        if (!contains(w.bounds, pt)) continue;
+        bool cross = false;
+        bool touch = false;
+        w.bins.visit_point(pt, [&](int32_t tidx) {
+          const auto& tb = w.tri_boxes[static_cast<size_t>(tidx)];
+          if (pt[1] < tb.lo[1] || pt[1] > tb.hi[1] || pt[2] < tb.lo[2] || pt[2] > tb.hi[2]) return;
+          const auto& tr = w.tris[static_cast<size_t>(tidx)];
+          ray_triangle(in.vertices + 3 * tr[0], in.vertices + 3 * tr[1], in.vertices + 3 * tr[2],
+                       pt, cross, touch);
+        });
+        if (cross || touch) holes[static_cast<size_t>(v)] = 1;
+        if (touch) contact[static_cast<size_t>(v)] = 1;
+      }
+      for (int64_t c = in.cell_offsets[p]; c < in.cell_offsets[p + 1]; ++c) {
+        if (!overlaps(cell_boxes[static_cast<size_t>(c)], w.bounds)) continue;
+        bool is_cut = false;
+        for (const auto& wt : w.tris) {
+          const double* wp[3] = {in.vertices + 3 * wt[0], in.vertices + 3 * wt[1],
+                                 in.vertices + 3 * wt[2]};
+          const int64_t wid[3] = {wt[0], wt[1], wt[2]};
+          for (const auto& ct : cell_tris[static_cast<size_t>(c)]) {
+            const double* cp[3] = {in.vertices + 3 * ct[0], in.vertices + 3 * ct[1],
+                                   in.vertices + 3 * ct[2]};
+            const int64_t cid[3] = {ct[0], ct[1], ct[2]};
+            Contact contact_res{};
+            const int32_t res = intersect_triangles(cp, wp, cid, wid, contact_res);
+            if (res == PHX_MC_OK && contact_res.kind != PHX_MC_DISJOINT) {
+              is_cut = true;
+              break;
+            }
+          }
+          if (is_cut) break;
+          if (contains(cell_boxes[static_cast<size_t>(c)], wp[0]) && point_in_poly_cell(c, wp[0])) {
+            is_cut = true;
+            break;
+          }
+        }
+        if (is_cut) cut[static_cast<size_t>(c)] = 1;
+      }
+    }
+  }
+
+  // 2. Fringe layering per part.
+  std::vector<int64_t> receptors;
+  std::vector<int32_t> receptor_part;
+  for (int32_t p = 0; p < in.part_count; ++p) {
+    const int64_t v0 = in.vertex_offsets[p];
+    const int64_t v1 = in.vertex_offsets[p + 1];
+    const int64_t c0 = in.cell_offsets[p];
+    const int64_t c1 = in.cell_offsets[p + 1];
+    std::vector<uint8_t> enclosing(static_cast<size_t>(c1 - c0), 0);
+    std::vector<uint8_t> cell_hole(static_cast<size_t>(c1 - c0), 0);
+    std::vector<uint8_t> touched(static_cast<size_t>(v1 - v0), 0);
+    for (int64_t c = c0; c < c1; ++c) {
+      bool enc = false;
+      for (int32_t v : cell_verts[static_cast<size_t>(c)]) {
+        if (holes[static_cast<size_t>(v)]) enc = true;
+      }
+      enclosing[static_cast<size_t>(c - c0)] = enc ? 1 : 0;
+      const bool ch = enc || cut[static_cast<size_t>(c)] || in.cell_excluded[c];
+      cell_hole[static_cast<size_t>(c - c0)] = ch ? 1 : 0;
+      if (ch) {
+        for (int32_t v : cell_verts[static_cast<size_t>(c)]) {
+          touched[static_cast<size_t>(v - v0)] = 1;
+        }
+      }
+    }
+    std::vector<int32_t> layer(static_cast<size_t>(v1 - v0), 0);
+    std::vector<uint8_t> frontier(static_cast<size_t>(v1 - v0), 0);
+    for (int64_t v = v0; v < v1; ++v) {
+      const size_t lv = static_cast<size_t>(v - v0);
+      if ((touched[lv] || boundary_v[static_cast<size_t>(v)]) && !holes[static_cast<size_t>(v)]) {
+        layer[lv] = 1;
+        frontier[lv] = 1;
+      }
+    }
+    for (int32_t depth = 2; depth <= in.fringe_layers; ++depth) {
+      std::vector<uint8_t> next_f(static_cast<size_t>(v1 - v0), 0);
+      for (int64_t c = c0; c < c1; ++c) {
+        if (cell_hole[static_cast<size_t>(c - c0)]) continue;
+        bool hits = false;
+        for (int32_t v : cell_verts[static_cast<size_t>(c)]) {
+          if (frontier[static_cast<size_t>(v - v0)]) {
+            hits = true;
+            break;
+          }
+        }
+        if (hits) {
+          for (int32_t v : cell_verts[static_cast<size_t>(c)]) {
+            const size_t lv = static_cast<size_t>(v - v0);
+            if (!holes[static_cast<size_t>(v)] && layer[lv] == 0) {
+              layer[lv] = depth;
+              next_f[lv] = 1;
+            }
+          }
+        }
+      }
+      frontier.swap(next_f);
+    }
+    for (int64_t v = v0; v < v1; ++v) {
+      const size_t lv = static_cast<size_t>(v - v0);
+      if (protected_v[static_cast<size_t>(v)] && !holes[static_cast<size_t>(v)]) layer[lv] = 0;
+      const int8_t vs = holes[static_cast<size_t>(v)]
+                            ? kVertexHole
+                            : (layer[lv] > 0 ? kVertexReceptor : kVertexActive);
+      out.vertex_status[v] = vs;
+      out.fringe_layer[v] = layer[lv];
+      out.wall_contact[v] = contact[static_cast<size_t>(v)];
+      out.protected_conflict[v] =
+          (protected_v[static_cast<size_t>(v)] && vs != kVertexActive) ? 1 : 0;
+      out.donor_status[v] = kOutside;
+      out.donor_cell[v] = -1;
+      out.donor_reference[3 * v + 0] = 0.0;
+      out.donor_reference[3 * v + 1] = 0.0;
+      out.donor_reference[3 * v + 2] = 0.0;
+      out.donor_residual[v] = std::numeric_limits<double>::infinity();
+      out.donor_measure[v] = std::numeric_limits<double>::infinity();
+      out.candidate_parts[v] = 0;
+      if (vs == kVertexReceptor) {
+        receptors.push_back(v);
+        receptor_part.push_back(p);
+      }
+    }
+    for (int64_t c = c0; c < c1; ++c) {
+      const size_t lc = static_cast<size_t>(c - c0);
+      bool any_rec = false;
+      for (int32_t v : cell_verts[static_cast<size_t>(c)]) {
+        if (layer[static_cast<size_t>(v - v0)] > 0) any_rec = true;
+      }
+      out.cell_status[c] = cell_hole[lc] ? kCellHole : (any_rec ? kCellFringe : kCellActive);
+      out.ambiguous[c] = (cut[static_cast<size_t>(c)] && !enclosing[lc]) ? 1 : 0;
+    }
+  }
+
+  // 3. Spatial bins per donor part & polyhedral donor search.
+  struct PolyDonorIdx {
+    Bins bins;
+    std::vector<Box> boxes;
+    std::vector<int64_t> cells;
+  };
+  std::vector<PolyDonorIdx> donor_idx(static_cast<size_t>(in.part_count));
+  for (int32_t p = 0; p < in.part_count; ++p) {
+    auto& d = donor_idx[static_cast<size_t>(p)];
+    for (int64_t c = in.cell_offsets[p]; c < in.cell_offsets[p + 1]; ++c) {
+      d.boxes.push_back(cell_boxes[static_cast<size_t>(c)]);
+      d.cells.push_back(c);
+    }
+    d.bins.build(d.boxes, true);
+  }
+
+  int64_t orphans = 0;
+  for (size_t ridx = 0; ridx < receptors.size(); ++ridx) {
+    const int64_t v = receptors[ridx];
+    const int32_t own_part = receptor_part[ridx];
+    const double* pt = in.vertices + 3 * v;
+    struct PolyCand {
+      int32_t tier;
+      double first;
+      double second;
+      int32_t name_rank;
+      int64_t cell_id;
+      int64_t cell;
+      double measure;
+    };
+    bool has_best = false;
+    PolyCand best{};
+    bool blocked = false;
+    std::vector<uint8_t> seen_part(static_cast<size_t>(in.part_count), 0);
+
+    auto better_than = [](const PolyCand& a, const PolyCand& b) noexcept {
+      if (a.tier != b.tier) return a.tier < b.tier;
+      if (a.first != b.first) return a.first < b.first;
+      if (a.second != b.second) return a.second < b.second;
+      if (a.name_rank != b.name_rank) return a.name_rank < b.name_rank;
+      return a.cell_id < b.cell_id;
+    };
+
+    for (int32_t donor = 0; donor < in.part_count; ++donor) {
+      if (donor == own_part) continue;
+      const auto& idx = donor_idx[static_cast<size_t>(donor)];
+      idx.bins.visit_point(pt, [&](int32_t slot) {
+        if (!contains(idx.boxes[static_cast<size_t>(slot)], pt)) return;
+        const int64_t cell = idx.cells[static_cast<size_t>(slot)];
+        if (!point_in_poly_cell(cell, pt)) return;
+        const bool is_hole = out.cell_status[cell] == kCellHole || out.ambiguous[cell] != 0;
+        const bool is_fringe = out.cell_status[cell] == kCellFringe;
+        if (is_hole || (is_fringe && !in.fringe_donors)) {
+          blocked = true;
+          return;
+        }
+        seen_part[static_cast<size_t>(donor)] = 1;
+        const double measure = cell_vol[static_cast<size_t>(cell)];
+        const double prio = -static_cast<double>(in.priorities[donor]);
+        PolyCand cand{is_fringe ? 1 : 0,
+                      in.donor_priority == 0 ? measure : prio,
+                      in.donor_priority == 0 ? prio : measure,
+                      in.name_ranks[donor],
+                      in.cell_ids[cell],
+                      cell,
+                      measure};
+        if (!has_best || better_than(cand, best)) {
+          best = cand;
+          has_best = true;
+        }
+      });
+    }
+    int32_t part_cnt = 0;
+    for (uint8_t s : seen_part)
+      part_cnt += s;
+    out.candidate_parts[v] = part_cnt;
+    if (has_best) {
+      out.donor_status[v] = kFound;
+      out.donor_cell[v] = best.cell;
+      out.donor_reference[3 * v + 0] = pt[0];
+      out.donor_reference[3 * v + 1] = pt[1];
+      out.donor_reference[3 * v + 2] = pt[2];
+      out.donor_residual[v] = 0.0;
+      out.donor_measure[v] = best.measure;
+    } else {
+      out.donor_status[v] = blocked ? kExcludedDonor : kOutside;
+      ++orphans;
+    }
+  }
+  out.stats[6] = seconds_since(t0);
+  out.stats[9] = static_cast<double>(receptors.size());
+  out.stats[10] = static_cast<double>(orphans);
+}
 
 }  // namespace phx::mc::overset

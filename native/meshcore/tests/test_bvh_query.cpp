@@ -934,6 +934,220 @@ void test_ray_queries() {
                                   1) == PHX_MC_INVALID_ARGUMENT);
 }
 
+void test_nearest_points() {
+  // 1. Random point cloud brute-force parity + parallelism determinism.
+  const std::size_t n_pts = 250;
+  std::vector<double> cloud = random_points(n_pts, 2.0, 101);
+  // Inject exact duplicates and equidistant symmetric points at the start of the cloud.
+  // Point 0 and point 1 are coincident at (0, 0, 0); points 2 and 3 are at (+1, 0, 0) and (-1, 0,
+  // 0).
+  cloud[0] = 0.0;
+  cloud[1] = 0.0;
+  cloud[2] = 0.0;
+  cloud[3] = 0.0;
+  cloud[4] = 0.0;
+  cloud[5] = 0.0;
+  cloud[6] = 1.0;
+  cloud[7] = 0.0;
+  cloud[8] = 0.0;
+  cloud[9] = -1.0;
+  cloud[10] = 0.0;
+  cloud[11] = 0.0;
+
+  std::vector<int32_t> point_simplices(n_pts);
+  for (std::size_t i = 0; i < n_pts; ++i) {
+    point_simplices[i] = static_cast<int32_t>(i);
+  }
+  const Tree tree = build_tree(cloud, point_simplices, 1, 4);
+  const phx_mc_bvh_tree_view view = tree.view();
+
+  const std::size_t qcount = kParallelQueryCount;
+  std::vector<double> queries = random_points(qcount, 2.2, 202);
+  queries[0] = 0.0;
+  queries[1] = 0.0;
+  queries[2] = 0.0;
+  queries[3] = std::numeric_limits<double>::quiet_NaN();
+  queries[4] = 0.0;
+  queries[5] = 0.0;
+
+  const int32_t k = 5;
+  std::vector<int64_t> out_idx(qcount * static_cast<std::size_t>(k));
+  std::vector<double> out_d2(qcount * static_cast<std::size_t>(k));
+  check_query_workers(
+      [&](int32_t workers, auto&... output) {
+        return phx_mc_bvh_query_nearest_points(&view, static_cast<int64_t>(n_pts), cloud.data(),
+                                               static_cast<int64_t>(qcount), queries.data(), k, 0,
+                                               workers, output.data()...);
+      },
+      out_idx, out_d2);
+
+  // Coincident points at dist 0 retained in ascending index order (0 then 1).
+  PHX_CHECK(out_idx[0] == 0 && out_d2[0] == 0.0);
+  PHX_CHECK(out_idx[1] == 1 && out_d2[1] == 0.0);
+  // Nonfinite query row padded with -1 and +inf.
+  for (int32_t j = 0; j < k; ++j) {
+    PHX_CHECK(out_idx[static_cast<std::size_t>(k + j)] == -1);
+    PHX_CHECK(std::isinf(out_d2[static_cast<std::size_t>(k + j)]) &&
+              out_d2[static_cast<std::size_t>(k + j)] > 0.0);
+  }
+
+  // Brute-force check on first 150 finite queries.
+  for (std::size_t q = 2; q < 150; ++q) {
+    std::vector<std::pair<double, int64_t>> ranked;
+    ranked.reserve(n_pts);
+    for (std::size_t i = 0; i < n_pts; ++i) {
+      const double dx = queries[3 * q] - cloud[3 * i];
+      const double dy = queries[3 * q + 1] - cloud[3 * i + 1];
+      const double dz = queries[3 * q + 2] - cloud[3 * i + 2];
+      ranked.emplace_back(dx * dx + dy * dy + dz * dz, static_cast<int64_t>(i));
+    }
+    std::sort(ranked.begin(), ranked.end());
+    for (int32_t j = 0; j < k; ++j) {
+      const std::size_t slot = q * static_cast<std::size_t>(k) + static_cast<std::size_t>(j);
+      PHX_CHECK(out_idx[slot] == ranked[static_cast<std::size_t>(j)].second);
+      PHX_CHECK_NEAR(out_d2[slot], ranked[static_cast<std::size_t>(j)].first, 1.0e-14);
+    }
+  }
+
+  // 2. exclude_self_index != 0 skips item_index == query_index by index, NOT by distance!
+  //    Using cloud itself as queries:
+  //    - query 0 at (0,0,0) skips item 0, MUST retain coincident item 1 at dist_sq == 0!
+  //    - query 1 at (0,0,0) skips item 1, MUST retain coincident item 0 at dist_sq == 0!
+  //    Exact tie-breaking on a 4-point diamond where points 1, 2, 3 are all at distance 1 from 0.
+  const std::vector<double> small_pts = {
+      0.0,  0.0, 0.0,  // 0
+      0.0,  0.0, 0.0,  // 1 (coincident with 0)
+      1.0,  0.0, 0.0,  // 2 (dist_sq = 1)
+      -1.0, 0.0, 0.0,  // 3 (dist_sq = 1)
+      0.0,  1.0, 0.0,  // 4 (dist_sq = 1)
+  };
+  const std::vector<int32_t> small_idx = {0, 1, 2, 3, 4};
+  const Tree small_tree = build_tree(small_pts, small_idx, 1, 2);
+  const phx_mc_bvh_tree_view small_view = small_tree.view();
+  std::vector<int64_t> sidx(5U * 5U);
+  std::vector<double> sd2(5U * 5U);
+  PHX_CHECK(phx_mc_bvh_query_nearest_points(&small_view, 5, small_pts.data(), 5, small_pts.data(),
+                                            5, 1, 2, sidx.data(), sd2.data()) == PHX_MC_OK);
+  // Row 0 excludes 0 -> {1 (0.0), 2 (1.0), 3 (1.0), 4 (1.0), -1 (+inf)}.
+  PHX_CHECK(sidx[0] == 1 && sd2[0] == 0.0);
+  PHX_CHECK(sidx[1] == 2 && sd2[1] == 1.0);
+  PHX_CHECK(sidx[2] == 3 && sd2[2] == 1.0);
+  PHX_CHECK(sidx[3] == 4 && sd2[3] == 1.0);
+  PHX_CHECK(sidx[4] == -1 && std::isinf(sd2[4]));
+  // Row 1 excludes 1 -> {0 (0.0), 2 (1.0), 3 (1.0), 4 (1.0), -1 (+inf)}.
+  PHX_CHECK(sidx[5] == 0 && sd2[5] == 0.0);
+  PHX_CHECK(sidx[6] == 2 && sd2[6] == 1.0);
+  PHX_CHECK(sidx[7] == 3 && sd2[7] == 1.0);
+  PHX_CHECK(sidx[8] == 4 && sd2[8] == 1.0);
+  PHX_CHECK(sidx[9] == -1 && std::isinf(sd2[9]));
+}
+
+void test_exact_triangle_distance_bounds() {
+  // 1. Torus surface: certified outward bounds [out_lower, out_upper] for point queries
+  //    across parallelism = 1, 2, 3, 4, 8.
+  std::vector<double> vertices;
+  std::vector<int32_t> faces;
+  torus(16, vertices, faces);
+  const Tree tree = build_tree(vertices, faces, 3, 3);
+  const phx_mc_bvh_tree_view view = tree.view();
+  const int64_t vcount = static_cast<int64_t>(vertices.size() / 3);
+  const std::size_t fcount = faces.size() / 3;
+
+  const std::size_t qcount = 256;
+  std::vector<double> points = random_points(qcount, 1.6, 303);
+  // Put an exact vertex hit at query 0 and a nonfinite point at query 1.
+  points[0] = vertices[0];
+  points[1] = vertices[1];
+  points[2] = vertices[2];
+  points[3] = std::numeric_limits<double>::quiet_NaN();
+
+  std::vector<double> lower(qcount), upper(qcount);
+  std::vector<int32_t> nearest_face(qcount), item_status(qcount);
+  check_query_workers(
+      [&](int32_t workers, auto&... output) {
+        return phx_mc_bvh_exact_triangle_distance_bounds(
+            &view, vcount, vertices.data(), faces.data(), PHX_MC_EXACT_DIST_POINTS,
+            static_cast<int64_t>(qcount), points.data(), nullptr, nullptr, workers,
+            output.data()...);
+      },
+      lower, upper, nearest_face, item_status);
+
+  PHX_CHECK(item_status[0] == PHX_MC_OK && lower[0] == 0.0 && upper[0] == 0.0);
+  PHX_CHECK(item_status[1] == PHX_MC_NONFINITE_INPUT && std::isnan(lower[1]) &&
+            std::isnan(upper[1]) && nearest_face[1] == -1);
+  for (std::size_t q = 2; q < qcount; ++q) {
+    PHX_CHECK(item_status[q] == PHX_MC_OK);
+    PHX_CHECK(lower[q] >= 0.0 && upper[q] >= lower[q]);
+    // Certified bounds must be at most 1 ULP apart when finite.
+    PHX_CHECK(upper[q] == lower[q] ||
+              std::nextafter(lower[q], std::numeric_limits<double>::infinity()) == upper[q]);
+    double brute_sq = std::numeric_limits<double>::infinity();
+    for (std::size_t f = 0; f < fcount; ++f) {
+      brute_sq =
+          std::min(brute_sq, triangle_distance(&points[3 * q], corner(vertices, faces[3 * f]),
+                                               corner(vertices, faces[3 * f + 1]),
+                                               corner(vertices, faces[3 * f + 2])));
+    }
+    const double approx_dist = std::sqrt(brute_sq);
+    PHX_CHECK(lower[q] <= approx_dist + 1.0e-12);
+    PHX_CHECK(upper[q] + 1.0e-12 >= approx_dist);
+  }
+
+  // 2. Exact analytic triangle centroid mode + hint_faces + cutoff_lower.
+  //    Target triangle: z = 0, (0,0,0), (2,0,0), (0,2,0).
+  const std::vector<double> tri_v = {0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 2.0, 0.0};
+  const std::vector<int32_t> tri_f = {0, 1, 2};
+  const Tree tri_tree = build_tree(tri_v, tri_f, 3, 1);
+  const phx_mc_bvh_tree_view tri_view = tri_tree.view();
+  // Query 0: triangle with centroid (1/3, 1/3, 1) -> exact distance to z=0 triangle is 1.0!
+  // Query 1: triangle with centroid (0, 0, 1/3) -> exact distance is 1/3 (non-dyadic!)
+  const double q_tris[18] = {
+      0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 1.0, 1.0,  // centroid = (1/3, 1/3, 1)
+      0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0,  // centroid = (0, 0, 1/3)
+  };
+  const int32_t hints[2] = {0, 0};
+  double c_lo[2], c_hi[2];
+  int32_t c_face[2], c_st[2];
+  PHX_CHECK(phx_mc_bvh_exact_triangle_distance_bounds(
+                &tri_view, 3, tri_v.data(), tri_f.data(), PHX_MC_EXACT_DIST_TRIANGLE_CENTROIDS, 2,
+                q_tris, hints, nullptr, 1, c_lo, c_hi, c_face, c_st) == PHX_MC_OK);
+  PHX_CHECK(c_st[0] == PHX_MC_OK && c_lo[0] == 1.0 && c_hi[0] == 1.0 && c_face[0] == 0);
+  PHX_CHECK(c_st[1] == PHX_MC_OK && c_face[1] == 0);
+  // Exact 1/3 lies strictly between c_lo[1] and c_hi[1] with 1 ULP bracket.
+  PHX_CHECK(3.0 * c_lo[1] <= 1.0 && 3.0 * c_hi[1] >= 1.0);
+  PHX_CHECK(c_lo[1] < c_hi[1]);
+  PHX_CHECK(std::nextafter(c_lo[1], std::numeric_limits<double>::infinity()) == c_hi[1]);
+
+  // Cutoff early-exit: cutoff_lower = {0.5, 0.5} -> query 1 (dist 1/3 <= 0.5) proves below cutoff
+  // with c_lo[1] == 0.0, while query 0 (dist 1.0 > 0.5) computes full exact [1.0, 1.0].
+  const double cutoffs[2] = {0.5, 0.5};
+  PHX_CHECK(phx_mc_bvh_exact_triangle_distance_bounds(
+                &tri_view, 3, tri_v.data(), tri_f.data(), PHX_MC_EXACT_DIST_TRIANGLE_CENTROIDS, 2,
+                q_tris, hints, cutoffs, 2, c_lo, c_hi, c_face, c_st) == PHX_MC_OK);
+  PHX_CHECK(c_st[0] == PHX_MC_OK && c_lo[0] == 1.0 && c_hi[0] == 1.0);
+  PHX_CHECK(c_st[1] == PHX_MC_OK && c_lo[1] == 0.0 && c_hi[1] <= 0.5);
+
+  // 3. Extreme exponent spread triggers per-item PHX_MC_RANGE_ERROR for wide-int overflow
+  //    while leaving adjacent normal items PHX_MC_OK.
+  const std::vector<double> wide_v = {
+      0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0,
+  };
+  const std::vector<int32_t> wide_f = {0, 1, 2};
+  const Tree wide_tree = build_tree(wide_v, wide_f, 3, 1);
+  const phx_mc_bvh_tree_view wide_view = wide_tree.view();
+  const double wide_q[6] = {
+      0.25,    0.25,     0.5,  // normal point -> PHX_MC_OK, exact dist 0.5
+      1.0e200, 1.0e-200, 0.5,  // exponent span > 1300 bits -> PHX_MC_RANGE_ERROR
+  };
+  double w_lo[2], w_hi[2];
+  int32_t w_face[2], w_st[2];
+  PHX_CHECK(phx_mc_bvh_exact_triangle_distance_bounds(
+                &wide_view, 3, wide_v.data(), wide_f.data(), PHX_MC_EXACT_DIST_POINTS, 2, wide_q,
+                nullptr, nullptr, 1, w_lo, w_hi, w_face, w_st) == PHX_MC_OK);
+  PHX_CHECK(w_st[0] == PHX_MC_OK && w_lo[0] == 0.5 && w_hi[0] == 0.5);
+  PHX_CHECK(w_st[1] == PHX_MC_RANGE_ERROR && std::isnan(w_lo[1]) && std::isnan(w_hi[1]));
+}
+
 }  // namespace
 
 int main() {
@@ -945,5 +1159,7 @@ int main() {
   test_tetrahedron_locate_refuses_malformed_input_without_writes();
   test_tetrahedron_locate_handles_empty_tree_item_banks();
   test_ray_queries();
+  test_nearest_points();
+  test_exact_triangle_distance_bounds();
   return phx::mc::test::finish("test_bvh_query");
 }

@@ -50,6 +50,7 @@ set(PHX_GEOM_BASE_SOURCES
   src/bvh_query.cpp
   src/bvh_query_capi.cpp
   src/core_capi.cpp
+  src/crc32c.cpp
   src/deterministic_float.cpp
   src/deterministic_float_capi.cpp
   src/deterministic_solve.cpp
@@ -59,6 +60,7 @@ set(PHX_GEOM_BASE_SOURCES
   src/exact_polynomial_integral.cpp
   src/exact_polynomial_kernels.cpp
   src/exact_polynomial_verdict.cpp
+  src/host_morton.cpp
   src/interval_basis_bounds.cpp
   src/interval_program.cpp
   src/interval_simplex_restrict.cpp
@@ -308,6 +310,13 @@ set(PHX_MESHCORE_HEADERS
   src/zero_set_tube.hpp
 )
 
+set(PHX_MC_WAVE2_BASE_TESTS)
+set(PHX_MC_WAVE2_CAD_TESTS)
+set(PHX_MC_WAVE2_MESH_TESTS)
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/phx_mc_wave2_geom.cmake" OPTIONAL)
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/phx_mc_wave2_mesh.cmake" OPTIONAL)
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/phx_mc_wave2_io.cmake" OPTIONAL)
+
 set(PHX_MC_SOURCES
   ${PHX_GEOM_BASE_SOURCES}
   ${PHX_CADCORE_SOURCES}
@@ -460,6 +469,10 @@ if(PHX_MC_BUILD_TESTS)
   phx_mc_add_test(test_box_tree OBJECTS phx_geom_base_objects)
   phx_mc_add_test(test_elementary OBJECTS phx_geom_base_objects)
   phx_mc_add_test(test_wide_integer OBJECTS phx_geom_base_objects)
+  phx_mc_add_test(test_host_morton OBJECTS phx_geom_base_objects)
+  phx_mc_add_test(test_crc32c OBJECTS phx_geom_base_objects)
+  phx_mc_add_test(test_polyhedral_locator OBJECTS phx_geom_base_objects)
+  phx_mc_add_test(test_sbr_keller OBJECTS phx_geom_base_objects)
 
   # Layer 1 (CAD) tests: linked strictly against phx_cadcore_objects +
   # phx_geom_base_objects (zero Meshing objects linked).
@@ -530,4 +543,14 @@ if(PHX_MC_BUILD_TESTS)
   phx_mc_add_test(test_cad_mesh)
   phx_mc_add_test(test_cad_curving)
   phx_mc_add_test(test_cad_volume)
+
+  foreach(test_name IN LISTS PHX_MC_WAVE2_BASE_TESTS)
+    phx_mc_add_test(${test_name} OBJECTS phx_geom_base_objects)
+  endforeach()
+  foreach(test_name IN LISTS PHX_MC_WAVE2_CAD_TESTS)
+    phx_mc_add_test(${test_name} OBJECTS phx_cadcore_objects phx_geom_base_objects)
+  endforeach()
+  foreach(test_name IN LISTS PHX_MC_WAVE2_MESH_TESTS)
+    phx_mc_add_test(${test_name})
+  endforeach()
 endif()

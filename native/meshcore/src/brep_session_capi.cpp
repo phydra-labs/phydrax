@@ -37,6 +37,7 @@ inline bool non_nan_interval(double lo, double hi) noexcept {
 
 struct phx_mc_brep_session {
   phx::mc::brep::BrepSession session;
+  std::vector<phx::mc::brep::FaceLineage> face_lineage;
 };
 
 struct phx_mc_brep_heal_report {
@@ -440,7 +441,35 @@ int32_t phx_mc_brep_session_boolean(const phx_mc_brep_session* a, const phx_mc_b
     }
     auto handle = std::make_unique<phx_mc_brep_session>();
     handle->session = std::move(res.session);
+    handle->face_lineage = std::move(res.face_lineage);
     *out_session = handle.release();
+    return PHX_MC_OK;
+  });
+}
+
+int32_t phx_mc_brep_session_boolean_lineage(const phx_mc_brep_session* session,
+                                            int64_t row_capacity,
+                                            phx_mc_brep_face_lineage_row* rows,
+                                            int64_t* out_count) {
+  return phx::mc::guarded([&]() -> int32_t {
+    if (out_count != nullptr) *out_count = 0;
+    if (session == nullptr || row_capacity < 0) return PHX_MC_INVALID_ARGUMENT;
+    const auto n = static_cast<int64_t>(session->face_lineage.size());
+    if (out_count != nullptr) *out_count = n;
+    if (row_capacity == 0 && rows == nullptr) {
+      if (out_count == nullptr) return PHX_MC_INVALID_ARGUMENT;
+      return PHX_MC_OK;
+    }
+    if (row_capacity < n) return PHX_MC_CAPACITY_EXCEEDED;
+    if (n > 0 && rows == nullptr) return PHX_MC_INVALID_ARGUMENT;
+    for (int64_t i = 0; i < n; ++i) {
+      const auto& fl = session->face_lineage[static_cast<std::size_t>(i)];
+      rows[i] = phx_mc_brep_face_lineage_row{
+          static_cast<int32_t>(i),
+          static_cast<int32_t>(fl.source_operand),
+          fl.source_face_id,
+      };
+    }
     return PHX_MC_OK;
   });
 }

@@ -9,8 +9,15 @@
 #include "capi_guard.hpp"
 #include "floating_point_mode.hpp"
 #include "overset.hpp"
+#include "phx_mesh_wave2.h"
 #include "phydrax_meshcore.h"
 #include "predicates.hpp"
+
+namespace phx::mc::overset {
+void assemble_2d(const phx_mc_overset_2d_parts& in, const phx_mc_overset_2d_result& out);
+void assemble_polyhedral(const phx_mc_overset_poly_parts& in,
+                         const phx_mc_overset_poly_result& out);
+}  // namespace phx::mc::overset
 
 namespace {
 
@@ -110,6 +117,140 @@ int32_t phx_mc_overset_assemble(const phx_mc_overset_parts* parts,
                                           result->candidate_parts,
                                           result->stats};
     phx::mc::overset::assemble(input, output);
+    return PHX_MC_OK;
+  });
+}
+
+int32_t phx_mc_overset_assemble_2d(const phx_mc_overset_2d_parts* parts,
+                                   const phx_mc_overset_2d_result* result) {
+  return phx::mc::guarded([&]() -> int32_t {
+    const phx::mc::GradualNearestScope mode;
+    if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
+    if (parts == nullptr || result == nullptr || parts->part_count < 1 ||
+        parts->fringe_layers < 1 || (parts->donor_priority != 0 && parts->donor_priority != 1) ||
+        result->stats == nullptr || parts->priorities == nullptr || parts->name_ranks == nullptr ||
+        !offsets_valid(parts->vertex_offsets, parts->part_count) ||
+        !offsets_valid(parts->cell_offsets, parts->part_count) ||
+        !offsets_valid(parts->edge_offsets, parts->part_count)) {
+      return PHX_MC_INVALID_ARGUMENT;
+    }
+    const int64_t vertices = parts->vertex_offsets[parts->part_count];
+    const int64_t cells = parts->cell_offsets[parts->part_count];
+    const int64_t edges = parts->edge_offsets[parts->part_count];
+    if ((vertices > 0 &&
+         (parts->vertices == nullptr || result->vertex_status == nullptr ||
+          result->fringe_layer == nullptr || result->wall_contact == nullptr ||
+          result->protected_conflict == nullptr || result->donor_status == nullptr ||
+          result->donor_cell == nullptr || result->donor_reference == nullptr ||
+          result->donor_residual == nullptr || result->donor_measure == nullptr ||
+          result->candidate_parts == nullptr)) ||
+        (cells > 0 && (parts->cells == nullptr || parts->cell_ids == nullptr ||
+                       parts->cell_excluded == nullptr || result->cell_status == nullptr ||
+                       result->ambiguous == nullptr)) ||
+        (edges > 0 && (parts->edges == nullptr || parts->edge_roles == nullptr)) ||
+        !phx::mc::addressable(vertices, 2, sizeof(double)) ||
+        !phx::mc::addressable(cells, 4, sizeof(int32_t)) ||
+        !phx::mc::addressable(edges, 2, sizeof(int32_t))) {
+      return PHX_MC_INVALID_ARGUMENT;
+    }
+    for (int64_t k = 0; k < 2 * vertices; ++k) {
+      if (!std::isfinite(parts->vertices[k])) return PHX_MC_NONFINITE_INPUT;
+      if (!phx::mc::coordinate_in_domain(parts->vertices[k])) return PHX_MC_RANGE_ERROR;
+    }
+    for (int64_t e = 0; e < edges; ++e) {
+      if (parts->edge_roles[e] > 2) return PHX_MC_INVALID_INPUT;
+    }
+    if (!rows_valid(parts->cells, parts->cell_offsets, parts->vertex_offsets, parts->part_count, 4,
+                    3)) {
+      return PHX_MC_INVALID_INPUT;
+    }
+    for (int32_t part = 0; part < parts->part_count; ++part) {
+      const int64_t lo = parts->vertex_offsets[part];
+      const int64_t hi = parts->vertex_offsets[part + 1];
+      for (int64_t e = parts->edge_offsets[part]; e < parts->edge_offsets[part + 1]; ++e) {
+        const int32_t a = parts->edges[2 * e + 0];
+        const int32_t b = parts->edges[2 * e + 1];
+        if (a < lo || a >= hi || b < lo || b >= hi) return PHX_MC_INVALID_INPUT;
+      }
+    }
+    phx::mc::overset::assemble_2d(*parts, *result);
+    return PHX_MC_OK;
+  });
+}
+
+int32_t phx_mc_overset_assemble_polyhedral(const phx_mc_overset_poly_parts* parts,
+                                           const phx_mc_overset_poly_result* result) {
+  return phx::mc::guarded([&]() -> int32_t {
+    const phx::mc::GradualNearestScope mode;
+    if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
+    if (parts == nullptr || result == nullptr || parts->part_count < 1 ||
+        parts->fringe_layers < 1 || (parts->donor_priority != 0 && parts->donor_priority != 1) ||
+        result->stats == nullptr || parts->priorities == nullptr || parts->name_ranks == nullptr ||
+        parts->total_face_count < 0 || !offsets_valid(parts->vertex_offsets, parts->part_count) ||
+        !offsets_valid(parts->cell_offsets, parts->part_count) ||
+        !offsets_valid(parts->ext_face_offsets, parts->part_count)) {
+      return PHX_MC_INVALID_ARGUMENT;
+    }
+    const int64_t vertices = parts->vertex_offsets[parts->part_count];
+    const int64_t cells = parts->cell_offsets[parts->part_count];
+    const int64_t ext_faces = parts->ext_face_offsets[parts->part_count];
+    if ((vertices > 0 &&
+         (parts->vertices == nullptr || result->vertex_status == nullptr ||
+          result->fringe_layer == nullptr || result->wall_contact == nullptr ||
+          result->protected_conflict == nullptr || result->donor_status == nullptr ||
+          result->donor_cell == nullptr || result->donor_reference == nullptr ||
+          result->donor_residual == nullptr || result->donor_measure == nullptr ||
+          result->candidate_parts == nullptr)) ||
+        (cells > 0 && (parts->cell_ids == nullptr || parts->cell_excluded == nullptr ||
+                       parts->cell_face_offsets == nullptr || parts->cell_faces == nullptr ||
+                       parts->cell_face_orient == nullptr || result->cell_status == nullptr ||
+                       result->ambiguous == nullptr)) ||
+        (parts->total_face_count > 0 &&
+         (parts->face_vertex_offsets == nullptr || parts->face_vertices == nullptr)) ||
+        (ext_faces > 0 &&
+         (parts->ext_face_indices == nullptr || parts->ext_face_roles == nullptr)) ||
+        !phx::mc::addressable(vertices, 3, sizeof(double))) {
+      return PHX_MC_INVALID_ARGUMENT;
+    }
+    for (int64_t k = 0; k < 3 * vertices; ++k) {
+      if (!std::isfinite(parts->vertices[k])) return PHX_MC_NONFINITE_INPUT;
+      if (!phx::mc::coordinate_in_domain(parts->vertices[k])) return PHX_MC_RANGE_ERROR;
+    }
+    if (parts->total_face_count > 0) {
+      if (parts->face_vertex_offsets[0] != 0) return PHX_MC_INVALID_ARGUMENT;
+      for (int64_t f = 0; f < parts->total_face_count; ++f) {
+        if (parts->face_vertex_offsets[f + 1] - parts->face_vertex_offsets[f] < 3) {
+          return PHX_MC_INVALID_INPUT;
+        }
+      }
+      const int64_t fv_total = parts->face_vertex_offsets[parts->total_face_count];
+      for (int64_t k = 0; k < fv_total; ++k) {
+        if (parts->face_vertices[k] < 0 || parts->face_vertices[k] >= vertices) {
+          return PHX_MC_INVALID_INPUT;
+        }
+      }
+    }
+    if (cells > 0) {
+      if (parts->cell_face_offsets[0] != 0) return PHX_MC_INVALID_ARGUMENT;
+      for (int64_t c = 0; c < cells; ++c) {
+        if (parts->cell_face_offsets[c + 1] < parts->cell_face_offsets[c]) {
+          return PHX_MC_INVALID_ARGUMENT;
+        }
+      }
+      const int64_t cf_total = parts->cell_face_offsets[cells];
+      for (int64_t k = 0; k < cf_total; ++k) {
+        if (parts->cell_faces[k] < 0 || parts->cell_faces[k] >= parts->total_face_count) {
+          return PHX_MC_INVALID_INPUT;
+        }
+      }
+    }
+    for (int64_t e = 0; e < ext_faces; ++e) {
+      if (parts->ext_face_indices[e] < 0 || parts->ext_face_indices[e] >= parts->total_face_count ||
+          parts->ext_face_roles[e] > 2) {
+        return PHX_MC_INVALID_INPUT;
+      }
+    }
+    phx::mc::overset::assemble_polyhedral(*parts, *result);
     return PHX_MC_OK;
   });
 }

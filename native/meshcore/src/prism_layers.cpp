@@ -59,6 +59,7 @@
 #include "floating_point_mode.hpp"
 #include "intersections.hpp"
 #include "parallel.hpp"
+#include "phx_mesh_wave2.h"
 #include "phydrax_meshcore.h"
 #include "predicates.hpp"
 
@@ -1179,6 +1180,758 @@ int32_t grow(const Input& in, const Output& out) {
   stats[6] = seconds(start);
   if (invalid != 0 || crossings > 0) return PHX_MC_UNRESOLVED;
   return PHX_MC_OK;
+}
+
+namespace {
+
+bool hex_corners_positive(const double* q[8]) noexcept {
+  // Eight corners of hexahedron (0..3 bottom CCW, 4..7 top CCW):
+  // corner k has edges along +u, +v, +w forming a right-handed triple.
+  static constexpr int kCornerTriples[8][4] = {
+      {0, 1, 3, 4}, {1, 2, 0, 5}, {2, 3, 1, 6}, {3, 0, 2, 7},
+      {4, 7, 5, 0}, {5, 4, 6, 1}, {6, 5, 7, 2}, {7, 6, 4, 3},
+  };
+  for (const auto& t : kCornerTriples) {
+    if (orient3d_filtered(q[t[0]], q[t[1]], q[t[2]], q[t[3]]) <= 0) return false;
+  }
+  return true;
+}
+
+bool prism_cell_exact_valid(const double* q[6]) noexcept {
+  for (int c = 0; c < 3; ++c) {
+    if (orient3d_filtered(q[0], q[1], q[2], q[3 + c]) <= 0) return false;
+    if (orient3d_filtered(q[3], q[4], q[5], q[c]) >= 0) return false;
+    if (mixed_control_sign(q, c) <= 0) return false;
+  }
+  return true;
+}
+
+}  // namespace
+
+int32_t certify_tri_collisions(int64_t point_count, const double* points, int64_t new_tri_count,
+                               int64_t total_tri_count, int64_t fixed_start,
+                               const int32_t* triangles, const uint8_t* warped_mask,
+                               const uint8_t* side_mask, int32_t parallelism, uint8_t* out_tri_bad,
+                               int64_t* out_hit_count) {
+  (void)point_count;
+  if (out_hit_count != nullptr) *out_hit_count = 0;
+  for (int64_t i = 0; i < new_tri_count; ++i)
+    out_tri_bad[i] = 0;
+  if (new_tri_count == 0 || total_tri_count <= 1) return PHX_MC_OK;
+
+  std::vector<double> bmin(static_cast<size_t>(3 * total_tri_count));
+  std::vector<double> bmax(static_cast<size_t>(3 * total_tri_count));
+  for (int64_t t = 0; t < total_tri_count; ++t) {
+    const double* p0 = points + 3 * static_cast<int64_t>(triangles[3 * t + 0]);
+    const double* p1 = points + 3 * static_cast<int64_t>(triangles[3 * t + 1]);
+    const double* p2 = points + 3 * static_cast<int64_t>(triangles[3 * t + 2]);
+    for (int a = 0; a < 3; ++a) {
+      bmin[static_cast<size_t>(3 * t + a)] = std::min({p0[a], p1[a], p2[a]});
+      bmax[static_cast<size_t>(3 * t + a)] = std::max({p0[a], p1[a], p2[a]});
+    }
+  }
+
+  brep::FlatBvh3D bvh;
+  const int32_t bvh_status = bvh.build(total_tri_count, bmin.data(), bmax.data());
+  if (bvh_status != PHX_MC_OK) return bvh_status;
+
+  const uint32_t workers = static_cast<uint32_t>(std::max<int32_t>(1, parallelism));
+  const std::size_t count = static_cast<std::size_t>(new_tri_count);
+  const std::size_t num_chunks = count / kCrossingChunk + (count % kCrossingChunk != 0);
+  std::vector<std::vector<int64_t>> chunk_bad(num_chunks);
+  std::vector<int64_t> chunk_hits(num_chunks, 0);
+
+  const int32_t status = parallel_for(
+      count, ParallelRequest{kCrossingChunk, workers},
+      [&](std::size_t begin, std::size_t end, ChunkContext& ctx) -> int32_t {
+        const GradualNearestScope fp_scope;
+        if (!fp_scope.established()) return PHX_MC_INTERNAL_ERROR;
+        auto& local_bad = chunk_bad[ctx.chunk_index];
+        int64_t local_hits = 0;
+        std::vector<int32_t> hits;
+        for (std::size_t idx = begin; idx < end; ++idx) {
+          const int64_t ta = static_cast<int64_t>(idx);
+          const double* qmin = bmin.data() + 3 * idx;
+          const double* qmax = bmax.data() + 3 * idx;
+          bvh.query_box(qmin, qmax, 0.0, hits);
+          const int32_t* fa = triangles + 3 * ta;
+          const int64_t ida[3] = {fa[0], fa[1], fa[2]};
+          const double* pa[3] = {points + 3 * ida[0], points + 3 * ida[1], points + 3 * ida[2]};
+          const bool is_warped = (warped_mask != nullptr && warped_mask[ta] != 0);
+          for (int32_t tb_i32 : hits) {
+            const int64_t tb = static_cast<int64_t>(tb_i32);
+            if (tb <= ta) continue;
+            if (is_warped && tb >= fixed_start) continue;
+            const int32_t* fb = triangles + 3 * tb;
+            const int64_t idb[3] = {fb[0], fb[1], fb[2]};
+            // Identical faces (all 3 vertices shared in any winding, e.g. shared
+            // internal cell faces or layer-0 base on the wall) are welded contacts.
+            const bool same_a = (ida[0] == idb[0] || ida[0] == idb[1] || ida[0] == idb[2]) &&
+                                (ida[1] == idb[0] || ida[1] == idb[1] || ida[1] == idb[2]) &&
+                                (ida[2] == idb[0] || ida[2] == idb[1] || ida[2] == idb[2]);
+            const bool same_b = (idb[0] == ida[0] || idb[0] == ida[1] || idb[0] == ida[2]) &&
+                                (idb[1] == ida[0] || idb[1] == ida[1] || idb[1] == ida[2]) &&
+                                (idb[2] == ida[0] || idb[2] == ida[1] || idb[2] == ida[2]);
+            if (same_a && same_b) continue;
+            const double* pb[3] = {points + 3 * idb[0], points + 3 * idb[1], points + 3 * idb[2]};
+            Contact contact{};
+            const int32_t res = intersect_triangles(pa, pb, ida, idb, contact);
+            const bool certain = (res == PHX_MC_OK);
+            bool hit = certain &&
+                       !(contact.kind == PHX_MC_DISJOINT || contact.kind == PHX_MC_SHARED_VERTEX ||
+                         contact.kind == PHX_MC_SHARED_EDGE);
+            if (hit && side_mask != nullptr && side_mask[tb] != 0) {
+              bool above = false;
+              bool below = false;
+              for (int c = 0; c < 3; ++c) {
+                const int s = orient3d_filtered(pb[0], pb[1], pb[2], pa[c]);
+                if (s > 0) above = true;
+                if (s < 0) below = true;
+              }
+              if (!(above && below)) hit = false;
+            }
+            if (hit || !certain) {
+              if (hit && certain) ++local_hits;
+              local_bad.push_back(ta);
+              if (tb < new_tri_count) local_bad.push_back(tb);
+            }
+          }
+        }
+        chunk_hits[ctx.chunk_index] = local_hits;
+        return PHX_MC_OK;
+      });
+  if (status != PHX_MC_OK) return status;
+
+  int64_t total_hits = 0;
+  for (std::size_t c = 0; c < num_chunks; ++c) {
+    total_hits += chunk_hits[c];
+    for (int64_t bad_tri : chunk_bad[c])
+      out_tri_bad[bad_tri] = 1;
+  }
+  if (out_hit_count != nullptr) *out_hit_count = total_hits;
+  return PHX_MC_OK;
+}
+
+int32_t grow_extended(const phx_mc_prism_layers_ext_request& req,
+                      phx_mc_prism_layers_ext_result& out) {
+  const Clock::time_point start = Clock::now();
+  const int64_t n = req.vertex_count;
+  const int64_t mf = req.face_count;
+  const int32_t layers = req.layer_count;
+  const double total_h = req.heights[layers - 1];
+  const double red_factor =
+      (req.reduction_factor > 0.0 && req.reduction_factor < 1.0) ? req.reduction_factor : kThinning;
+  const double feat_cos = std::cos(req.feature_angle_degrees * (3.14159265358979323846 / 180.0));
+
+  // 1. Face normals (Newell normal works for both triangles and quads) and grown mask.
+  std::vector<Vec> face_normal(static_cast<size_t>(mf), Vec{0.0, 0.0, 0.0});
+  std::vector<std::vector<int64_t>> vert_grown_faces(static_cast<size_t>(n));
+  std::vector<std::vector<int64_t>> vert_side_faces(static_cast<size_t>(n));
+  std::vector<std::vector<int32_t>> vert_neighbors(static_cast<size_t>(n));
+
+  for (int64_t f = 0; f < mf; ++f) {
+    const int arity = req.face_arity[f];
+    const int32_t* fv = req.faces + 4 * f;
+    Vec nrm{0.0, 0.0, 0.0};
+    for (int k = 0; k < arity; ++k) {
+      const double* pa = req.vertices + 3 * fv[k];
+      const double* pb = req.vertices + 3 * fv[(k + 1) % arity];
+      nrm[0] += (pa[1] - pb[1]) * (pa[2] + pb[2]);
+      nrm[1] += (pa[2] - pb[2]) * (pa[0] + pb[0]);
+      nrm[2] += (pa[0] - pb[0]) * (pa[1] + pb[1]);
+    }
+    const double l = norm(nrm);
+    if (!(l > 0.0) || !std::isfinite(l)) return PHX_MC_DEGENERATE_INPUT;
+    face_normal[static_cast<size_t>(f)] = mul(nrm, 1.0 / l);
+    for (int k = 0; k < arity; ++k) {
+      const int32_t v = fv[k];
+      const int32_t vn = fv[(k + 1) % arity];
+      if (req.face_grow[f]) {
+        vert_grown_faces[static_cast<size_t>(v)].push_back(f);
+        vert_neighbors[static_cast<size_t>(v)].push_back(vn);
+        vert_neighbors[static_cast<size_t>(vn)].push_back(v);
+      } else {
+        vert_side_faces[static_cast<size_t>(v)].push_back(f);
+      }
+    }
+  }
+  for (int64_t v = 0; v < n; ++v) {
+    auto& nb = vert_neighbors[static_cast<size_t>(v)];
+    std::sort(nb.begin(), nb.end());
+    nb.erase(std::unique(nb.begin(), nb.end()), nb.end());
+  }
+
+  // 2. Half-edge adjacency among grown faces for rim & feature ridge detection.
+  struct HalfEdgeKey {
+    uint64_t key;
+    int64_t face;
+  };
+  std::vector<HalfEdgeKey> he_keys;
+  he_keys.reserve(static_cast<size_t>(4 * mf));
+  for (int64_t f = 0; f < mf; ++f) {
+    if (!req.face_grow[f]) continue;
+    const int arity = req.face_arity[f];
+    const int32_t* fv = req.faces + 4 * f;
+    for (int k = 0; k < arity; ++k) {
+      const uint32_t a = static_cast<uint32_t>(fv[k]);
+      const uint32_t b = static_cast<uint32_t>(fv[(k + 1) % arity]);
+      if (a == b) return PHX_MC_INVALID_INPUT;
+      he_keys.push_back({(static_cast<uint64_t>(std::min(a, b)) << 32) | std::max(a, b), f});
+    }
+  }
+  std::sort(he_keys.begin(), he_keys.end(),
+            [](const HalfEdgeKey& a, const HalfEdgeKey& b) { return a.key < b.key; });
+
+  std::vector<uint8_t> vert_is_rim(static_cast<size_t>(n), 0);
+  std::vector<uint8_t> vert_is_ridge(static_cast<size_t>(n), 0);
+  std::vector<std::pair<int64_t, int64_t>> smooth_face_adj;
+  for (size_t i = 0; i < he_keys.size();) {
+    size_t j = i + 1;
+    while (j < he_keys.size() && he_keys[j].key == he_keys[i].key)
+      ++j;
+    const uint32_t u = static_cast<uint32_t>(he_keys[i].key >> 32);
+    const uint32_t v = static_cast<uint32_t>(he_keys[i].key & 0xFFFFFFFFu);
+    if (j - i == 1) {
+      vert_is_rim[u] = 1;
+      vert_is_rim[v] = 1;
+    } else if (j - i == 2) {
+      const int64_t f0 = he_keys[i].face;
+      const int64_t f1 = he_keys[i + 1].face;
+      const double c =
+          dot(face_normal[static_cast<size_t>(f0)], face_normal[static_cast<size_t>(f1)]);
+      if (c < feat_cos) {
+        vert_is_ridge[u] = 1;
+        vert_is_ridge[v] = 1;
+      } else {
+        smooth_face_adj.push_back({f0, f1});
+      }
+    } else {
+      return PHX_MC_INVALID_INPUT;
+    }
+    i = j;
+  }
+
+  // 3. Build columns: 1 per vertex in SMOOTH mode, or 1 per smooth face sector in SPLIT mode.
+  std::vector<int32_t> col_vertex;
+  std::vector<uint8_t> col_kind;
+  std::vector<Vec> col_dir;
+  // Map (face, local_corner) -> column index for extruded cell construction.
+  std::vector<int32_t> face_corner_col(static_cast<size_t>(4 * mf), -1);
+
+  if (req.corner_policy == PHX_MC_PRISM_CORNER_SPLIT) {
+    // Union-find on grown faces incident to each vertex connected across smooth edges.
+    std::vector<std::vector<int64_t>> smooth_nbr(static_cast<size_t>(mf));
+    for (const auto& [f0, f1] : smooth_face_adj) {
+      smooth_nbr[static_cast<size_t>(f0)].push_back(f1);
+      smooth_nbr[static_cast<size_t>(f1)].push_back(f0);
+    }
+    for (int64_t v = 0; v < n; ++v) {
+      const auto& vfaces = vert_grown_faces[static_cast<size_t>(v)];
+      if (vfaces.empty()) {
+        // Ungrown vertex keeps 1 placeholder column at zero displacement.
+        col_vertex.push_back(static_cast<int32_t>(v));
+        col_kind.push_back(3);
+        col_dir.push_back({0.0, 0.0, 0.0});
+        continue;
+      }
+      std::vector<uint8_t> seen(vfaces.size(), 0);
+      for (size_t s = 0; s < vfaces.size(); ++s) {
+        if (seen[s]) continue;
+        std::vector<int64_t> sector_faces;
+        std::deque<size_t> q;
+        seen[s] = 1;
+        q.push_back(s);
+        while (!q.empty()) {
+          const size_t cur = q.front();
+          q.pop_front();
+          const int64_t cf = vfaces[cur];
+          sector_faces.push_back(cf);
+          for (int64_t nf : smooth_nbr[static_cast<size_t>(cf)]) {
+            for (size_t t = 0; t < vfaces.size(); ++t) {
+              if (!seen[t] && vfaces[t] == nf) {
+                seen[t] = 1;
+                q.push_back(t);
+              }
+            }
+          }
+        }
+        const int32_t col_id = static_cast<int32_t>(col_vertex.size());
+        col_vertex.push_back(static_cast<int32_t>(v));
+        Vec sum{0.0, 0.0, 0.0};
+        for (int64_t cf : sector_faces) {
+          sum = add(sum, face_normal[static_cast<size_t>(cf)]);
+          const int arity = req.face_arity[cf];
+          const int32_t* fv = req.faces + 4 * cf;
+          for (int k = 0; k < arity; ++k) {
+            if (fv[k] == v) face_corner_col[static_cast<size_t>(4 * cf + k)] = col_id;
+          }
+        }
+        Vec d = unit(sum);
+        // Project onto side faces if rim vertex.
+        for (int64_t sf : vert_side_faces[static_cast<size_t>(v)]) {
+          d = tangential(d, face_normal[static_cast<size_t>(sf)]);
+        }
+        d = unit(d);
+        if (!(norm(d) > 0.0)) d = unit(sum);
+        col_dir.push_back(d);
+        uint8_t knd = 0;
+        if (vert_is_rim[static_cast<size_t>(v)]) {
+          knd = 3;
+        } else if (sector_faces.size() < vfaces.size()) {
+          knd = 1;
+        }
+        col_kind.push_back(knd);
+      }
+    }
+  } else {
+    // SMOOTH policy: one column per wall vertex.
+    col_vertex.resize(static_cast<size_t>(n));
+    col_kind.assign(static_cast<size_t>(n), 0);
+    col_dir.assign(static_cast<size_t>(n), Vec{0.0, 0.0, 0.0});
+    for (int64_t v = 0; v < n; ++v) {
+      col_vertex[static_cast<size_t>(v)] = static_cast<int32_t>(v);
+      const auto& vfaces = vert_grown_faces[static_cast<size_t>(v)];
+      if (vfaces.empty()) {
+        col_kind[static_cast<size_t>(v)] = 3;
+        continue;
+      }
+      if (req.column_directions != nullptr) {
+        col_dir[static_cast<size_t>(v)] =
+            unit(Vec{req.column_directions[3 * v + 0], req.column_directions[3 * v + 1],
+                     req.column_directions[3 * v + 2]});
+      } else {
+        Vec sum{0.0, 0.0, 0.0};
+        for (int64_t cf : vfaces)
+          sum = add(sum, face_normal[static_cast<size_t>(cf)]);
+        Vec d = unit(sum);
+        // Medial height stretch at sharp convex/concave ridges: solve w.n_i = 1
+        // approximately via visibility-scaled normal when incident normals span a cone.
+        double min_vis = 1.0;
+        for (int64_t cf : vfaces) {
+          min_vis = std::min(min_vis, dot(d, face_normal[static_cast<size_t>(cf)]));
+        }
+        for (int64_t sf : vert_side_faces[static_cast<size_t>(v)]) {
+          d = tangential(d, face_normal[static_cast<size_t>(sf)]);
+        }
+        d = unit(d);
+        if (!(norm(d) > 0.0)) d = unit(sum);
+        col_dir[static_cast<size_t>(v)] = d;
+        (void)min_vis;
+      }
+      if (vert_is_rim[static_cast<size_t>(v)]) {
+        col_kind[static_cast<size_t>(v)] = 3;
+      } else if (vert_is_ridge[static_cast<size_t>(v)]) {
+        col_kind[static_cast<size_t>(v)] = 1;
+      }
+    }
+    for (int64_t f = 0; f < mf; ++f) {
+      if (!req.face_grow[f]) continue;
+      const int arity = req.face_arity[f];
+      for (int k = 0; k < arity; ++k) {
+        face_corner_col[static_cast<size_t>(4 * f + k)] = req.faces[4 * f + k];
+      }
+    }
+  }
+
+  const int64_t num_cols = static_cast<int64_t>(col_vertex.size());
+  out.column_count = num_cols;
+  if (out.points == nullptr) return PHX_MC_OK;
+  if (num_cols > out.column_capacity) return PHX_MC_CAPACITY_EXCEEDED;
+
+  // Compute medial stretch factor per column so ridge columns maintain normal thickness.
+  std::vector<Vec> disp(static_cast<size_t>(num_cols));
+  for (int64_t c = 0; c < num_cols; ++c) {
+    const int32_t v = col_vertex[static_cast<size_t>(c)];
+    const Vec d = col_dir[static_cast<size_t>(c)];
+    double stretch = 1.0;
+    if (!vert_grown_faces[static_cast<size_t>(v)].empty() && norm(d) > 0.0) {
+      double min_dot = 1.0;
+      for (int64_t cf : vert_grown_faces[static_cast<size_t>(v)]) {
+        const double dn = dot(d, face_normal[static_cast<size_t>(cf)]);
+        if (dn > 0.25) min_dot = std::min(min_dot, dn);
+      }
+      stretch = std::min(1.0 / min_dot, 3.0);
+    }
+    disp[static_cast<size_t>(c)] = mul(d, total_h * stretch);
+  }
+
+  std::vector<double> scale(static_cast<size_t>(num_cols), 1.0);
+  std::vector<int32_t> active_layers(static_cast<size_t>(num_cols), layers);
+  for (int64_t c = 0; c < num_cols; ++c) {
+    if (vert_grown_faces[static_cast<size_t>(col_vertex[static_cast<size_t>(c)])].empty()) {
+      active_layers[static_cast<size_t>(c)] = 0;
+    }
+  }
+
+  auto sync_orbits = [&]() {
+    if (req.vertex_orbits == nullptr || num_cols != n) return;
+    std::vector<double> orb_scale(static_cast<size_t>(n), 1.0);
+    std::vector<int32_t> orb_layers(static_cast<size_t>(n), layers);
+    for (int64_t v = 0; v < n; ++v) {
+      const int32_t rep = req.vertex_orbits[v];
+      orb_scale[static_cast<size_t>(rep)] =
+          std::min(orb_scale[static_cast<size_t>(rep)], scale[static_cast<size_t>(v)]);
+      orb_layers[static_cast<size_t>(rep)] =
+          std::min(orb_layers[static_cast<size_t>(rep)], active_layers[static_cast<size_t>(v)]);
+    }
+    for (int64_t v = 0; v < n; ++v) {
+      const int32_t rep = req.vertex_orbits[v];
+      scale[static_cast<size_t>(v)] = orb_scale[static_cast<size_t>(rep)];
+      active_layers[static_cast<size_t>(v)] = orb_layers[static_cast<size_t>(rep)];
+    }
+  };
+
+  auto fill_points = [&]() {
+    for (int64_t c = 0; c < num_cols; ++c) {
+      const int32_t v = col_vertex[static_cast<size_t>(c)];
+      for (int a = 0; a < 3; ++a) {
+        out.points[3 * c + a] = req.vertices[3 * v + a];
+      }
+      const int32_t lim = active_layers[static_cast<size_t>(c)];
+      for (int32_t k = 1; k <= layers; ++k) {
+        const int32_t eff_k = std::min(k, lim);
+        const double frac =
+            eff_k > 0 ? (req.heights[eff_k - 1] / total_h) * scale[static_cast<size_t>(c)] : 0.0;
+        const int64_t row = static_cast<int64_t>(k) * num_cols + c;
+        for (int a = 0; a < 3; ++a) {
+          out.points[3 * row + a] =
+              req.vertices[3 * v + a] + frac * disp[static_cast<size_t>(c)][a];
+        }
+      }
+    }
+  };
+
+  // Prebuild fixed wall + obstacle triangles for collision checks.
+  const int64_t total_layer_pts = static_cast<int64_t>(layers + 1) * num_cols;
+  std::vector<double> combined_pts;
+  std::vector<int32_t> fixed_tris;
+  std::vector<uint8_t> fixed_is_side;
+  for (int64_t f = 0; f < mf; ++f) {
+    const int arity = req.face_arity[f];
+    const int32_t* fv = req.faces + 4 * f;
+    const uint8_t is_side = req.face_grow[f] ? uint8_t{0} : uint8_t{1};
+    // Map wall vertices to level-0 column indices (use first column matching vertex).
+    int32_t cidx[4] = {-1, -1, -1, -1};
+    for (int k = 0; k < arity; ++k) {
+      if (req.face_grow[f]) {
+        cidx[k] = face_corner_col[static_cast<size_t>(4 * f + k)];
+      } else {
+        cidx[k] = fv[k] < num_cols ? fv[k] : 0;
+      }
+    }
+    if (arity == 3) {
+      fixed_tris.insert(fixed_tris.end(), {cidx[0], cidx[1], cidx[2]});
+      fixed_is_side.push_back(is_side);
+    } else {
+      fixed_tris.insert(fixed_tris.end(), {cidx[0], cidx[1], cidx[2], cidx[0], cidx[2], cidx[3]});
+      fixed_is_side.push_back(is_side);
+      fixed_is_side.push_back(is_side);
+    }
+  }
+  const int32_t obs_pt_offset = static_cast<int32_t>(total_layer_pts);
+  for (int64_t t = 0; t < req.obstacle_tri_count; ++t) {
+    fixed_tris.push_back(obs_pt_offset + req.obstacle_triangles[3 * t + 0]);
+    fixed_tris.push_back(obs_pt_offset + req.obstacle_triangles[3 * t + 1]);
+    fixed_tris.push_back(obs_pt_offset + req.obstacle_triangles[3 * t + 2]);
+    fixed_is_side.push_back(0);
+  }
+
+  int64_t rounds = 0;
+  int64_t invalid_cells = 0;
+  int64_t crossings = 0;
+  int64_t detected = 0;
+  const int32_t workers = static_cast<int32_t>(resolve_parallelism());
+
+  while (true) {
+    sync_orbits();
+    fill_points();
+    invalid_cells = 0;
+    crossings = 0;
+    std::vector<uint8_t> bad_col(static_cast<size_t>(num_cols), 0);
+    std::vector<int32_t> col_fail_layer(static_cast<size_t>(num_cols), layers);
+
+    // 4a. Check exact validity of every active extruded prism or hexahedron.
+    for (int64_t f = 0; f < mf; ++f) {
+      if (!req.face_grow[f]) continue;
+      const int arity = req.face_arity[f];
+      int32_t cols[4];
+      int32_t min_lay = layers;
+      for (int k = 0; k < arity; ++k) {
+        cols[k] = face_corner_col[static_cast<size_t>(4 * f + k)];
+        min_lay = std::min(min_lay, active_layers[static_cast<size_t>(cols[k])]);
+      }
+      for (int32_t lay = 0; lay < min_lay; ++lay) {
+        bool ok = true;
+        if (arity == 3) {
+          const double* q[6];
+          for (int k = 0; k < 3; ++k) {
+            q[k] = out.points + 3 * (static_cast<int64_t>(lay) * num_cols + cols[k]);
+            q[3 + k] = out.points + 3 * (static_cast<int64_t>(lay + 1) * num_cols + cols[k]);
+          }
+          ok = prism_cell_exact_valid(q);
+        } else {
+          const double* q[8];
+          for (int k = 0; k < 4; ++k) {
+            q[k] = out.points + 3 * (static_cast<int64_t>(lay) * num_cols + cols[k]);
+            q[4 + k] = out.points + 3 * (static_cast<int64_t>(lay + 1) * num_cols + cols[k]);
+          }
+          ok = hex_corners_positive(q);
+        }
+        if (!ok) {
+          ++invalid_cells;
+          for (int k = 0; k < arity; ++k) {
+            bad_col[static_cast<size_t>(cols[k])] = 1;
+            col_fail_layer[static_cast<size_t>(cols[k])] =
+                std::min(col_fail_layer[static_cast<size_t>(cols[k])], lay);
+          }
+        }
+      }
+    }
+
+    // 4b. Exact BVH collision check of top cap triangles (and active layer side-wall
+    // triangles when obstacles are present) against themselves, wall, and obstacles.
+    if (req.prove) {
+      std::vector<int32_t> all_tris;
+      std::vector<int32_t> tri_owner_face;
+      std::vector<uint8_t> side_flags;
+      for (int64_t f = 0; f < mf; ++f) {
+        if (!req.face_grow[f]) continue;
+        const int arity = req.face_arity[f];
+        int32_t top_v[4];
+        bool has_height = false;
+        for (int k = 0; k < arity; ++k) {
+          const int32_t c = face_corner_col[static_cast<size_t>(4 * f + k)];
+          const int32_t lim = active_layers[static_cast<size_t>(c)];
+          if (lim > 0) has_height = true;
+          top_v[k] = static_cast<int32_t>(static_cast<int64_t>(lim) * num_cols + c);
+        }
+        if (!has_height) continue;
+        if (arity == 3) {
+          all_tris.insert(all_tris.end(), {top_v[0], top_v[1], top_v[2]});
+          tri_owner_face.push_back(static_cast<int32_t>(f));
+          side_flags.push_back(0);
+        } else {
+          all_tris.insert(all_tris.end(),
+                          {top_v[0], top_v[1], top_v[2], top_v[0], top_v[2], top_v[3]});
+          tri_owner_face.push_back(static_cast<int32_t>(f));
+          tri_owner_face.push_back(static_cast<int32_t>(f));
+          side_flags.push_back(0);
+          side_flags.push_back(0);
+        }
+      }
+      const int64_t top_tri_count = static_cast<int64_t>(tri_owner_face.size());
+      all_tris.insert(all_tris.end(), fixed_tris.begin(), fixed_tris.end());
+      side_flags.insert(side_flags.end(), fixed_is_side.begin(), fixed_is_side.end());
+      const int64_t total_tri_count = static_cast<int64_t>(all_tris.size() / 3);
+
+      const double* pt_ptr = out.points;
+      int64_t pt_cnt = total_layer_pts;
+      if (req.obstacle_vertex_count > 0) {
+        combined_pts.resize(static_cast<size_t>(3 * (total_layer_pts + req.obstacle_vertex_count)));
+        std::copy(out.points, out.points + 3 * total_layer_pts, combined_pts.begin());
+        std::copy(req.obstacle_vertices, req.obstacle_vertices + 3 * req.obstacle_vertex_count,
+                  combined_pts.begin() + 3 * total_layer_pts);
+        pt_ptr = combined_pts.data();
+        pt_cnt = total_layer_pts + req.obstacle_vertex_count;
+      }
+
+      std::vector<uint8_t> tri_bad(static_cast<size_t>(top_tri_count), 0);
+      int64_t hits = 0;
+      const int32_t c_status = certify_tri_collisions(
+          pt_cnt, pt_ptr, top_tri_count, total_tri_count, top_tri_count, all_tris.data(), nullptr,
+          side_flags.data(), workers, tri_bad.data(), &hits);
+      if (c_status != PHX_MC_OK) return c_status;
+      crossings = hits;
+      for (int64_t t = 0; t < top_tri_count; ++t) {
+        if (!tri_bad[static_cast<size_t>(t)]) continue;
+        const int64_t f = tri_owner_face[static_cast<size_t>(t)];
+        const int arity = req.face_arity[f];
+        for (int k = 0; k < arity; ++k) {
+          const int32_t c = face_corner_col[static_cast<size_t>(4 * f + k)];
+          bad_col[static_cast<size_t>(c)] = 1;
+          if (active_layers[static_cast<size_t>(c)] > 0) {
+            col_fail_layer[static_cast<size_t>(c)] = std::min(
+                col_fail_layer[static_cast<size_t>(c)], active_layers[static_cast<size_t>(c)] - 1);
+          }
+        }
+      }
+      // Dedicated per-layer side-wall vs obstacle triangle intersection test so thin obstacles
+      // crossed mid-layer are caught cleanly without false side-to-side self-hits.
+      if (req.obstacle_tri_count > 0) {
+        struct ObsBox {
+          Vec lo;
+          Vec hi;
+        };
+        std::vector<ObsBox> obs_boxes(static_cast<size_t>(req.obstacle_tri_count));
+        for (int64_t ot = 0; ot < req.obstacle_tri_count; ++ot) {
+          const int32_t* tri = req.obstacle_triangles + 3 * ot;
+          ObsBox b;
+          b.lo = b.hi =
+              Vec{req.obstacle_vertices[3 * tri[0] + 0], req.obstacle_vertices[3 * tri[0] + 1],
+                  req.obstacle_vertices[3 * tri[0] + 2]};
+          for (int k = 1; k < 3; ++k) {
+            const Vec p{req.obstacle_vertices[3 * tri[k] + 0],
+                        req.obstacle_vertices[3 * tri[k] + 1],
+                        req.obstacle_vertices[3 * tri[k] + 2]};
+            for (int a = 0; a < 3; ++a) {
+              b.lo[a] = std::min(b.lo[a], p[a]);
+              b.hi[a] = std::max(b.hi[a], p[a]);
+            }
+          }
+          obs_boxes[static_cast<size_t>(ot)] = b;
+        }
+        for (int64_t f = 0; f < mf; ++f) {
+          if (!req.face_grow[f]) continue;
+          const int arity = req.face_arity[f];
+          int32_t min_lim = layers;
+          for (int k = 0; k < arity; ++k) {
+            min_lim = std::min(min_lim, active_layers[static_cast<size_t>(
+                                            face_corner_col[static_cast<size_t>(4 * f + k)])]);
+          }
+          for (int32_t lay = 0; lay < min_lim; ++lay) {
+            bool face_hit = false;
+            for (int k = 0; k < arity && !face_hit; ++k) {
+              const int32_t c0 = face_corner_col[static_cast<size_t>(4 * f + k)];
+              const int32_t c1 = face_corner_col[static_cast<size_t>(4 * f + ((k + 1) % arity))];
+              const int64_t id_b0 = static_cast<int64_t>(lay) * num_cols + c0;
+              const int64_t id_b1 = static_cast<int64_t>(lay) * num_cols + c1;
+              const int64_t id_t0 = static_cast<int64_t>(lay + 1) * num_cols + c0;
+              const int64_t id_t1 = static_cast<int64_t>(lay + 1) * num_cols + c1;
+              const double* pb0 = out.points + 3 * id_b0;
+              const double* pb1 = out.points + 3 * id_b1;
+              const double* pt0 = out.points + 3 * id_t0;
+              const double* pt1 = out.points + 3 * id_t1;
+              ObsBox sb;
+              for (int a = 0; a < 3; ++a) {
+                sb.lo[a] = std::min({pb0[a], pb1[a], pt0[a], pt1[a]});
+                sb.hi[a] = std::max({pb0[a], pb1[a], pt0[a], pt1[a]});
+              }
+              const double* s1[3] = {pb0, pb1, pt1};
+              const int64_t s1_id[3] = {id_b0, id_b1, id_t1};
+              const double* s2[3] = {pb0, pt1, pt0};
+              const int64_t s2_id[3] = {id_b0, id_t1, id_t0};
+              for (int64_t ot = 0; ot < req.obstacle_tri_count; ++ot) {
+                const ObsBox& ob = obs_boxes[static_cast<size_t>(ot)];
+                if (sb.hi[0] < ob.lo[0] || sb.lo[0] > ob.hi[0] || sb.hi[1] < ob.lo[1] ||
+                    sb.lo[1] > ob.hi[1] || sb.hi[2] < ob.lo[2] || sb.lo[2] > ob.hi[2]) {
+                  continue;
+                }
+                const int32_t* tri = req.obstacle_triangles + 3 * ot;
+                const double* op[3] = {req.obstacle_vertices + 3 * tri[0],
+                                       req.obstacle_vertices + 3 * tri[1],
+                                       req.obstacle_vertices + 3 * tri[2]};
+                const int64_t oid[3] = {total_layer_pts + tri[0], total_layer_pts + tri[1],
+                                        total_layer_pts + tri[2]};
+                Contact c1{};
+                Contact c2{};
+                const int32_t r1 = intersect_triangles(s1, op, s1_id, oid, c1);
+                const int32_t r2 = intersect_triangles(s2, op, s2_id, oid, c2);
+                const bool hit1 = (r1 != PHX_MC_OK) || (c1.kind != PHX_MC_DISJOINT);
+                const bool hit2 = (r2 != PHX_MC_OK) || (c2.kind != PHX_MC_DISJOINT);
+                if (hit1 || hit2) {
+                  face_hit = true;
+                  ++crossings;
+                  break;
+                }
+              }
+            }
+            if (face_hit) {
+              for (int k = 0; k < arity; ++k) {
+                const int32_t c = face_corner_col[static_cast<size_t>(4 * f + k)];
+                bad_col[static_cast<size_t>(c)] = 1;
+                col_fail_layer[static_cast<size_t>(c)] =
+                    std::min(col_fail_layer[static_cast<size_t>(c)], lay);
+              }
+            }
+          }
+        }
+      }
+    }
+
+    detected += invalid_cells + crossings;
+    if (invalid_cells == 0 && crossings == 0) break;
+
+    if (req.collision_policy == PHX_MC_PRISM_COLLISION_FAIL) {
+      break;
+    }
+
+    bool changed = false;
+    if (req.collision_policy == PHX_MC_PRISM_COLLISION_REDUCE_THICKNESS) {
+      for (int64_t c = 0; c < num_cols; ++c) {
+        if (!bad_col[static_cast<size_t>(c)]) continue;
+        const double next_s =
+            std::max(scale[static_cast<size_t>(c)] * red_factor, req.minimum_scale);
+        if (next_s < scale[static_cast<size_t>(c)]) {
+          scale[static_cast<size_t>(c)] = next_s;
+          changed = true;
+        }
+      }
+      // Smooth scale across vertex neighbors.
+      for (int32_t iter = 0; iter < req.smoothing_iterations && num_cols == n; ++iter) {
+        std::vector<double> smoothed = scale;
+        for (int64_t v = 0; v < n; ++v) {
+          const auto& nb = vert_neighbors[static_cast<size_t>(v)];
+          if (nb.empty()) continue;
+          double mean = 0.0;
+          for (int32_t u : nb)
+            mean += scale[static_cast<size_t>(u)];
+          mean /= static_cast<double>(nb.size());
+          smoothed[static_cast<size_t>(v)] = std::min(scale[static_cast<size_t>(v)], mean);
+        }
+        scale.swap(smoothed);
+      }
+    } else if (req.collision_policy == PHX_MC_PRISM_COLLISION_TERMINATE_LOCALLY) {
+      for (int64_t c = 0; c < num_cols; ++c) {
+        if (!bad_col[static_cast<size_t>(c)]) continue;
+        const int32_t next_l = std::max<int32_t>(1, col_fail_layer[static_cast<size_t>(c)]);
+        if (next_l < active_layers[static_cast<size_t>(c)]) {
+          active_layers[static_cast<size_t>(c)] = next_l;
+          changed = true;
+        }
+      }
+      // 1-layer step grading across vertex neighbors.
+      if (num_cols == n) {
+        bool graded = true;
+        while (graded) {
+          graded = false;
+          for (int64_t v = 0; v < n; ++v) {
+            for (int32_t u : vert_neighbors[static_cast<size_t>(v)]) {
+              if (active_layers[static_cast<size_t>(v)] >
+                  active_layers[static_cast<size_t>(u)] + 1) {
+                active_layers[static_cast<size_t>(v)] = active_layers[static_cast<size_t>(u)] + 1;
+                graded = true;
+                changed = true;
+              }
+            }
+          }
+        }
+      }
+    }
+    if (!changed) break;
+    ++rounds;
+  }
+
+  // Write final metadata and stats.
+  double min_scale = 1.0;
+  for (int64_t c = 0; c < num_cols; ++c) {
+    out.column_vertex[c] = col_vertex[static_cast<size_t>(c)];
+    out.scale[c] = scale[static_cast<size_t>(c)];
+    out.active_layers[c] = active_layers[static_cast<size_t>(c)];
+    out.vertex_kind[c] = col_kind[static_cast<size_t>(c)];
+    for (int a = 0; a < 3; ++a)
+      out.displacement[3 * c + a] = disp[static_cast<size_t>(c)][a];
+    min_scale = std::min(min_scale, scale[static_cast<size_t>(c)]);
+  }
+  for (int i = 0; i < kStatCount; ++i)
+    out.stats[i] = 0.0;
+  out.stats[6] = seconds(start);
+  out.stats[12] = min_scale;
+  out.stats[13] = static_cast<double>(rounds);
+  out.stats[14] = static_cast<double>(invalid_cells);
+  out.stats[15] = static_cast<double>(crossings);
+  out.stats[16] = (req.prove && invalid_cells == 0 && crossings == 0) ? 1.0 : 0.0;
+  out.stats[20] = static_cast<double>(detected);
+  return (invalid_cells != 0 || crossings != 0) ? PHX_MC_UNRESOLVED : PHX_MC_OK;
 }
 
 }  // namespace phx::mc::prism_layers

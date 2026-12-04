@@ -269,4 +269,29 @@ struct StepPackedTopology {
 bool extract_packed_topology(const StepDocument& doc, StepPackedTopology& out,
                              StepParseError* error = nullptr);
 
+struct StepBulkPoints {
+  std::vector<int64_t> entity_ids;
+  std::vector<double> coords;  // 3 * count
+  std::vector<uint8_t> dims;   // 2 or 3 per point
+};
+
+// Bulk-extract Cartesian 2D/3D coordinates for CARTESIAN_POINT, DIRECTION,
+// CARTESIAN_POINT_LIST_3D, or COORDINATES_LIST without AST object hydration.
+// Returns PHX_MC_OK, PHX_MC_INVALID_ARGUMENT (unknown type), or PHX_MC_INVALID_INPUT.
+int32_t extract_step_cartesian_points(const StepDocument& doc, std::string_view entity_type_name,
+                                      StepBulkPoints& out);
+
+struct StepBulkIntLists {
+  std::vector<int64_t> entity_ids;
+  std::vector<int64_t> entity_offsets;  // size = entity_ids.size() + 1
+  std::vector<int64_t> list_offsets;    // size = list_count + 1
+  std::vector<int64_t> values;
+};
+
+// Bulk-extract 1D or 2D integer (value_mode == 0) or #ref (value_mode == 1)
+// lists from argument `arg_index` of every STEP entity part matching
+// `entity_type_name` (simple or complex).
+int32_t extract_step_entity_int_lists(const StepDocument& doc, std::string_view entity_type_name,
+                                      int32_t arg_index, int32_t value_mode, StepBulkIntLists& out);
+
 }  // namespace phx::mc::codec
