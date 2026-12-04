@@ -44,6 +44,7 @@ from ._cvxpy import (
     restore_cvxpy_solution,
 )
 from ._exponential_cone import ExponentialCone
+from ._highs import HiGHSMixedInteger
 from ._lifecycle import (
     bind_convex_numeric,
     CanonicalProgram,
@@ -102,6 +103,7 @@ from ._policy import (
     ConvexSolvePolicy,
     ConvexTermination,
     DensePrimalDualQP,
+    HiGHSConvex,
     MPAXr2HPDHG,
     MPAXraPDHG,
     NativeConicNewtonRoute,
@@ -164,6 +166,8 @@ __all__ = [
     "ConvexWarmStart",
     "DensePrimalDualQP",
     "ExponentialCone",
+    "HiGHSConvex",
+    "HiGHSMixedInteger",
     "MixedIntegerCandidate",
     "MixedIntegerCandidateAudit",
     "MixedIntegerCertificate",

@@ -11,6 +11,7 @@ import numpy.typing as npt
 from jax import Array
 from jax.typing import ArrayLike
 
+from .._compute._sparse import sparse_augmented_kkt_pattern, sparse_cpu_available
 from .._fingerprint import canonical_fingerprint
 from .._strict import StrictModule
 from ..linalg import OperatorProperties
@@ -97,86 +98,116 @@ def plan_sparse_augmented_kkt(
     h_cols = np.asarray(hessian_pattern.cols, dtype=np.int32)
     j_rows = np.asarray(program.jacobian_plan.pattern.rows, dtype=np.int32)
     j_cols = np.asarray(program.jacobian_plan.pattern.cols, dtype=np.int32)
-    entries: set[tuple[int, int]] = set(
-        zip(h_rows.tolist(), h_cols.tolist(), strict=True)
-    )
-    entries.update((index, index) for index in range(n))
-    entries.update((slack_offset + index, slack_offset + index) for index in range(nd))
-    entries.update(
-        (equality_offset + index, equality_offset + index) for index in range(nc)
-    )
-    entries.update(
-        (general_offset + index, general_offset + index) for index in range(nd)
-    )
-
-    equality_routes = []
-    general_routes = []
-    for source_position, (constraint, variable) in enumerate(
-        zip(j_rows.tolist(), j_cols.tolist(), strict=True)
-    ):
-        if constraint in equality_lookup:
-            row = equality_offset + equality_lookup[constraint]
-            entries.add((row, x_offset + variable))
-            entries.add((x_offset + variable, row))
-            equality_routes.append((source_position, row, x_offset + variable))
-        if constraint in general_lookup:
-            row = general_offset + general_lookup[constraint]
-            entries.add((row, x_offset + variable))
-            entries.add((x_offset + variable, row))
-            general_routes.append((source_position, row, x_offset + variable))
-    for index in range(nd):
-        slack = slack_offset + index
-        constraint = general_offset + index
-        entries.add((slack, constraint))
-        entries.add((constraint, slack))
-
-    _, lookup, rows, columns = _position_map(entries)
-    hessian_positions = np.asarray(
-        [
-            lookup[(int(row), int(column))]
-            for row, column in zip(h_rows, h_cols, strict=True)
-        ],
-        dtype=np.int32,
-    )
     hessian_sources = np.arange(h_rows.size, dtype=np.int32)
-
-    equality_positions = []
-    equality_sources = []
-    for source_position, row, column in equality_routes:
-        equality_positions.extend((lookup[(row, column)], lookup[(column, row)]))
-        equality_sources.extend((source_position, source_position))
-    general_positions = []
-    general_sources = []
-    for source_position, row, column in general_routes:
-        general_positions.extend((lookup[(row, column)], lookup[(column, row)]))
-        general_sources.extend((source_position, source_position))
-
-    primal_diagonal = np.asarray(
-        [lookup[(index, index)] for index in range(n)],
-        dtype=np.int32,
-    )
-    slack_diagonal = np.asarray(
-        [lookup[(slack_offset + index, slack_offset + index)] for index in range(nd)],
-        dtype=np.int32,
-    )
-    equality_dual_diagonal = np.asarray(
-        [
-            lookup[(equality_offset + index, equality_offset + index)]
-            for index in range(nc)
-        ],
-        dtype=np.int32,
-    )
-    general_dual_diagonal = np.asarray(
-        [lookup[(general_offset + index, general_offset + index)] for index in range(nd)],
-        dtype=np.int32,
-    )
-    slack_constraint_positions = []
-    for index in range(nd):
-        slack = slack_offset + index
-        constraint = general_offset + index
-        slack_constraint_positions.extend(
-            (lookup[(slack, constraint)], lookup[(constraint, slack)])
+    if sparse_cpu_available():
+        native = sparse_augmented_kkt_pattern(
+            n,
+            equality_indices,
+            general_indices,
+            h_rows,
+            h_cols,
+            j_rows,
+            j_cols,
         )
+        rows = native.entry_rows
+        columns = native.entry_columns
+        hessian_positions = native.hessian_positions
+        equality_positions: np.ndarray | list[int] = native.equality_jacobian_positions
+        equality_sources: np.ndarray | list[int] = native.equality_jacobian_sources
+        general_positions: np.ndarray | list[int] = native.general_jacobian_positions
+        general_sources: np.ndarray | list[int] = native.general_jacobian_sources
+        primal_diagonal = native.primal_diagonal_positions
+        slack_diagonal = native.slack_diagonal_positions
+        equality_dual_diagonal = native.equality_dual_diag_positions
+        general_dual_diagonal = native.general_dual_diag_positions
+        slack_constraint_positions: np.ndarray | list[int] = (
+            native.slack_constraint_positions
+        )
+    else:
+        entries: set[tuple[int, int]] = set(
+            zip(h_rows.tolist(), h_cols.tolist(), strict=True)
+        )
+        entries.update((index, index) for index in range(n))
+        entries.update(
+            (slack_offset + index, slack_offset + index) for index in range(nd)
+        )
+        entries.update(
+            (equality_offset + index, equality_offset + index) for index in range(nc)
+        )
+        entries.update(
+            (general_offset + index, general_offset + index) for index in range(nd)
+        )
+
+        equality_routes = []
+        general_routes = []
+        for source_position, (constraint, variable) in enumerate(
+            zip(j_rows.tolist(), j_cols.tolist(), strict=True)
+        ):
+            if constraint in equality_lookup:
+                row = equality_offset + equality_lookup[constraint]
+                entries.add((row, x_offset + variable))
+                entries.add((x_offset + variable, row))
+                equality_routes.append((source_position, row, x_offset + variable))
+            if constraint in general_lookup:
+                row = general_offset + general_lookup[constraint]
+                entries.add((row, x_offset + variable))
+                entries.add((x_offset + variable, row))
+                general_routes.append((source_position, row, x_offset + variable))
+        for index in range(nd):
+            slack = slack_offset + index
+            constraint = general_offset + index
+            entries.add((slack, constraint))
+            entries.add((constraint, slack))
+
+        _, lookup, rows, columns = _position_map(entries)
+        hessian_positions = np.asarray(
+            [
+                lookup[(int(row), int(column))]
+                for row, column in zip(h_rows, h_cols, strict=True)
+            ],
+            dtype=np.int32,
+        )
+
+        equality_positions = []
+        equality_sources = []
+        for source_position, row, column in equality_routes:
+            equality_positions.extend((lookup[(row, column)], lookup[(column, row)]))
+            equality_sources.extend((source_position, source_position))
+        general_positions = []
+        general_sources = []
+        for source_position, row, column in general_routes:
+            general_positions.extend((lookup[(row, column)], lookup[(column, row)]))
+            general_sources.extend((source_position, source_position))
+
+        primal_diagonal = np.asarray(
+            [lookup[(index, index)] for index in range(n)],
+            dtype=np.int32,
+        )
+        slack_diagonal = np.asarray(
+            [lookup[(slack_offset + index, slack_offset + index)] for index in range(nd)],
+            dtype=np.int32,
+        )
+        equality_dual_diagonal = np.asarray(
+            [
+                lookup[(equality_offset + index, equality_offset + index)]
+                for index in range(nc)
+            ],
+            dtype=np.int32,
+        )
+        general_dual_diagonal = np.asarray(
+            [
+                lookup[(general_offset + index, general_offset + index)]
+                for index in range(nd)
+            ],
+            dtype=np.int32,
+        )
+        slack_constraint_positions = []
+        for index in range(nd):
+            slack = slack_offset + index
+            constraint = general_offset + index
+            slack_constraint_positions.extend(
+                (lookup[(slack, constraint)], lookup[(constraint, slack)])
+            )
 
     relation = EdgeRelation(
         jnp.asarray(columns),

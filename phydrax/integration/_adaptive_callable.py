@@ -681,7 +681,11 @@ def adaptive_triangle_callable(
         first = vertices[1] - origin
         second = vertices[2] - origin
         reference = precision_.accumulation(rule_data.points)
-        physical = origin + reference[:, :1] * first + reference[:, 1:2] * second
+        physical = (
+            origin[None, :]
+            + reference[:, :1] * first[None, :]
+            + reference[:, 1:2] * second[None, :]
+        )
         values = evaluate_points(physical)
         weights = precision_.accumulation(
             physical_jacobian(vertices) * precision_.accumulation(rule_data.weights)

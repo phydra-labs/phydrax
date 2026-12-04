@@ -17,6 +17,7 @@ from jax import Array
 from jax.typing import ArrayLike
 
 from .._assignment_core import hungarian_assignment_one
+from .._compute._csr import csr_compute_available, dae_matching_and_scc
 from .._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from .._identity import callable_payload
 from .._strict import StrictModule
@@ -819,39 +820,115 @@ def _strong_components(
     graph: Mapping[str, tuple[str, ...]], /
 ) -> tuple[tuple[str, ...], ...]:
     index = 0
-    stack: list[str] = []
+    tarjan_stack: list[str] = []
     indices: dict[str, int] = {}
     lows: dict[str, int] = {}
     on_stack: set[str] = set()
     output: list[tuple[str, ...]] = []
 
-    def visit(node: str) -> None:
-        nonlocal index
-        indices[node] = index
-        lows[node] = index
+    for start in sorted(graph):
+        if start in indices:
+            continue
+        indices[start] = index
+        lows[start] = index
         index += 1
-        stack.append(node)
-        on_stack.add(node)
-        for target in graph.get(node, ()):
-            if target not in indices:
-                visit(target)
-                lows[node] = min(lows[node], lows[target])
-            elif target in on_stack:
-                lows[node] = min(lows[node], indices[target])
-        if lows[node] == indices[node]:
-            component = []
-            while True:
-                target = stack.pop()
-                on_stack.remove(target)
-                component.append(target)
-                if target == node:
-                    break
-            output.append(tuple(sorted(component)))
-
-    for node in sorted(graph):
-        if node not in indices:
-            visit(node)
+        tarjan_stack.append(start)
+        on_stack.add(start)
+        call_stack: list[tuple[str, tuple[str, ...], int]] = [
+            (start, graph.get(start, ()), 0)
+        ]
+        while call_stack:
+            node, neighbors, edge_idx = call_stack[-1]
+            if edge_idx < len(neighbors):
+                call_stack[-1] = (node, neighbors, edge_idx + 1)
+                target = neighbors[edge_idx]
+                if target not in indices:
+                    indices[target] = index
+                    lows[target] = index
+                    index += 1
+                    tarjan_stack.append(target)
+                    on_stack.add(target)
+                    call_stack.append((target, graph.get(target, ()), 0))
+                elif target in on_stack:
+                    lows[node] = min(lows[node], indices[target])
+            else:
+                call_stack.pop()
+                if call_stack:
+                    parent = call_stack[-1][0]
+                    lows[parent] = min(lows[parent], lows[node])
+                if lows[node] == indices[node]:
+                    component: list[str] = []
+                    while True:
+                        member = tarjan_stack.pop()
+                        on_stack.remove(member)
+                        component.append(member)
+                        if member == node:
+                            break
+                    output.append(tuple(sorted(component)))
     return tuple(sorted(output, key=lambda values: values[0]))
+
+
+def _native_dae_matching_and_scc(
+    equations: tuple[_AssembledEquation, ...],
+    variables: tuple[DAEVariableBlock, ...],
+    /,
+) -> tuple[
+    dict[str, str],
+    tuple[str, ...],
+    tuple[str, ...],
+    tuple[tuple[str, ...], ...],
+]:
+    eq_sorted = sorted(equations, key=lambda item: item.name)
+    var_sorted = sorted(variables, key=lambda item: item.name)
+    var_index = {value.name: idx for idx, value in enumerate(var_sorted)}
+    max_orders = np.asarray(
+        [value.maximum_derivative_order for value in var_sorted], dtype=np.int32
+    )
+    eq_offsets = np.empty((len(eq_sorted) + 1,), dtype=np.int64)
+    eq_offsets[0] = 0
+    flat_vars: list[int] = []
+    flat_orders: list[int] = []
+    for idx, equation in enumerate(eq_sorted):
+        for edge in equation.incidence:
+            flat_vars.append(var_index[edge.variable_name])
+            flat_orders.append(edge.derivative_order)
+        eq_offsets[idx + 1] = len(flat_vars)
+
+    result = dae_matching_and_scc(
+        len(eq_sorted),
+        len(var_sorted),
+        max_orders,
+        eq_offsets,
+        np.asarray(flat_vars, dtype=np.int32),
+        np.asarray(flat_orders, dtype=np.int32),
+    )
+    eq_to_var_list = result.eq_to_var.tolist()
+    var_to_eq_list = result.var_to_eq.tolist()
+    matching = {
+        eq_sorted[eq_idx].name: var_sorted[var_idx].name
+        for eq_idx, var_idx in enumerate(eq_to_var_list)
+        if var_idx >= 0
+    }
+    unmatched_equations = tuple(
+        eq_sorted[eq_idx].name
+        for eq_idx, var_idx in enumerate(eq_to_var_list)
+        if var_idx < 0
+    )
+    unmatched_variables = tuple(
+        var_sorted[var_idx].name
+        for var_idx, eq_idx in enumerate(var_to_eq_list)
+        if eq_idx < 0
+    )
+    scc_verts = result.scc_vertices.tolist()
+    scc_offs = result.scc_offsets.tolist()
+    components = tuple(
+        tuple(
+            var_sorted[var_idx].name
+            for var_idx in scc_verts[scc_offs[i] : scc_offs[i + 1]]
+        )
+        for i in range(len(scc_offs) - 1)
+    )
+    return matching, unmatched_equations, unmatched_variables, components
 
 
 def analyze_dae_structure(
@@ -865,9 +942,15 @@ def analyze_dae_structure(
     assembly = _assemble(source)
     variable_names = tuple(value.name for value in assembly.variables)
     variable_by_name = {value.name: value for value in assembly.variables}
-    matching, unmatched_equations, unmatched_variables = (
-        _minimum_differentiation_matching(assembly.equations, assembly.variables)
-    )
+    native_components: tuple[tuple[str, ...], ...] | None = None
+    if csr_compute_available():
+        matching, unmatched_equations, unmatched_variables, native_components = (
+            _native_dae_matching_and_scc(assembly.equations, assembly.variables)
+        )
+    else:
+        matching, unmatched_equations, unmatched_variables = (
+            _minimum_differentiation_matching(assembly.equations, assembly.variables)
+        )
     equation_by_name = {value.name: value for value in assembly.equations}
     differentiations = []
     augmented = []
@@ -895,16 +978,19 @@ def analyze_dae_structure(
                 <= variable_by_name[edge.variable_name].maximum_derivative_order
             )
         )
-    graph: dict[str, list[str]] = {name: [] for name in variable_names}
-    for equation_name, matched in matching.items():
-        graph[matched].extend(
-            edge.variable_name
-            for edge in equation_by_name[equation_name].incidence
-            if edge.variable_name != matched
+    if native_components is not None:
+        components = native_components
+    else:
+        graph: dict[str, list[str]] = {name: [] for name in variable_names}
+        for equation_name, matched in matching.items():
+            graph[matched].extend(
+                edge.variable_name
+                for edge in equation_by_name[equation_name].incidence
+                if edge.variable_name != matched
+            )
+        components = _strong_components(
+            {name: tuple(sorted(set(targets))) for name, targets in graph.items()}
         )
-    components = _strong_components(
-        {name: tuple(sorted(set(targets))) for name, targets in graph.items()}
-    )
     block_order = tuple(name for component in components for name in component)
     if policy.tearing == "declared":
         unknown = set(policy.declared_tears) - set(variable_names)

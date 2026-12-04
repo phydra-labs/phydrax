@@ -37,6 +37,7 @@ import numpy as np
 from jax import Array
 from jax.typing import ArrayLike, DTypeLike
 
+from ..._compute import _crystal as _native_crystal
 from ..._strict import StrictModule
 from ..._trainable import NonTrainableState
 from ...algebraic._exact_integer import (
@@ -565,6 +566,28 @@ def niggli_reduce(
     )
     if not bool(jax.device_get(evidence.successful)):
         raise ValueError("Niggli reduction requires a positive-definite cell metric.")
+    if _native_crystal.crystal_compute_available():
+        native = _native_crystal.niggli_reduce(
+            cell,
+            relative_tolerance=relative_tolerance,
+            maximum_iterations=maximum_iterations,
+        )
+        native_status: NiggliStatus = "reduced" if native.reduced else "iteration-limit"
+        return NiggliReduction(
+            parse(
+                native.transform,
+                HostInt64[Literal[3], Literal[3]],
+                "transformation",
+            ),
+            native.vectors,
+            native.metric,
+            native.iterations,
+            maximum_iterations,
+            native.eps,
+            native.det,
+            native.conditions_satisfied,
+            native_status,
+        )
     volume_squared = float(jax.device_get(determinant_small_linear(_SMALL3, metric)))
     eps = relative_tolerance * volume_squared ** (1.0 / 3.0)
     transformation = np.eye(3, dtype=np.int64)
@@ -624,6 +647,17 @@ def enumerate_sublattice_transforms(
     if count > maximum_count:
         raise ValueError(
             f"Index {index} has {count} sublattices, exceeding maximum_count={maximum_count}."
+        )
+    if _native_crystal.crystal_compute_available():
+        native_transforms, native_count = _native_crystal.enumerate_sublattices(
+            index, maximum_count=maximum_count
+        )
+        if native_transforms is None or native_count != count:
+            raise RuntimeError("Sublattice enumeration disagrees with its exact count.")
+        return parse(
+            native_transforms,
+            HostInt64[SublatticeDim, Literal[3], Literal[3]],
+            "sublattice transforms",
         )
     transforms = np.empty((count, 3, 3), dtype=np.int64)
     position = 0

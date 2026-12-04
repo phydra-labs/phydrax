@@ -14,6 +14,12 @@ from jax.typing import ArrayLike
 from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import dijkstra
 
+from .._compute._csr import (
+    csr_compute_available,
+    shortest_path_field as _native_shortest_path_field,
+    SHORTEST_PATH_FIELD_CPU_FFI_TARGET,
+)
+from .._compute._runtime import register_cpu_ffi_targets
 from .._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from .._strict import StrictModule
 from .._trainable import NonTrainableState
@@ -70,7 +76,26 @@ def _host_dijkstra(
     *,
     vertices: int,
 ) -> tuple[np.ndarray, ...]:
-    """Visible provider boundary: SciPy distances and minimum-hop tight forest."""
+    """Visible provider boundary: native CSR or SciPy distances and minimum-hop tight forest."""
+    if csr_compute_available():
+        native = _native_shortest_path_field(
+            vertices,
+            costs,
+            sources,
+            offsets,
+            source,
+            target,
+            valid,
+        )
+        return (
+            native.distance,
+            native.predecessor,
+            native.hops,
+            native.order,
+            native.root,
+            np.asarray(native.sweeps, np.int32),
+            np.asarray(native.work, np.int64),
+        )
     source = source[valid]
     target = target[valid]
     edge_ids = np.flatnonzero(valid)
@@ -410,6 +435,25 @@ def _raw_field(
                     jax.ShapeDtypeStruct((), jnp.int32),
                     jax.ShapeDtypeStruct((), jnp.int64),
                 )
+                if (
+                    csr_compute_available()
+                    and jax.default_backend() == "cpu"
+                    and SHORTEST_PATH_FIELD_CPU_FFI_TARGET in register_cpu_ffi_targets()
+                ):
+                    return tuple(
+                        jax.ffi.ffi_call(
+                            SHORTEST_PATH_FIELD_CPU_FFI_TARGET,
+                            signature,
+                            vmap_method="sequential",
+                        )(
+                            costs,
+                            sources,
+                            offsets,
+                            plan.relation.source_indices,
+                            plan.relation.target_indices,
+                            plan.relation.valid,
+                        )
+                    )
                 return jax.pure_callback(
                     partial(_host_dijkstra, vertices=n),
                     signature,

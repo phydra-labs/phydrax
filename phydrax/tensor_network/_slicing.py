@@ -11,9 +11,14 @@ from numbers import Integral
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jax import Array
 from jax.core import Tracer
 
+from .._compute._contraction import (
+    contraction_compute_available,
+    tn_auto_slice,
+)
 from .._fingerprint import canonical_fingerprint
 from .._precision import precision_itemsize
 from .._strict import StrictModule
@@ -259,6 +264,169 @@ def checkpoint_slice_ranges(
         SliceRange(start, min(start + size, count), count)
         for start in range(0, count, size)
     )
+
+
+def _linear_to_binary_ssa(
+    path: Sequence[Sequence[int]],
+    num_inputs: int,
+    /,
+) -> tuple[list[int], list[int]]:
+    live = list(range(num_inputs))
+    next_id = num_inputs
+    ssa_left: list[int] = []
+    ssa_right: list[int] = []
+    for step in path:
+        if len(step) != 2:
+            raise ValueError("Automatic leg slicing requires a binary contraction path.")
+        first, second = sorted(int(pos) for pos in step)
+        id_b = live.pop(second)
+        id_a = live.pop(first)
+        ssa_left.append(min(id_a, id_b))
+        ssa_right.append(max(id_a, id_b))
+        live.append(next_id)
+        next_id += 1
+    return ssa_left, ssa_right
+
+
+def _suggest_slice_labels_python(
+    plan: ContractionPlan,
+    target_intermediate_elements: int,
+    maximum_slices: int,
+    maximum_labels: int,
+    /,
+) -> tuple[str, ...]:
+    structure = plan.structure
+    outputs = frozenset(structure.outputs)
+    dimensions = dict(zip(structure.labels, structure.dimensions, strict=True))
+    step_outputs = tuple(frozenset(step.output_labels) for step in plan.schedule.steps)
+    step_unions = tuple(
+        frozenset(step.output_labels) | frozenset(step.contracted_labels)
+        for step in plan.schedule.steps
+    )
+    step_removed = tuple(bool(step.contracted_labels) for step in plan.schedule.steps)
+    in_intermediate = frozenset[str]().union(*step_outputs)
+    eligible = tuple(
+        label
+        for label in structure.labels
+        if label not in outputs and dimensions[label] > 1 and label in in_intermediate
+    )
+
+    def evaluate(sliced_set: frozenset[str]) -> tuple[int, float, int]:
+        max_elems = 1
+        flops = 0.0
+        over = 0
+        for out_set, union_set, removed in zip(
+            step_outputs, step_unions, step_removed, strict=True
+        ):
+            out_sz = prod(dimensions[lbl] for lbl in out_set if lbl not in sliced_set)
+            if out_sz > max_elems:
+                max_elems = out_sz
+            if out_sz > target_intermediate_elements:
+                over += 1
+            union_sz = float(
+                prod(dimensions[lbl] for lbl in union_set if lbl not in sliced_set)
+            )
+            flops += union_sz * (2.0 if removed else 1.0)
+        return max_elems, flops, over
+
+    chosen: list[str] = []
+    sliced_set: frozenset[str] = frozenset()
+    total_slices = 1
+    cur_max, _, cur_over = evaluate(sliced_set)
+    while cur_max > target_intermediate_elements and len(chosen) < maximum_labels:
+        best_label: str | None = None
+        best_key: tuple[float, int, int] | None = None
+        for label in eligible:
+            if label in sliced_set:
+                continue
+            dim = dimensions[label]
+            cand_slices = total_slices * dim
+            if cand_slices > maximum_slices:
+                continue
+            cand_max, cand_flops, cand_over = evaluate(sliced_set | {label})
+            if cand_max >= cur_max and cand_over >= cur_over:
+                continue
+            log_saved = (
+                float(np.log2(float(cur_max))) - float(np.log2(float(cand_max)))
+                if cand_max < cur_max
+                else 1e-6
+            )
+            score = (cand_slices * cand_flops) / max(log_saved, 1e-6)
+            key = (score, cand_max, dim)
+            if best_key is None or key < best_key:
+                best_key = key
+                best_label = label
+        if best_label is None:
+            break
+        chosen.append(best_label)
+        sliced_set = sliced_set | {best_label}
+        total_slices *= dimensions[best_label]
+        cur_max, _, cur_over = evaluate(sliced_set)
+    return tuple(chosen)
+
+
+def suggest_slice_labels(
+    plan: ContractionPlan,
+    /,
+    *,
+    target_intermediate_elements: int,
+    maximum_slices: int = 1_000_000,
+    maximum_labels: int = 32,
+) -> tuple[str, ...]:
+    """Suggest non-output labels to slice to reduce peak intermediate elements."""
+    if not isinstance(plan, ContractionPlan):
+        raise TypeError("plan must be ContractionPlan.")
+    raw_bounds = (target_intermediate_elements, maximum_slices, maximum_labels)
+    if any(
+        not isinstance(value, Integral) or isinstance(value, bool) for value in raw_bounds
+    ):
+        raise TypeError("Slicing targets and bounds must be integers.")
+    target = int(target_intermediate_elements)
+    max_slices = int(maximum_slices)
+    max_labels = int(maximum_labels)
+    if target < 1 or max_slices < 1 or max_labels < 1:
+        raise ValueError("Slicing targets and bounds must be positive.")
+
+    structure = plan.structure
+    num_inputs = len(structure.operands)
+    if num_inputs <= 1 or not plan.path:
+        return ()
+
+    int64_max = int(np.iinfo(np.int64).max)
+    if (
+        contraction_compute_available()
+        and target <= int64_max
+        and max_slices <= int64_max
+        and all(dim <= int64_max for dim in structure.dimensions)
+    ):
+        ssa_l_list, ssa_r_list = _linear_to_binary_ssa(plan.path, num_inputs)
+        label_to_idx = {label: index for index, label in enumerate(structure.labels)}
+        sizes = np.asarray(structure.dimensions, dtype=np.int64)
+        offsets = np.empty((num_inputs + 1,), dtype=np.int64)
+        offsets[0] = 0
+        flat: list[int] = []
+        for idx, operand in enumerate(structure.operands):
+            flat.extend(label_to_idx[leg.label] for leg in operand.legs)
+            offsets[idx + 1] = len(flat)
+        in_labels = np.asarray(flat, dtype=np.int32)
+        out_labels = np.asarray(
+            [label_to_idx[label] for label in structure.outputs], dtype=np.int32
+        )
+        sliced_indices, _, _, _ = tn_auto_slice(
+            num_inputs,
+            sizes,
+            offsets,
+            in_labels,
+            out_labels,
+            np.asarray(ssa_l_list, dtype=np.int32),
+            np.asarray(ssa_r_list, dtype=np.int32),
+            target_max_elements=target,
+            max_slices=max_slices,
+            max_sliced_labels=max_labels,
+        )
+        return tuple(structure.labels[int(idx)] for idx in sliced_indices.tolist())
+
+    return _suggest_slice_labels_python(plan, target, max_slices, max_labels)
 
 
 def plan_sliced_contraction(
@@ -669,4 +837,5 @@ __all__ = [
     "mixed_radix_assignments",
     "plan_sliced_contraction",
     "prepare_sliced_contraction",
+    "suggest_slice_labels",
 ]

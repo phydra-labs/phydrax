@@ -16,17 +16,22 @@ import numpy as np
 
 from ._runtime import (
     _batched_points,
+    _data_pointer,
     _F64,
+    _flag_array,
     _I32,
     _I64,
     _index_array,
     _int32_argument,
     _load_library,
     _native_integer_array,
+    _nonnegative_capacity,
+    _nonnegative_int32_argument,
     _P,
     _points,
     _raise_for_call,
     _real_array,
+    MeshcoreStatus,
     register_signatures,
 )
 
@@ -551,6 +556,224 @@ def quality_solid_corners(
     return results[0], results[1], results[2], results[3]
 
 
+AMR_STENCIL_FACE = 0
+AMR_STENCIL_EDGE = 1
+AMR_STENCIL_CORNER = 2
+
+
+def morton_encode_u64(coords: object, bits_per_axis: int, /) -> np.ndarray:
+    """Bit-exact 1D/2D/3D uint64 Morton encoding (``phx_mc_morton_encode_u64``)."""
+    raw = _index_array(coords, "coords")
+    if raw.ndim != 2 or raw.shape[1] not in (1, 2, 3):
+        raise ValueError("coords must have shape (count, dim) with dim in {1, 2, 3}.")
+    if raw.dtype.kind == "i" and raw.size and bool(np.any(raw < 0)):
+        raise ValueError("coords must be non-negative.")
+    u64 = _native_integer_array(raw, "coords", np.dtype(np.uint64))
+    dim = u64.shape[1]
+    bits = _int32_argument(bits_per_axis, "bits_per_axis")
+    if bits < 1 or dim * bits > 63:
+        raise ValueError(
+            f"bits_per_axis={bits} for dim={dim} must satisfy 1 <= bits and dim * bits <= 63."
+        )
+    count = u64.shape[0]
+    out = np.empty((count,), dtype=np.uint64)
+    status = _load_library()["phx_mc_morton_encode_u64"](
+        dim,
+        bits,
+        count,
+        _data_pointer(u64),
+        _data_pointer(out),
+    )
+    _raise_for_call(status, "morton_encode_u64")
+    return out
+
+
+def amr_balance_2to1(
+    dimension: int,
+    maximum_level: int,
+    stencil: int,
+    root_shape: object,
+    periodic_axes: object,
+    levels: object,
+    coordinates: object,
+    /,
+    *,
+    max_leaves_limit: int = 0,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, int]:
+    """Iterative ripple 2:1 balance closure over a quadtree/octree forest."""
+    dim = _int32_argument(dimension, "dimension")
+    if dim not in (1, 2, 3):
+        raise ValueError("dimension must lie in {1, 2, 3}.")
+    max_lvl = _nonnegative_int32_argument(maximum_level, "maximum_level")
+    st = _int32_argument(stencil, "stencil")
+    if st not in (AMR_STENCIL_FACE, AMR_STENCIL_EDGE, AMR_STENCIL_CORNER):
+        raise ValueError("stencil must be AMR_STENCIL_FACE, EDGE, or CORNER.")
+    shape_arr = _native_integer_array(root_shape, "root_shape", np.dtype(np.int64))
+    if shape_arr.shape != (dim,):
+        raise ValueError(f"root_shape must have shape ({dim},).")
+    periodic_arr = _flag_array(periodic_axes, "periodic_axes", np.dtype(np.uint8))
+    if periodic_arr.shape != (dim,):
+        raise ValueError(f"periodic_axes must have shape ({dim},).")
+    in_levels = _native_integer_array(levels, "levels", np.dtype(np.int64))
+    if in_levels.ndim != 1:
+        raise ValueError("levels must have shape (count,).")
+    in_count = in_levels.shape[0]
+    in_coords = _native_integer_array(coordinates, "coordinates", np.dtype(np.int64))
+    if in_coords.shape != (in_count, dim):
+        raise ValueError(f"coordinates must have shape ({in_count}, {dim}).")
+    limit = _nonnegative_capacity(
+        max_leaves_limit, "max_leaves_limit", np.iinfo(np.int64).max
+    )
+
+    library = _load_library()
+    fn = library["phx_mc_amr_balance_2to1"]
+    out_count = _I64(0)
+    out_refinements = _I64(0)
+    capacity = in_count if limit == 0 else min(in_count, limit)
+    out_levels = np.empty((capacity,), dtype=np.int64)
+    out_coords = np.empty((capacity, dim), dtype=np.int64)
+    out_keys = np.empty((capacity,), dtype=np.int64)
+    status = fn(
+        dim,
+        max_lvl,
+        st,
+        shape_arr.ctypes.data,
+        periodic_arr.ctypes.data,
+        in_count,
+        _data_pointer(in_levels),
+        _data_pointer(in_coords),
+        limit,
+        capacity,
+        _data_pointer(out_levels),
+        _data_pointer(out_coords),
+        _data_pointer(out_keys),
+        ctypes.byref(out_count),
+        ctypes.byref(out_refinements),
+    )
+    if (
+        status == MeshcoreStatus.CAPACITY_EXCEEDED
+        and out_count.value > capacity
+        and (limit == 0 or out_count.value <= limit)
+    ):
+        capacity = int(out_count.value)
+        out_levels = np.empty((capacity,), dtype=np.int64)
+        out_coords = np.empty((capacity, dim), dtype=np.int64)
+        out_keys = np.empty((capacity,), dtype=np.int64)
+        status = fn(
+            dim,
+            max_lvl,
+            st,
+            shape_arr.ctypes.data,
+            periodic_arr.ctypes.data,
+            in_count,
+            _data_pointer(in_levels),
+            _data_pointer(in_coords),
+            limit,
+            capacity,
+            _data_pointer(out_levels),
+            _data_pointer(out_coords),
+            _data_pointer(out_keys),
+            ctypes.byref(out_count),
+            ctypes.byref(out_refinements),
+        )
+    _raise_for_call(status, "amr_balance_2to1")
+    n_out = int(out_count.value)
+    return (
+        out_levels[:n_out],
+        out_coords[:n_out],
+        out_keys[:n_out],
+        int(out_refinements.value),
+    )
+
+
+def points_in_tetrahedra(
+    points: object,
+    tetrahedra: object,
+    /,
+    *,
+    strict_interior: bool = False,
+    parallelism: int | None = None,
+) -> np.ndarray:
+    """Batched exact orient3d point-in-tetrahedron classification."""
+    from .._exact_kernels import exact_kernel_parallelism
+
+    pts = _points(points, "points", 3)
+    tets = _real_array(tetrahedra, "tetrahedra")
+    if tets.ndim != 3 or tets.shape[1:] != (4, 3):
+        raise ValueError("tetrahedra must have shape (count, 4, 3).")
+    count = pts.shape[0]
+    if tets.shape[0] != count:
+        raise ValueError("points and tetrahedra must share the same row count.")
+    if not isinstance(strict_interior, bool):
+        raise TypeError("strict_interior must be a bool.")
+    workers = (
+        exact_kernel_parallelism()
+        if parallelism is None
+        else _int32_argument(parallelism, "parallelism")
+    )
+    if workers < 1:
+        raise ValueError("parallelism must be positive.")
+    out = np.empty((count,), dtype=np.int8)
+    status = _load_library()["phx_mc_points_in_tetrahedra"](
+        count,
+        _data_pointer(pts),
+        _data_pointer(tets),
+        1 if strict_interior else 0,
+        workers,
+        _data_pointer(out),
+    )
+    _raise_for_call(status, "points_in_tetrahedra")
+    return out.astype(np.bool_)
+
+
+def _bytes_buffer(data: bytes | bytearray | memoryview, /) -> np.ndarray:
+    if isinstance(data, (bytes, bytearray)):
+        return np.frombuffer(data, dtype=np.uint8)
+    if isinstance(data, memoryview):
+        if data.ndim == 1 and data.c_contiguous and data.itemsize == 1:
+            return np.frombuffer(data, dtype=np.uint8)
+        return np.frombuffer(data.tobytes(), dtype=np.uint8)
+    raise TypeError("data must be bytes, bytearray, or memoryview.")
+
+
+def crc32c(data: bytes | bytearray | memoryview, /, *, init_crc: int = 0) -> int:
+    """Reflected Castagnoli CRC-32C (hardware accelerated when available)."""
+    if isinstance(init_crc, bool) or not isinstance(init_crc, (int, np.integer)):
+        raise TypeError("init_crc must be an integer.")
+    seed = int(init_crc)
+    if not 0 <= seed <= 0xFFFFFFFF:
+        raise ValueError("init_crc must lie in [0, 0xFFFFFFFF].")
+    buf = _bytes_buffer(data)
+    out_crc = ctypes.c_uint32(0)
+    status = _load_library()["phx_mc_crc32c"](
+        _data_pointer(buf),
+        buf.size,
+        ctypes.c_uint32(seed),
+        ctypes.byref(out_crc),
+    )
+    _raise_for_call(status, "crc32c")
+    return int(out_crc.value)
+
+
+def e57_verify_pages(data: bytes | bytearray | memoryview, page_size: int, /) -> int:
+    """Verify ASTM E2807 E57 page CRC-32C trailers; return -1 or first bad page."""
+    size = _nonnegative_capacity(page_size, "page_size", np.iinfo(np.int64).max)
+    if size <= 4:
+        raise ValueError("page_size must be greater than 4.")
+    buf = _bytes_buffer(data)
+    if buf.size % size != 0:
+        raise ValueError("data length must be a multiple of page_size.")
+    bad_page = _I64(-1)
+    status = _load_library()["phx_mc_e57_verify_pages"](
+        _data_pointer(buf),
+        buf.size,
+        size,
+        ctypes.byref(bad_page),
+    )
+    _raise_for_call(status, "e57_verify_pages")
+    return int(bad_page.value)
+
+
 register_signatures(
     {
         "phx_mc_orient2d": (_I32, (_I64, _P, _P, _P, _P)),
@@ -613,5 +836,47 @@ register_signatures(
             _I32,
             (_I64, _I64, _P, _I64, _P, _P, _P, _P, _P, _P, _P),
         ),
+        "phx_mc_bvh_query_nearest_points": (
+            _I32,
+            (_P, _I64, _P, _I64, _P, _I32, _I32, _I32, _P, _P),
+        ),
+        "phx_mc_polyhedral_locator_prepare": (
+            _I32,
+            (_I64, _P, _I64, _P, _I64, _P, _P, _P, _I64, _P),
+        ),
+        "phx_mc_polyhedral_locator_query": (
+            _I32,
+            (_P, _P, _I64, _P, _I32, _I32, _P, _P, _P),
+        ),
+        "phx_mc_polyhedral_locator_free": (None, (_P,)),
+        "phx_mc_bvh_exact_triangle_distance_bounds": (
+            _I32,
+            (_P, _I64, _P, _P, _I32, _I64, _P, _P, _P, _I32, _P, _P, _P, _P),
+        ),
+        "phx_mc_bvh_sbr_keller_discover": (_I32, (_P, _P)),
+        "phx_mc_morton_encode_u64": (_I32, (_I32, _I32, _I64, _P, _P)),
+        "phx_mc_amr_balance_2to1": (
+            _I32,
+            (
+                _I32,
+                _I32,
+                _I32,
+                _P,
+                _P,
+                _I64,
+                _P,
+                _P,
+                _I64,
+                _I64,
+                _P,
+                _P,
+                _P,
+                _P,
+                _P,
+            ),
+        ),
+        "phx_mc_points_in_tetrahedra": (_I32, (_I64, _P, _P, _I32, _I32, _P)),
+        "phx_mc_crc32c": (_I32, (_P, _I64, ctypes.c_uint32, _P)),
+        "phx_mc_e57_verify_pages": (_I32, (_P, _I64, _I64, _P)),
     }
 )

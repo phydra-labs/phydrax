@@ -38,6 +38,7 @@ import jax.numpy as jnp
 import numpy as np
 from jax.typing import ArrayLike
 
+from ..._compute import _crystal as _native_crystal
 from ..._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from ..._strict import StrictModule
 from ..._trainable import NonTrainableState
@@ -271,6 +272,30 @@ def _kekule_orders(
             required.append(atom)
         elif with_extra:
             flexible.add(atom)
+    if required and _native_crystal.crystal_compute_available():
+        flex_mask = np.zeros((count,), dtype=np.bool_)
+        for atom in flexible:
+            flex_mask[atom] = True
+        doubled_mask, match_status = _native_crystal.kekule_match(
+            count,
+            np.asarray([left for left, _ in bonds], dtype=np.int32),
+            np.asarray([right for _, right in bonds], dtype=np.int32),
+            np.asarray(orders, dtype=np.int32),
+            np.asarray(required, dtype=np.int32),
+            flex_mask,
+            max_nodes=max_nodes,
+        )
+        if match_status == 2:
+            raise ValueError("Kekulé resolution is undetermined within max_search_nodes.")
+        if match_status != 0:
+            raise ValueError(
+                "Aromatic bonds admit no Kekulé structure; hydrogens or charges are "
+                "missing or the aromatic system is inconsistent."
+            )
+        return tuple(
+            (2 if bool(doubled_mask[index]) else 1) if order == AROMATIC_BOND else order
+            for index, order in enumerate(orders)
+        )
     doubled: set[int] = set()
     matched = [False] * count
     nodes = 0

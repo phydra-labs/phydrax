@@ -34,6 +34,7 @@ import numpy as np
 from jax import Array
 from numpy.typing import NDArray
 
+from ..._compute._sparse import sparse_ata_kkt_pattern, sparse_cpu_available
 from ..._strict import StrictModule
 from ...linalg import (
     AbstractSparseLinearOperator,
@@ -347,9 +348,79 @@ def prepare_factorized_newton(
         ]
         or [np.empty((0,), dtype=np.int64)]
     )
+    size = n + zero_rows.size
+    multiplier_independent = all(
+        isinstance(block, (ZeroCone, NonnegativeCone)) for block in blocks
+    )
+    if sparse_cpu_available():
+        block_starts = np.asarray(
+            [block_slice.start for block_slice in slices], dtype=np.int64
+        )
+        block_stops = np.asarray(
+            [block_slice.stop for block_slice in slices], dtype=np.int64
+        )
+        block_kinds = np.asarray(
+            [
+                0
+                if isinstance(block, ZeroCone)
+                else (1 if isinstance(block, NonnegativeCone) else 2)
+                for block in blocks
+            ],
+            dtype=np.int32,
+        )
+        native = sparse_ata_kkt_pattern(
+            n,
+            m,
+            zero_rows,
+            a_rows,
+            a_columns,
+            a_edges,
+            q_rows,
+            q_columns,
+            block_starts,
+            block_stops,
+            block_kinds,
+            max_symbolic_work=method.factorization.max_symbolic_work,
+        )
+        if native.work_exceeded:
+            raise ValueError(
+                "Reduced homogeneous KKT assembly exceeds max_symbolic_work; "
+                "select NativeHomogeneousConic(newton='matrix-free') or raise "
+                "the factorization budget."
+            )
+        structure = _prepare_reduced_structure(
+            program,
+            policy,
+            method.factorization,
+            native.entry_rows.astype(np.int64),
+            native.entry_columns.astype(np.int64),
+            size,
+        )
+        return FactorizedNewtonPlan(
+            structure.factorization,
+            jnp.asarray(native.entry_rows, dtype=jnp.int32),
+            jnp.asarray(native.entry_columns, dtype=jnp.int32),
+            jnp.asarray(native.quadratic_positions, dtype=jnp.int32),
+            jnp.asarray(q_edges, dtype=jnp.int32),
+            jnp.asarray(native.product_positions, dtype=jnp.int32),
+            jnp.asarray(native.product_left, dtype=jnp.int32),
+            jnp.asarray(native.product_right, dtype=jnp.int32),
+            jnp.asarray(native.product_weights, dtype=jnp.int32),
+            jnp.asarray(native.constraint_positions, dtype=jnp.int32),
+            jnp.asarray(native.constraint_edges, dtype=jnp.int32),
+            jnp.asarray(native.primal_diagonal, dtype=jnp.int32),
+            jnp.asarray(native.dual_diagonal, dtype=jnp.int32),
+            jnp.asarray(zero_rows, dtype=jnp.int32),
+            structure_id=program.structure_id,
+            num_variables=n,
+            num_zero_rows=zero_rows.size,
+            num_entries=native.entry_rows.size,
+            multiplier_independent=multiplier_independent,
+            operator=structure.operator,
+            correction=structure.correction,
+        )
     zero_index = np.full((m,), -1, dtype=np.int64)
     zero_index[zero_rows] = np.arange(zero_rows.size)
-    size = n + zero_rows.size
     groups = _row_groups(a_rows, m)
     product_keys: list[NDArray[np.int64]] = []
     product_left: list[NDArray[np.int64]] = []
@@ -423,9 +494,6 @@ def prepare_factorized_newton(
     def positions(selected: np.ndarray) -> Array:
         return jnp.asarray(np.searchsorted(keys, selected), dtype=jnp.int32)
 
-    multiplier_independent = all(
-        isinstance(block, (ZeroCone, NonnegativeCone)) for block in blocks
-    )
     return FactorizedNewtonPlan(
         structure.factorization,
         jnp.asarray(entry_rows, dtype=jnp.int32),

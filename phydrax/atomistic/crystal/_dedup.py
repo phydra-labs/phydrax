@@ -51,6 +51,8 @@ from ..._trainable import NonTrainableState
 from ...lifecycle import RevisionLineage
 from ...typing import parse
 from ._equivalence import (
+    _certify_equivalence_impl,
+    _Compared,
     certify_equivalence,
     CrystalStructure,
     EquivalencePolicy,
@@ -58,6 +60,9 @@ from ._equivalence import (
     EquivalenceStatus,
 )
 from ._input import MolecularComponent
+
+
+_DEFAULT_CERTIFY_EQUIVALENCE = certify_equivalence
 
 
 DedupMode: TypeAlias = Literal["greedy", "components"]
@@ -890,6 +895,14 @@ def submit_to_dedup_bank(
     new_decisions: list[DedupDecision] = []
     new_structures: list[CrystalStructure] = []
     parent = _component_parents(bank.decisions)
+    founders: dict[str, int] = {
+        decision.component_id: index
+        for index, decision in enumerate(bank.decisions)
+        if decision.component_id == decision.structure_id
+    }
+    decision_offset = len(bank.decisions)
+    reduced_cache: dict[str, _Compared | str] = {}
+    use_cached_equiv = certify_equivalence is _DEFAULT_CERTIFY_EQUIVALENCE
     for candidate in fresh:
         structure = candidate.structure
         comparisons: list[DedupComparison] = []
@@ -897,7 +910,13 @@ def submit_to_dedup_bank(
         if policy.mode == "greedy":
             match = None
             for other in stored:
-                result = certify_equivalence(structure, other, policy.equivalence)
+                result = (
+                    _certify_equivalence_impl(
+                        structure, other, policy.equivalence, reduced_cache
+                    )
+                    if use_cached_equiv
+                    else certify_equivalence(structure, other, policy.equivalence)
+                )
                 comparisons.append(_comparison(other, result))
                 if result.status == EquivalenceStatus.EQUIVALENT:
                     match = other
@@ -920,7 +939,13 @@ def submit_to_dedup_bank(
         else:
             joined: list[str] = []
             for other in stored:
-                result = certify_equivalence(structure, other, policy.equivalence)
+                result = (
+                    _certify_equivalence_impl(
+                        structure, other, policy.equivalence, reduced_cache
+                    )
+                    if use_cached_equiv
+                    else certify_equivalence(structure, other, policy.equivalence)
+                )
                 comparisons.append(_comparison(other, result))
                 if result.status == EquivalenceStatus.EQUIVALENT:
                     root = _find(parent, by_structure[other.structure_id].component_id)
@@ -934,11 +959,6 @@ def submit_to_dedup_bank(
                     (),
                 )
             else:
-                founders = {
-                    decision.component_id: index
-                    for index, decision in enumerate((*bank.decisions, *new_decisions))
-                    if decision.component_id == decision.structure_id
-                }
                 joined.sort(key=lambda key: founders[key])
                 role, representative, component, merged = (
                     "member",
@@ -968,6 +988,8 @@ def submit_to_dedup_bank(
             stored.append(structure)
             new_structures.append(structure)
         by_structure[structure.structure_id] = decision
+        if decision.component_id == decision.structure_id:
+            founders[decision.component_id] = decision_offset + len(new_decisions)
         new_decisions.append(decision)
         decided[structure.structure_id] = decision
     if not new_decisions:

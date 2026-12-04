@@ -21,6 +21,12 @@ from jax.typing import ArrayLike
 
 from .. import config
 from .._fingerprint import canonical_fingerprint
+from .._meshcore._algebraic_cert import (
+    algebraic_krawczyk_cert,
+    algebraic_smale_alpha_cert,
+    CERT_FALSE,
+    CERT_TRUE,
+)
 from ..linalg._exact_proof_resources import ExactProofResourceError, ExactProofResources
 from ._exact_univariate import isolate_real_roots
 from ._system import SparsePolynomialSystem
@@ -538,13 +544,16 @@ def smale_alpha_certificate(
             point_, unbounded, unbounded, unbounded, False, certificate_id
         )
     _admit_smale_expansion(system, host_point, resources, maximum_operations)
-    matrix, right, higher = _smale_system(system, host_point, resources)
-    # Binary64 bounds decide all but threshold-straddling points; the decision
-    # is the exact one either way (see ``_filtered_alpha``).
-    bounds = _float_squared_norms(matrix, right)
-    filtered = None if bounds is None else _filtered_alpha(*bounds, higher)
-    if filtered is not None:
-        approximate, beta_squared_upper, gamma_uppers = filtered
+    native_smale = algebraic_smale_alpha_cert(
+        system.support.variable_count,
+        np.asarray(system.support.equation_indices),
+        np.asarray(system.support.exponents),
+        np.asarray(system.coefficients),
+        host_point,
+    )
+    if native_smale is not None and native_smale[0] in (CERT_TRUE, CERT_FALSE):
+        decision, beta_squared_upper, gamma_uppers = native_smale
+        approximate = decision == CERT_TRUE
         beta = _float_root_upper(beta_squared_upper, 2, resources)
         gamma = max(
             (
@@ -554,32 +563,48 @@ def smale_alpha_certificate(
             default=0.0,
         )
     else:
-        norms = _exact_alpha_norms(matrix, right, higher, resources)
-        if norms is None:
-            return SmaleAlphaCertificate(
-                point_, unbounded, unbounded, unbounded, False, certificate_id
-            )
-        beta_squared, gamma_powers = norms
-        # alpha < alpha_0 iff beta**(2(k-1)) gamma_k**(2(k-1)) < alpha_0**(2(k-1))
-        # for every order k.
-        approximate = all(
-            _below_alpha_threshold_power(
-                resources.multiply(
-                    _range_power(beta_squared, order - 1, resources), bound
+        matrix, right, higher = _smale_system(system, host_point, resources)
+        # Binary64 bounds decide all but threshold-straddling points; the decision
+        # is the exact one either way (see ``_filtered_alpha``).
+        bounds = _float_squared_norms(matrix, right)
+        filtered = None if bounds is None else _filtered_alpha(*bounds, higher)
+        if filtered is not None:
+            approximate, beta_squared_upper, gamma_uppers = filtered
+            beta = _float_root_upper(beta_squared_upper, 2, resources)
+            gamma = max(
+                (
+                    _float_root_upper(bound, 2 * (order - 1), resources)
+                    for order, bound in gamma_uppers.items()
                 ),
-                2 * (order - 1),
-                resources,
+                default=0.0,
             )
-            for order, bound in gamma_powers.items()
-        )
-        beta = _root_upper(beta_squared, 2, resources)
-        gamma = max(
-            (
-                _root_upper(bound, 2 * (order - 1), resources)
+        else:
+            norms = _exact_alpha_norms(matrix, right, higher, resources)
+            if norms is None:
+                return SmaleAlphaCertificate(
+                    point_, unbounded, unbounded, unbounded, False, certificate_id
+                )
+            beta_squared, gamma_powers = norms
+            # alpha < alpha_0 iff beta**(2(k-1)) gamma_k**(2(k-1)) < alpha_0**(2(k-1))
+            # for every order k.
+            approximate = all(
+                _below_alpha_threshold_power(
+                    resources.multiply(
+                        _range_power(beta_squared, order - 1, resources), bound
+                    ),
+                    2 * (order - 1),
+                    resources,
+                )
                 for order, bound in gamma_powers.items()
-            ),
-            default=0.0,
-        )
+            )
+            beta = _root_upper(beta_squared, 2, resources)
+            gamma = max(
+                (
+                    _root_upper(bound, 2 * (order - 1), resources)
+                    for order, bound in gamma_powers.items()
+                ),
+                default=0.0,
+            )
     if beta == 0.0 or gamma == 0.0:
         alpha = 0.0
     elif math.isinf(beta) or math.isinf(gamma):
@@ -1008,57 +1033,74 @@ def krawczyk_certificate(
         raise ValueError("Krawczyk certification requires finite coefficients.")
     center_jacobian = np.asarray(system.jacobian(jnp.asarray(center_)), dtype=np.float64)
     inverse = np.linalg.solve(center_jacobian, np.eye(dimension))
-    exact_center = [Fraction(value) for value in center_.tolist()]
-    exact_radius = [Fraction(value) for value in radius_.tolist()]
-    box = [
-        (middle - half, middle + half)
-        for middle, half in zip(exact_center, exact_radius, strict=True)
-    ]
-    residual_lower, residual_upper, jacobian_lower, jacobian_upper = _exact_enclosures(
-        system, exact_center, box
+    native_krawczyk = algebraic_krawczyk_cert(
+        dimension,
+        np.asarray(system.support.equation_indices),
+        np.asarray(system.support.exponents),
+        coefficients,
+        center_,
+        radius_,
+        preconditioner=inverse,
     )
-    shift_lower, shift_upper = _point_times_interval(
-        inverse, residual_lower[:, None], residual_upper[:, None]
-    )
-    product_lower, product_upper = _point_times_interval(
-        inverse, jacobian_lower, jacobian_upper
-    )
-    identity = np.eye(dimension)
-    with np.errstate(invalid="ignore"):
-        contraction_lower = np.nextafter(identity - product_upper, -np.inf)
-        contraction_upper = np.nextafter(identity - product_lower, np.inf)
-    contraction = np.where(
-        np.isnan(contraction_lower) | np.isnan(contraction_upper),
-        np.inf,
-        np.maximum(np.abs(contraction_lower), np.abs(contraction_upper)),
-    )
-    # (I - Y [J]) [-r, r] is the symmetric interval of |I - Y [J]| r.
-    _, spread = _point_times_interval(contraction, radius_[:, None], radius_[:, None])
-    bounds = np.concatenate((shift_lower[:, 0], shift_upper[:, 0], spread[:, 0]))
-    if np.all(np.isfinite(bounds)):
-        image = [
-            (
-                middle - Fraction(high) - Fraction(width),
-                middle - Fraction(low) + Fraction(width),
-            )
-            for middle, low, high, width in zip(
-                exact_center,
-                shift_lower[:, 0].tolist(),
-                shift_upper[:, 0].tolist(),
-                spread[:, 0].tolist(),
-                strict=True,
-            )
-        ]
-        unique = all(
-            lower < image_lower and image_upper < upper
-            for (lower, upper), (image_lower, image_upper) in zip(box, image, strict=True)
-        )
-        image_lower_ = [_outward_float(lower, upward=False) for lower, _ in image]
-        image_upper_ = [_outward_float(upper, upward=True) for _, upper in image]
+    if native_krawczyk is not None and native_krawczyk[0] in (CERT_TRUE, CERT_FALSE):
+        decision, native_lo, native_hi = native_krawczyk
+        unique = decision == CERT_TRUE
+        image_lower_ = native_lo.tolist()
+        image_upper_ = native_hi.tolist()
     else:
-        unique = False
-        image_lower_ = [-math.inf] * dimension
-        image_upper_ = [math.inf] * dimension
+        exact_center = [Fraction(value) for value in center_.tolist()]
+        exact_radius = [Fraction(value) for value in radius_.tolist()]
+        box = [
+            (middle - half, middle + half)
+            for middle, half in zip(exact_center, exact_radius, strict=True)
+        ]
+        residual_lower, residual_upper, jacobian_lower, jacobian_upper = (
+            _exact_enclosures(system, exact_center, box)
+        )
+        shift_lower, shift_upper = _point_times_interval(
+            inverse, residual_lower[:, None], residual_upper[:, None]
+        )
+        product_lower, product_upper = _point_times_interval(
+            inverse, jacobian_lower, jacobian_upper
+        )
+        identity = np.eye(dimension)
+        with np.errstate(invalid="ignore"):
+            contraction_lower = np.nextafter(identity - product_upper, -np.inf)
+            contraction_upper = np.nextafter(identity - product_lower, np.inf)
+        contraction = np.where(
+            np.isnan(contraction_lower) | np.isnan(contraction_upper),
+            np.inf,
+            np.maximum(np.abs(contraction_lower), np.abs(contraction_upper)),
+        )
+        # (I - Y [J]) [-r, r] is the symmetric interval of |I - Y [J]| r.
+        _, spread = _point_times_interval(contraction, radius_[:, None], radius_[:, None])
+        bounds = np.concatenate((shift_lower[:, 0], shift_upper[:, 0], spread[:, 0]))
+        if np.all(np.isfinite(bounds)):
+            image = [
+                (
+                    middle - Fraction(high) - Fraction(width),
+                    middle - Fraction(low) + Fraction(width),
+                )
+                for middle, low, high, width in zip(
+                    exact_center,
+                    shift_lower[:, 0].tolist(),
+                    shift_upper[:, 0].tolist(),
+                    spread[:, 0].tolist(),
+                    strict=True,
+                )
+            ]
+            unique = all(
+                lower < image_lower and image_upper < upper
+                for (lower, upper), (image_lower, image_upper) in zip(
+                    box, image, strict=True
+                )
+            )
+            image_lower_ = [_outward_float(lower, upward=False) for lower, _ in image]
+            image_upper_ = [_outward_float(upper, upward=True) for _, upper in image]
+        else:
+            unique = False
+            image_lower_ = [-math.inf] * dimension
+            image_upper_ = [math.inf] * dimension
     payload = {
         "kind": "krawczyk-certificate",
         "system_id": system.system_id,

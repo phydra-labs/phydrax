@@ -25,6 +25,12 @@ from jax import Array
 from jax.core import Tracer
 from jax.typing import DTypeLike
 
+from .._compute._contraction import (
+    contraction_compute_available,
+    ein_greedy_ssa,
+    ein_optimal_dp,
+)
+from .._compute._runtime import ComputeStatus
 from .._validation import finite_real_scalar
 from ..typing import parse
 
@@ -409,6 +415,55 @@ def _greedy_outer_products(
         first_key = ssa_keys[first_id]
 
 
+def _pack_native_contraction(
+    input_sets: Sequence[frozenset[str]],
+    output_set: frozenset[str],
+    size_dict: Mapping[str, int],
+    /,
+) -> (
+    tuple[
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+    ]
+    | None
+):
+    int64_max = int(np.iinfo(np.int64).max)
+    symbols = tuple(size_dict)
+    sizes = np.empty((len(symbols),), dtype=np.int64)
+    symbol_to_idx: dict[str, int] = {}
+    for idx, sym in enumerate(symbols):
+        dim = size_dict[sym]
+        if dim > int64_max:
+            return None
+        sizes[idx] = dim
+        symbol_to_idx[sym] = idx
+    offsets = np.empty((len(input_sets) + 1,), dtype=np.int64)
+    offsets[0] = 0
+    total = 0
+    for i, term in enumerate(input_sets):
+        total += len(term)
+        offsets[i + 1] = total
+    in_labels = np.empty((total,), dtype=np.int32)
+    cursor = 0
+    for term in input_sets:
+        for sym in term:
+            in_labels[cursor] = symbol_to_idx[sym]
+            cursor += 1
+    out_labels = np.asarray([symbol_to_idx[sym] for sym in output_set], dtype=np.int32)
+    return sizes, offsets, in_labels, out_labels
+
+
+def _native_timeout_seconds(deadline: float | None, /) -> float:
+    if deadline is None:
+        return -1.0
+    remaining = deadline - perf_counter()
+    if remaining <= 0.0:
+        raise TimeoutError(_TIMEOUT_MESSAGE)
+    return remaining
+
+
 def _greedy_ssa_path(
     input_sets: Sequence[frozenset[str]],
     output_set: frozenset[str],
@@ -416,6 +471,21 @@ def _greedy_ssa_path(
     *,
     deadline: float | None = None,
 ) -> list[tuple[int, int]]:
+    if contraction_compute_available():
+        timeout = _native_timeout_seconds(deadline)
+        packed = _pack_native_contraction(input_sets, output_set, size_dict)
+        if packed is not None:
+            sizes, offsets, in_labels, out_labels = packed
+            status, ssa_l, ssa_r = ein_greedy_ssa(
+                len(input_sets), sizes, offsets, in_labels, out_labels, timeout
+            )
+            if status is ComputeStatus.TIMEOUT:
+                raise TimeoutError(_TIMEOUT_MESSAGE)
+            if status is ComputeStatus.OK:
+                return [
+                    (int(left), int(right))
+                    for left, right in zip(ssa_l.tolist(), ssa_r.tolist(), strict=True)
+                ]
     # Indices present in every operand cannot be eliminated until the final step.
     effective_output = output_set | frozenset.intersection(*input_sets)
     ssa_keys: list[frozenset[str]] = list(input_sets)
@@ -696,6 +766,25 @@ def _optimal_dp_path(
     deadline: float | None = None,
 ) -> tuple[ContractionPath, int]:
     num_inputs = len(input_sets)
+    if contraction_compute_available() and num_inputs <= 24 and len(size_dict) <= 64:
+        timeout = _native_timeout_seconds(deadline)
+        packed = _pack_native_contraction(input_sets, output_set, size_dict)
+        if packed is not None:
+            sizes, offsets, in_labels, out_labels = packed
+            status, ssa_l, ssa_r, opt_flops = ein_optimal_dp(
+                num_inputs, sizes, offsets, in_labels, out_labels, timeout
+            )
+            if status is ComputeStatus.TIMEOUT:
+                raise TimeoutError(_TIMEOUT_MESSAGE)
+            if status is ComputeStatus.OK:
+                ssa_pairs = [
+                    (int(left), int(right))
+                    for left, right in zip(ssa_l.tolist(), ssa_r.tolist(), strict=True)
+                ]
+                return (
+                    _ssa_to_linear(ssa_pairs, num_inputs, deadline=deadline),
+                    opt_flops,
+                )
     greedy_ssa = _greedy_ssa_path(input_sets, output_set, size_dict, deadline=deadline)
     greedy_path = _ssa_to_linear(greedy_ssa, num_inputs, deadline=deadline)
     best_upper = _path_flops(

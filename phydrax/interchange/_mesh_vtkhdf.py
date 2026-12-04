@@ -32,6 +32,7 @@ from .._external_resource import (
 )
 from .._fingerprint import canonical_fingerprint
 from .._hdf5_resource import HDF5Limits, inspect_hdf5_resource
+from .._meshcore import _codecs as _native_codecs
 from .._physical import SpatialCoordinateContract
 from .._publication import publish_bytes
 from .._strict import StrictModule
@@ -955,14 +956,20 @@ def _entity_dofs_from_nodes(
 ) -> tuple[tuple[tuple[int, ...], ...], ...]:
     topology = reference_cell_topology(cell_kind)
     corners = np.asarray(topology.vertices, dtype=np.float64)
-    entity_sets = [
-        tuple(frozenset(entity) for entity in level) for level in topology.entities
-    ]
+    entity_lookup: dict[frozenset[int], tuple[int, int]] = {}
+    for dim_idx, level in enumerate(topology.entities):
+        for ent_idx, entity in enumerate(level):
+            entity_lookup.setdefault(frozenset(entity), (dim_idx, ent_idx))
     buckets: list[list[list[int]]] = [[[] for _ in level] for level in topology.entities]
     for idx, pt in enumerate(nodes):
         support = _node_entity_support(cell_kind, corners, pt)
-        dim_idx = next(d for d, level in enumerate(entity_sets) if support in level)
-        ent_idx = entity_sets[dim_idx].index(support)
+        location = entity_lookup.get(support)
+        if location is None:
+            raise ValueError(
+                f"Reference node support {sorted(support)} does not match any "
+                f"{cell_kind!r} entity."
+            )
+        dim_idx, ent_idx = location
         buckets[dim_idx][ent_idx].append(idx)
     return tuple(tuple(tuple(dofs) for dofs in level) for level in buckets)
 
@@ -1795,40 +1802,133 @@ def _pad_points_3d(points: np.ndarray, /) -> np.ndarray:
     return padded
 
 
+class _VtkHdfPartitionBuffers:
+    __slots__ = (
+        "types",
+        "offsets",
+        "connectivity",
+        "conn_count",
+        "face_offsets",
+        "face_connectivity",
+        "face_conn_count",
+        "face_count",
+        "poly_offsets",
+        "poly_to_faces",
+        "poly_to_faces_count",
+    )
+
+    def __init__(self) -> None:
+        self.types: list[np.ndarray] = []
+        self.offsets: list[np.ndarray] = [np.zeros((1,), dtype=np.int64)]
+        self.connectivity: list[np.ndarray] = []
+        self.conn_count = 0
+        self.face_offsets: list[np.ndarray] = [np.zeros((1,), dtype=np.int64)]
+        self.face_connectivity: list[np.ndarray] = []
+        self.face_conn_count = 0
+        self.face_count = 0
+        self.poly_offsets: list[np.ndarray] = [np.zeros((1,), dtype=np.int64)]
+        self.poly_to_faces: list[np.ndarray] = []
+        self.poly_to_faces_count = 0
+
+
 def _append_polyhedron_block(
     mesh: CellMesh,
     block: CellBlock | PolyhedralBlock,
     cell_row: int,
     policy: VtkHdfInteropPolicy,
-    buffers: dict[str, list[int]],
-    vertex_nodes_map: dict[int, int],
+    buffers: _VtkHdfPartitionBuffers,
+    vertex_point_indices: np.ndarray,
     /,
 ) -> dict[str, Any]:
     if not isinstance(mesh.connectivity, PolyhedralConnectivity):
         raise ValueError("Polyhedral blocks require PolyhedralConnectivity.")
     verts_arr = np.asarray(block.vertices, dtype=np.int64)
+    if verts_arr.size:
+        flat_verts = verts_arr.reshape(-1)
+        vertex_point_indices[flat_verts] = flat_verts
+    if block.cell_count:
+        buffers.types.append(np.full((block.cell_count,), VTK_POLYHEDRON, dtype=np.uint8))
+    if (
+        policy.polyhedron_encoding == "face_stream"
+        and block.cell_count > 0
+        and _native_codecs.mesh_io_available("phx_mc_vtk_encode_polyhedron_streams")
+    ):
+        cell_loops_all = [
+            _extract_polyhedron_face_loops(mesh.connectivity, cell_row + local_i)
+            for local_i in range(block.cell_count)
+        ]
+        cfo = np.empty((block.cell_count + 1,), dtype=np.int64)
+        cfo[0] = 0
+        flat_loops: list[np.ndarray] = []
+        for idx, loops in enumerate(cell_loops_all):
+            flat_loops.extend(loops)
+            cfo[idx + 1] = len(flat_loops)
+        fvo = np.empty((len(flat_loops) + 1,), dtype=np.int64)
+        fvo[0] = 0
+        pos = 0
+        for fi, lp in enumerate(flat_loops):
+            pos += lp.size
+            fvo[fi + 1] = pos
+        fv = (
+            np.concatenate(flat_loops).astype(np.int64, copy=False)
+            if pos > 0
+            else np.empty((0,), dtype=np.int64)
+        )
+        encoded = _native_codecs.vtk_encode_polyhedron_streams(cfo, fvo, fv)
+        if encoded is not None:
+            st_off, st_data = encoded
+            buffers.connectivity.append(st_data)
+            buffers.offsets.append(st_off[1:] + buffers.conn_count)
+            buffers.conn_count += int(st_data.size)
+            return {
+                "name": block.name,
+                "cell_kind": "polyhedron",
+                "count": block.cell_count,
+                "arity": block.arity,
+                "order": 1,
+                "serendipity": False,
+            }
+
+    cell_offsets: list[int] = []
+    face_offsets_local: list[int] = []
+    poly_offsets_local: list[int] = []
+    poly_to_faces_local: list[int] = []
     for local_i in range(block.cell_count):
         loops = _extract_polyhedron_face_loops(mesh.connectivity, cell_row + local_i)
-        buffers["types"].append(VTK_POLYHEDRON)
         if policy.polyhedron_encoding == "face_stream":
             stream: list[int] = [len(loops)]
             for loop in loops:
-                stream.append(int(loop.size))
-                stream.extend(int(v) for v in loop.tolist())
-            buffers["connectivity"].extend(stream)
-            buffers["offsets"].append(len(buffers["connectivity"]))
+                stream.append(loop.size)
+                stream.extend(loop.tolist())
+            stream_arr = np.asarray(stream, dtype=np.int64)
+            buffers.connectivity.append(stream_arr)
+            buffers.conn_count += stream_arr.size
+            cell_offsets.append(buffers.conn_count)
         else:
-            uniq_verts = sorted({int(v) for loop in loops for v in loop.tolist()})
-            buffers["connectivity"].extend(uniq_verts)
-            buffers["offsets"].append(len(buffers["connectivity"]))
+            uniq_verts = np.unique(
+                np.concatenate(loops) if loops else np.zeros((0,), dtype=np.int64)
+            ).astype(np.int64, copy=False)
+            buffers.connectivity.append(uniq_verts)
+            buffers.conn_count += uniq_verts.size
+            cell_offsets.append(buffers.conn_count)
             for loop in loops:
-                face_idx = len(buffers["face_offsets"]) - 1
-                buffers["face_connectivity"].extend(int(v) for v in loop.tolist())
-                buffers["face_offsets"].append(len(buffers["face_connectivity"]))
-                buffers["poly_to_faces"].append(face_idx)
-            buffers["poly_offsets"].append(len(buffers["poly_to_faces"]))
-        for v in verts_arr[local_i].tolist():
-            vertex_nodes_map[int(v)] = int(v)
+                face_idx = buffers.face_count
+                loop_arr = np.asarray(loop, dtype=np.int64)
+                buffers.face_connectivity.append(loop_arr)
+                buffers.face_conn_count += loop_arr.size
+                buffers.face_count += 1
+                face_offsets_local.append(buffers.face_conn_count)
+                poly_to_faces_local.append(face_idx)
+            buffers.poly_to_faces_count += len(loops)
+            poly_offsets_local.append(buffers.poly_to_faces_count)
+    if cell_offsets:
+        buffers.offsets.append(np.asarray(cell_offsets, dtype=np.int64))
+    if face_offsets_local:
+        buffers.face_offsets.append(np.asarray(face_offsets_local, dtype=np.int64))
+    if poly_to_faces_local:
+        buffers.poly_to_faces.append(np.asarray(poly_to_faces_local, dtype=np.int64))
+    if poly_offsets_local:
+        buffers.poly_offsets.append(np.asarray(poly_offsets_local, dtype=np.int64))
     return {
         "name": block.name,
         "cell_kind": "polyhedron",
@@ -1844,18 +1944,24 @@ def _append_standard_block(
     element: object,
     route_arr: np.ndarray,
     policy: VtkHdfInteropPolicy,
-    buffers: dict[str, list[int]],
-    vertex_nodes_map: dict[int, int],
+    buffers: _VtkHdfPartitionBuffers,
+    vertex_point_indices: np.ndarray,
     /,
 ) -> dict[str, Any]:
     verts_arr = np.asarray(block.vertices, dtype=np.int64)
     if block.cell_kind == "polygon":
-        for row in verts_arr:
-            buffers["types"].append(VTK_POLYGON)
-            buffers["connectivity"].extend(int(v) for v in row.tolist())
-            buffers["offsets"].append(len(buffers["connectivity"]))
-            for v in row.tolist():
-                vertex_nodes_map[int(v)] = int(v)
+        n_cells, arity = verts_arr.shape
+        if n_cells:
+            buffers.types.append(np.full((n_cells,), VTK_POLYGON, dtype=np.uint8))
+            buffers.connectivity.append(
+                np.ascontiguousarray(verts_arr, dtype=np.int64).reshape(-1)
+            )
+            buffers.offsets.append(
+                buffers.conn_count + np.arange(1, n_cells + 1, dtype=np.int64) * arity
+            )
+            buffers.conn_count += n_cells * arity
+            flat_verts = verts_arr.reshape(-1)
+            vertex_point_indices[flat_verts] = flat_verts
         return {
             "name": block.name,
             "cell_kind": "polygon",
@@ -1871,11 +1977,17 @@ def _append_standard_block(
     vtk_type, vtk_ref = _select_vtk_type_for_element(block.cell_kind, element, policy)
     elem_ref = np.asarray(element.reference_nodes, dtype=np.float64)
     perm_vtk_to_elem = _match_node_permutation(vtk_ref, elem_ref)
-    vtk_conn = route_arr[:, np.argsort(perm_vtk_to_elem)]
-    for row in vtk_conn:
-        buffers["types"].append(vtk_type)
-        buffers["connectivity"].extend(int(v) for v in row.tolist())
-        buffers["offsets"].append(len(buffers["connectivity"]))
+    vtk_conn = np.ascontiguousarray(
+        route_arr[:, np.argsort(perm_vtk_to_elem)], dtype=np.int64
+    )
+    n_cells, n_nodes = vtk_conn.shape
+    if n_cells:
+        buffers.types.append(np.full((n_cells,), vtk_type, dtype=np.uint8))
+        buffers.connectivity.append(vtk_conn.reshape(-1))
+        buffers.offsets.append(
+            buffers.conn_count + np.arange(1, n_cells + 1, dtype=np.int64) * n_nodes
+        )
+        buffers.conn_count += n_cells * n_nodes
     ref_corners = np.asarray(
         reference_cell_topology(block.cell_kind).vertices, dtype=np.float64
     )
@@ -1887,15 +1999,23 @@ def _append_standard_block(
         dtype=np.int64,
     )
     corner_geo = route_arr[:, corner_in_elem]
-    for mv, gv in zip(
-        verts_arr.reshape(-1).tolist(), corner_geo.reshape(-1).tolist(), strict=True
-    ):
-        prev = vertex_nodes_map.get(int(mv))
-        if prev is not None and prev != int(gv):
+    flat_mv = verts_arr.reshape(-1)
+    flat_gv = corner_geo.reshape(-1)
+    if flat_mv.size != flat_gv.size:
+        raise ValueError(
+            "Geometry corner nodes do not align uniquely with mesh vertices."
+        )
+    if flat_mv.size:
+        existing = vertex_point_indices[flat_mv]
+        if np.any((existing >= 0) & (existing != flat_gv)):
             raise ValueError(
                 "Geometry corner nodes do not align uniquely with mesh vertices."
             )
-        vertex_nodes_map[int(mv)] = int(gv)
+        vertex_point_indices[flat_mv] = flat_gv
+        if np.any(vertex_point_indices[flat_mv] != flat_gv):
+            raise ValueError(
+                "Geometry corner nodes do not align uniquely with mesh vertices."
+            )
     return {
         "name": block.name,
         "cell_kind": block.cell_kind,
@@ -1907,12 +2027,8 @@ def _append_standard_block(
 
 
 def _resolve_partition_point_ids(
-    mesh: CellMesh, points: np.ndarray, vertex_nodes_map: Mapping[int, int], /
+    mesh: CellMesh, points: np.ndarray, vertex_point_indices: np.ndarray, /
 ) -> tuple[np.ndarray, np.ndarray]:
-    n_mesh_verts = mesh.coordinates.shape[0]
-    vertex_point_indices = np.full((n_mesh_verts,), -1, dtype=np.int64)
-    for mv, gv in vertex_nodes_map.items():
-        vertex_point_indices[mv] = gv
     missing_verts = np.flatnonzero(vertex_point_indices < 0)
     if missing_verts.size:
         if points.shape == mesh.coordinates.shape and np.array_equal(
@@ -1942,24 +2058,16 @@ def _encode_single_mesh_partition(
     effective_geometry = CellGeometrySpec.affine(mesh) if geometry is None else geometry
     elements, routes, geo_coords = effective_geometry.resolve(mesh)
     points = np.asarray(geo_coords, dtype=np.float64)
-    buffers: dict[str, list[int]] = {
-        "types": [],
-        "offsets": [0],
-        "connectivity": [],
-        "face_offsets": [0],
-        "face_connectivity": [],
-        "poly_offsets": [0],
-        "poly_to_faces": [],
-    }
+    buffers = _VtkHdfPartitionBuffers()
     block_meta: list[dict[str, Any]] = []
-    vertex_nodes_map: dict[int, int] = {}
+    vertex_point_indices = np.full((mesh.coordinates.shape[0],), -1, dtype=np.int64)
     has_polyhedron = False
     cell_row = 0
     for block, element, route in zip(mesh.blocks, elements, routes, strict=True):
         if block.cell_kind == "polyhedron":
             has_polyhedron = True
             meta = _append_polyhedron_block(
-                mesh, block, cell_row, policy, buffers, vertex_nodes_map
+                mesh, block, cell_row, policy, buffers, vertex_point_indices
             )
         else:
             meta = _append_standard_block(
@@ -1968,28 +2076,43 @@ def _encode_single_mesh_partition(
                 np.asarray(route, dtype=np.int64),
                 policy,
                 buffers,
-                vertex_nodes_map,
+                vertex_point_indices,
             )
         block_meta.append(meta)
         cell_row += block.cell_count
-    vpi, point_global_ids = _resolve_partition_point_ids(mesh, points, vertex_nodes_map)
+    vpi, point_global_ids = _resolve_partition_point_ids(
+        mesh, points, vertex_point_indices
+    )
     cell_global_ids = np.concatenate(
         tuple(np.asarray(block.global_ids, dtype=np.int64) for block in mesh.blocks)
     )
+    empty_i64 = np.zeros((0,), dtype=np.int64)
     return {
         "points": _pad_points_3d(points),
-        "types": np.asarray(buffers["types"], dtype=np.uint8),
-        "offsets": np.asarray(buffers["offsets"], dtype=np.int64),
-        "connectivity": np.asarray(buffers["connectivity"], dtype=np.int64),
+        "types": (
+            np.concatenate(buffers.types)
+            if buffers.types
+            else np.zeros((0,), dtype=np.uint8)
+        ),
+        "offsets": np.concatenate(buffers.offsets),
+        "connectivity": (
+            np.concatenate(buffers.connectivity) if buffers.connectivity else empty_i64
+        ),
         "point_global_ids": point_global_ids,
         "cell_global_ids": cell_global_ids,
         "vertex_point_indices": vpi,
         "block_meta": block_meta,
         "has_polyhedron": has_polyhedron,
-        "face_offsets": np.asarray(buffers["face_offsets"], dtype=np.int64),
-        "face_connectivity": np.asarray(buffers["face_connectivity"], dtype=np.int64),
-        "poly_offsets": np.asarray(buffers["poly_offsets"], dtype=np.int64),
-        "poly_to_faces": np.asarray(buffers["poly_to_faces"], dtype=np.int64),
+        "face_offsets": np.concatenate(buffers.face_offsets),
+        "face_connectivity": (
+            np.concatenate(buffers.face_connectivity)
+            if buffers.face_connectivity
+            else empty_i64
+        ),
+        "poly_offsets": np.concatenate(buffers.poly_offsets),
+        "poly_to_faces": (
+            np.concatenate(buffers.poly_to_faces) if buffers.poly_to_faces else empty_i64
+        ),
     }
 
 
@@ -2885,6 +3008,24 @@ def write_vtkhdf(
 def _decode_polyhedron_face_stream(
     stream: np.ndarray, point_offset: int, point_global_remap: np.ndarray | None, /
 ) -> tuple[np.ndarray, ...]:
+    stream_i64 = np.ascontiguousarray(stream, dtype=np.int64)
+    native = _native_codecs.vtk_decode_polyhedron_streams(
+        np.asarray((0, stream_i64.size), dtype=np.int64),
+        stream_i64,
+        point_offset=point_offset,
+        point_remap=point_global_remap,
+        strict_min_faces=True,
+    )
+    if native is not None:
+        if native.error_kind is not _native_codecs.MeshIoErrorKind.NONE:
+            raise ResourceReadError(
+                "malformed",
+                native.error_message or "VTK_POLYHEDRON face stream is malformed.",
+            )
+        fvo = native.face_vertex_offsets.tolist()
+        fv = native.face_vertices
+        return tuple(fv[fvo[i] : fvo[i + 1]].copy() for i in range(len(fvo) - 1))
+
     if stream.size < 5:
         raise ResourceReadError("malformed", "VTK_POLYHEDRON face stream is truncated.")
     n_faces = int(stream[0])
@@ -3173,7 +3314,11 @@ def _prepare_block_routes(
     has_high_order = False
     for b_name, b_kind, b_order, b_ser, chunk in block_specs:
         if b_kind in ("polyhedron", "polygon"):
-            verts_mat = np.asarray([c["nodes"] for c in chunk], dtype=np.int32)
+            verts_mat = (
+                np.stack([c["nodes"] for c in chunk], axis=0).astype(np.int32, copy=False)
+                if chunk
+                else np.empty((0, 0), dtype=np.int32)
+            )
             corner_rows_list.append(verts_mat)
             elements_map[b_name] = CellVertexGeometryElement(b_kind, verts_mat.shape[1])
             routes_map[b_name] = verts_mat
@@ -3193,19 +3338,37 @@ def _prepare_block_routes(
             ],
             dtype=np.int32,
         )
-        elem_conn_rows = np.empty((len(chunk), elem_ref.shape[0]), dtype=np.int32)
-        perm_cache: dict[tuple[int, int], np.ndarray] = {}
-        for row_i, cell in enumerate(chunk):
-            vtype = int(cell["vtk_type"])
-            nodes_arr = cell["nodes"]
-            cache_key = (vtype, int(nodes_arr.size))
-            perm = perm_cache.get(cache_key)
-            if perm is None:
+        if not chunk:
+            elem_conn_rows = np.empty((0, elem_ref.shape[0]), dtype=np.int32)
+        else:
+            first_vtype = int(chunk[0]["vtk_type"])
+            first_n_nodes = chunk[0]["nodes"].size
+            if all(
+                int(cell["vtk_type"]) == first_vtype
+                and cell["nodes"].size == first_n_nodes
+                for cell in chunk
+            ):
                 perm = _match_node_permutation(
-                    _vtk_reference_nodes(vtype, int(nodes_arr.size)), elem_ref
+                    _vtk_reference_nodes(first_vtype, first_n_nodes), elem_ref
                 )
-                perm_cache[cache_key] = perm
-            elem_conn_rows[row_i] = nodes_arr[perm].astype(np.int32, copy=False)
+                raw_mat = np.stack([cell["nodes"] for cell in chunk], axis=0)
+                elem_conn_rows = raw_mat[:, perm].astype(np.int32, copy=False)
+            else:
+                elem_conn_rows = np.empty((len(chunk), elem_ref.shape[0]), dtype=np.int32)
+                grouped_rows: dict[tuple[int, int], list[int]] = {}
+                for row_i, cell in enumerate(chunk):
+                    key = (int(cell["vtk_type"]), cell["nodes"].size)
+                    grouped_rows.setdefault(key, []).append(row_i)
+                for (vtype, n_nodes), row_indices in grouped_rows.items():
+                    perm = _match_node_permutation(
+                        _vtk_reference_nodes(vtype, n_nodes), elem_ref
+                    )
+                    sub_mat = np.stack(
+                        [chunk[row_i]["nodes"] for row_i in row_indices], axis=0
+                    )
+                    elem_conn_rows[row_indices] = sub_mat[:, perm].astype(
+                        np.int32, copy=False
+                    )
         elements_map[b_name] = element
         routes_map[b_name] = elem_conn_rows
         corner_rows_list.append(elem_conn_rows[:, corner_in_elem])
@@ -4547,12 +4710,30 @@ def _unique_vertices_from_face_stream(stream: np.ndarray, /) -> np.ndarray:
 
 
 def _pack_native_polyhedron_block(streams: Sequence[np.ndarray], /) -> NativeCellBlock:
-    vert_lists = [_unique_vertices_from_face_stream(s) for s in streams]
-    widths = [v.shape[0] for v in vert_lists]
     faces_flat = np.concatenate(streams) if streams else np.zeros((0,), dtype=np.int64)
     face_offs = np.cumsum(
         np.asarray([s.shape[0] for s in streams], dtype=np.int64), dtype=np.int64
     )
+    vert_lists: list[np.ndarray] | None = None
+    if streams and _native_codecs.mesh_io_available(
+        "phx_mc_vtk_decode_polyhedron_streams"
+    ):
+        stream_offs = np.empty((len(streams) + 1,), dtype=np.int64)
+        stream_offs[0] = 0
+        stream_offs[1:] = face_offs
+        native = _native_codecs.vtk_decode_polyhedron_streams(
+            stream_offs, faces_flat, strict_min_faces=False
+        )
+        if (
+            native is not None
+            and native.error_kind is _native_codecs.MeshIoErrorKind.NONE
+        ):
+            cuo = native.cell_unique_offsets.tolist()
+            uv = native.unique_vertices
+            vert_lists = [uv[cuo[i] : cuo[i + 1]].copy() for i in range(len(streams))]
+    if vert_lists is None:
+        vert_lists = [_unique_vertices_from_face_stream(s) for s in streams]
+    widths = [v.shape[0] for v in vert_lists]
     if widths and all(w == widths[0] for w in widths):
         data = np.stack(vert_lists, axis=0)
         return NativeCellBlock(
@@ -4744,49 +4925,93 @@ def decode_vtkhdf_bytes(data: bytes, /) -> NativeMeshData:
     )
 
 
+def _is_monotonic_offsets(offsets: np.ndarray, limit: int, /) -> bool:
+    if offsets.size == 0:
+        return True
+    if int(offsets[0]) < 0 or int(offsets[-1]) > limit:
+        return False
+    return bool(offsets.size == 1 or np.all(offsets[1:] >= offsets[:-1]))
+
+
 def _encode_native_vtkhdf_block(
     block: NativeCellBlock,
     n_points: int,
-    types_out: list[int],
-    offsets_out: list[int],
-    conn_out: list[int],
+    conn_cursor: int,
+    types_parts: list[np.ndarray],
+    offsets_parts: list[np.ndarray],
+    conn_parts: list[np.ndarray],
     /,
-) -> bool:
+) -> tuple[bool, int]:
     if block.cell_type == "polyhedron" or block.cell_type.startswith("polyhedron"):
         if block.faces is None or block.face_offsets is None:
             raise ValueError(
                 "Polyhedron NativeCellBlock requires faces and face_offsets for VTKHDF encoding."
             )
+        face_offsets = np.asarray(block.face_offsets, dtype=np.int64)
+        n_cells = face_offsets.shape[0]
+        if n_cells == 0:
+            return True, conn_cursor
+        faces_arr = np.asarray(block.faces, dtype=np.int64)
+        if _is_monotonic_offsets(face_offsets, faces_arr.size):
+            end_pos = int(face_offsets[-1])
+            types_parts.append(np.full((n_cells,), VTK_POLYHEDRON, dtype=np.uint8))
+            conn_parts.append(faces_arr[:end_pos])
+            offsets_parts.append(conn_cursor + face_offsets)
+            return True, conn_cursor + end_pos
+        local_offsets: list[int] = []
         start = 0
-        for stop_raw in block.face_offsets.tolist():
+        for stop_raw in face_offsets.tolist():
             stop = int(stop_raw)
-            stream = np.asarray(block.faces[start:stop], dtype=np.int64)
-            types_out.append(VTK_POLYHEDRON)
-            conn_out.extend(int(v) for v in stream.tolist())
-            offsets_out.append(len(conn_out))
+            stream = faces_arr[start:stop]
+            conn_parts.append(stream)
+            conn_cursor += stream.size
+            local_offsets.append(conn_cursor)
             start = stop
-        return True
+        types_parts.append(np.full((n_cells,), VTK_POLYHEDRON, dtype=np.uint8))
+        offsets_parts.append(np.asarray(local_offsets, dtype=np.int64))
+        return True, conn_cursor
     if block.cell_type == "polygon" or block.cell_type.startswith("polygon"):
         if block.offsets is not None:
+            block_offsets = np.asarray(block.offsets, dtype=np.int64)
+            n_cells = block_offsets.shape[0]
+            if n_cells == 0:
+                return False, conn_cursor
+            data_arr = np.asarray(block.data, dtype=np.int64)
+            if _is_monotonic_offsets(block_offsets, data_arr.size):
+                end_pos = int(block_offsets[-1])
+                flat = data_arr[:end_pos]
+                if flat.size and (np.any(flat < 0) or np.any(flat >= n_points)):
+                    raise ValueError("VTKHDF polygon connectivity index out of range.")
+                types_parts.append(np.full((n_cells,), VTK_POLYGON, dtype=np.uint8))
+                conn_parts.append(flat)
+                offsets_parts.append(conn_cursor + block_offsets)
+                return False, conn_cursor + end_pos
+            local_offsets = []
             start = 0
-            for stop_raw in block.offsets.tolist():
+            for stop_raw in block_offsets.tolist():
                 stop = int(stop_raw)
-                row = np.asarray(block.data[start:stop], dtype=np.int64)
+                row = data_arr[start:stop]
                 if row.size and (np.any(row < 0) or np.any(row >= n_points)):
                     raise ValueError("VTKHDF polygon connectivity index out of range.")
-                types_out.append(VTK_POLYGON)
-                conn_out.extend(int(v) for v in row.tolist())
-                offsets_out.append(len(conn_out))
+                conn_parts.append(row)
+                conn_cursor += row.size
+                local_offsets.append(conn_cursor)
                 start = stop
+            types_parts.append(np.full((n_cells,), VTK_POLYGON, dtype=np.uint8))
+            offsets_parts.append(np.asarray(local_offsets, dtype=np.int64))
         else:
-            mat = np.asarray(block.data, dtype=np.int64)
+            mat = np.ascontiguousarray(block.data, dtype=np.int64)
             if mat.size and (np.any(mat < 0) or np.any(mat >= n_points)):
                 raise ValueError("VTKHDF polygon connectivity index out of range.")
-            for row in mat:
-                types_out.append(VTK_POLYGON)
-                conn_out.extend(int(v) for v in row.tolist())
-                offsets_out.append(len(conn_out))
-        return False
+            n_cells, arity = mat.shape
+            if n_cells:
+                types_parts.append(np.full((n_cells,), VTK_POLYGON, dtype=np.uint8))
+                conn_parts.append(mat.reshape(-1))
+                offsets_parts.append(
+                    conn_cursor + np.arange(1, n_cells + 1, dtype=np.int64) * arity
+                )
+                conn_cursor += n_cells * arity
+        return False, conn_cursor
     if block.offsets is not None or block.faces is not None:
         raise ValueError(
             f"Non-polygonal VTKHDF block {block.cell_type!r} cannot be ragged."
@@ -4795,12 +5020,16 @@ def _encode_native_vtkhdf_block(
     mat = np.asarray(block.data, dtype=np.int64)
     if mat.size and (np.any(mat < 0) or np.any(mat >= n_points)):
         raise ValueError("VTKHDF cell connectivity index out of range.")
-    vtk_mat = mat[:, perm]
-    for row in vtk_mat:
-        types_out.append(vtk_type)
-        conn_out.extend(int(v) for v in row.tolist())
-        offsets_out.append(len(conn_out))
-    return False
+    vtk_mat = np.ascontiguousarray(mat[:, perm], dtype=np.int64)
+    n_cells, arity = vtk_mat.shape
+    if n_cells:
+        types_parts.append(np.full((n_cells,), vtk_type, dtype=np.uint8))
+        conn_parts.append(vtk_mat.reshape(-1))
+        offsets_parts.append(
+            conn_cursor + np.arange(1, n_cells + 1, dtype=np.int64) * arity
+        )
+        conn_cursor += n_cells * arity
+    return False, conn_cursor
 
 
 def encode_vtkhdf_bytes(
@@ -4831,15 +5060,30 @@ def encode_vtkhdf_bytes(
         points_3d = np.zeros((raw_pts.shape[0], 3), dtype=pts_dtype)
         points_3d[:, : raw_pts.shape[1]] = raw_pts.astype(pts_dtype, copy=False)
 
-    types_out: list[int] = []
-    offsets_out: list[int] = [0]
-    conn_out: list[int] = []
+    types_parts: list[np.ndarray] = []
+    offsets_parts: list[np.ndarray] = [np.zeros((1,), dtype=np.int64)]
+    conn_parts: list[np.ndarray] = []
+    conn_cursor = 0
     has_polyhedron = False
     for block in mesh.cells:
-        if _encode_native_vtkhdf_block(
-            block, points_3d.shape[0], types_out, offsets_out, conn_out
-        ):
+        block_has_poly, conn_cursor = _encode_native_vtkhdf_block(
+            block,
+            points_3d.shape[0],
+            conn_cursor,
+            types_parts,
+            offsets_parts,
+            conn_parts,
+        )
+        if block_has_poly:
             has_polyhedron = True
+
+    types_arr = (
+        np.concatenate(types_parts) if types_parts else np.zeros((0,), dtype=np.uint8)
+    )
+    offsets_arr = np.concatenate(offsets_parts)
+    conn_arr = (
+        np.concatenate(conn_parts) if conn_parts else np.zeros((0,), dtype=np.int64)
+    )
 
     buffer = io.BytesIO()
     with h5py.File(buffer, mode="w") as handle:
@@ -4852,15 +5096,16 @@ def encode_vtkhdf_bytes(
             "NumberOfPoints", data=np.asarray([points_3d.shape[0]], dtype=np.int64)
         )
         root.create_dataset(
-            "NumberOfCells", data=np.asarray([len(types_out)], dtype=np.int64)
+            "NumberOfCells", data=np.asarray([types_arr.shape[0]], dtype=np.int64)
         )
         root.create_dataset(
-            "NumberOfConnectivityIds", data=np.asarray([len(conn_out)], dtype=np.int64)
+            "NumberOfConnectivityIds",
+            data=np.asarray([conn_arr.shape[0]], dtype=np.int64),
         )
         root.create_dataset("Points", data=points_3d)
-        root.create_dataset("Types", data=np.asarray(types_out, dtype=np.uint8))
-        root.create_dataset("Offsets", data=np.asarray(offsets_out, dtype=np.int64))
-        root.create_dataset("Connectivity", data=np.asarray(conn_out, dtype=np.int64))
+        root.create_dataset("Types", data=types_arr)
+        root.create_dataset("Offsets", data=offsets_arr)
+        root.create_dataset("Connectivity", data=conn_arr)
         if mesh.point_data:
             pgrp = root.create_group("PointData")
             for name, arr in mesh.point_data.items():

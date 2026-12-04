@@ -13,6 +13,14 @@ from typing import Callable, TYPE_CHECKING
 import numpy as np
 
 from ..._interpolation import rational_bspline_curve_spans
+from ..._meshcore import (
+    cad_isolate_curve_surface,
+    cad_march_ssi_branch,
+    CadModel,
+    meshcore_available,
+    NativeCurveSurfaceIsolation,
+    NativeSsiBranchMarch,
+)
 from ...algebraic._exact_univariate import isolate_real_roots
 from ...discretization._coordinate_enclosure import (
     add,
@@ -28,9 +36,11 @@ from ...discretization._coordinate_enclosure import (
     scale,
     subtract,
 )
+from ...discretization._exact_algebraic_geometry import coefficient_endpoint
 from ._intersection_kernel import krawczyk
 from ._patches import (
     AbstractCurve,
+    AbstractSurfacePatch,
     BSplineCurve,
     BSplineSurfacePatch,
     ExactLineCurve,
@@ -2772,9 +2782,169 @@ def project_spline_face(
     )
 
 
+def _lower_entities_with_bounds(
+    surfaces: tuple[AbstractSurfacePatch, ...],
+    curves: tuple[AbstractCurve, ...],
+    /,
+) -> tuple[CadModel, np.ndarray, np.ndarray] | None:
+    from ._native_bundle import (
+        _coefficient_sources,
+        _computed_coefficient_intervals,
+        _NodeBank,
+        _ragged,
+        cad_entity_model,
+        CadBundleSupportError,
+    )
+
+    try:
+        model = cad_entity_model(surfaces, curves, ())
+    except CadBundleSupportError:
+        return None
+    bank = _NodeBank()
+    for surface in surfaces:
+        bank.node(surface)
+    for curve in curves:
+        bank.node(curve)
+    integer_offsets, integers = _ragged(bank.integers, np.int64)
+    real_offsets, reals = _ragged(bank.reals, np.float64)
+    if (
+        not np.array_equal(np.asarray(bank.kinds, dtype=np.int32), model.node_kinds)
+        or not np.array_equal(integer_offsets, model.node_integer_offsets)
+        or not np.array_equal(integers, model.node_integers)
+        or not np.array_equal(real_offsets, model.node_real_offsets)
+        or not np.array_equal(reals, model.node_reals)
+    ):
+        return None
+    lower = np.full(reals.shape, -np.inf, dtype=np.float64)
+    upper = np.full(reals.shape, np.inf, dtype=np.float64)
+    for entity in bank._entities:
+        index = bank._memo[id(entity)]
+        node_first, node_last = int(real_offsets[index]), int(real_offsets[index + 1])
+        computed = _computed_coefficient_intervals(bank, entity, index)
+        if computed is not None:
+            for node, intervals in computed.items():
+                child_first = int(real_offsets[node])
+                if len(intervals) != int(real_offsets[node + 1]) - child_first:
+                    return None
+                for offset, (lo, hi) in enumerate(intervals):
+                    lower[child_first + offset] = coefficient_endpoint(
+                        lo, upper=False, saturate=True
+                    )
+                    upper[child_first + offset] = coefficient_endpoint(
+                        hi, upper=True, saturate=True
+                    )
+            continue
+        exact = _coefficient_sources(entity, reals[node_first:node_last])
+        if exact is None:
+            continue
+        if len(exact) != node_last - node_first:
+            return None
+        for offset, value in enumerate(exact):
+            lower[node_first + offset] = coefficient_endpoint(
+                value, upper=False, saturate=True
+            )
+            upper[node_first + offset] = coefficient_endpoint(
+                value, upper=True, saturate=True
+            )
+    lower.setflags(write=False)
+    upper.setflags(write=False)
+    return model, lower, upper
+
+
+def isolate_curve_surface_native(
+    curve: AbstractCurve,
+    t_lower: float,
+    t_upper: float,
+    surface: AbstractSurfacePatch,
+    uv_lower: tuple[float, float],
+    uv_upper: tuple[float, float],
+    /,
+    *,
+    max_depth: int = 16,
+    max_boxes: int = 4096,
+    min_width: float = 1.0e-9,
+    parallelism: int | None = None,
+) -> NativeCurveSurfaceIsolation | None:
+    """Certified Krawczyk curve-surface root isolation via meshcore when supported.
+
+    Returns ``None`` if meshcore is unavailable or either entity cannot be lowered
+    with exact coefficient intervals, allowing callers to fall back to exact
+    rational / Python isolation.
+    """
+    if not meshcore_available():
+        return None
+    lowered = _lower_entities_with_bounds((surface,), (curve,))
+    if lowered is None:
+        return None
+    model, coeff_lo, coeff_hi = lowered
+    surf_node = int(model.surface_nodes[0])
+    curve_node = int(model.curve_nodes[0])
+    return cad_isolate_curve_surface(
+        model,
+        curve_node,
+        float(t_lower),
+        float(t_upper),
+        surf_node,
+        (float(uv_lower[0]), float(uv_lower[1])),
+        (float(uv_upper[0]), float(uv_upper[1])),
+        coeff_lo=coeff_lo,
+        coeff_hi=coeff_hi,
+        max_depth=max_depth,
+        max_boxes=max_boxes,
+        min_width=min_width,
+        parallelism=parallelism,
+    )
+
+
+def march_ssi_branch_native(
+    first: AbstractSurfacePatch,
+    first_lower: tuple[float, float],
+    first_upper: tuple[float, float],
+    second: AbstractSurfacePatch,
+    second_lower: tuple[float, float],
+    second_upper: tuple[float, float],
+    q_start: np.ndarray,
+    /,
+    *,
+    tangent_sign: int = 1,
+    step_size: float = 0.05,
+    max_steps: int = 256,
+) -> NativeSsiBranchMarch | None:
+    """Certified Krawczyk predictor-corrector SSI branch march via meshcore.
+
+    Returns ``None`` if meshcore is unavailable or either surface cannot be
+    lowered with exact coefficient intervals.
+    """
+    if not meshcore_available():
+        return None
+    lowered = _lower_entities_with_bounds((first, second), ())
+    if lowered is None:
+        return None
+    model, coeff_lo, coeff_hi = lowered
+    surf1 = int(model.surface_nodes[0])
+    surf2 = int(model.surface_nodes[1])
+    return cad_march_ssi_branch(
+        model,
+        surf1,
+        (float(first_lower[0]), float(first_lower[1])),
+        (float(first_upper[0]), float(first_upper[1])),
+        surf2,
+        (float(second_lower[0]), float(second_lower[1])),
+        (float(second_upper[0]), float(second_upper[1])),
+        q_start,
+        coeff_lo=coeff_lo,
+        coeff_hi=coeff_hi,
+        tangent_sign=tangent_sign,
+        step_size=step_size,
+        max_steps=max_steps,
+    )
+
+
 __all__ = [
     "CurveProjection",
     "SplineProjection",
+    "isolate_curve_surface_native",
+    "march_ssi_branch_native",
     "project_bspline_curve",
     "project_spline_face",
 ]

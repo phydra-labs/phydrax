@@ -20,6 +20,7 @@ import equinox as eqx
 import numpy as np
 
 from .._fingerprint import canonical_fingerprint
+from .._meshcore import _codecs as _native_codecs
 from .._publication import PublicationMode, publish_bytes
 from .._strict import StrictModule
 from ..discretization._exact_algebraic_geometry import (
@@ -920,11 +921,6 @@ class _Writer:
 
     def _text(self, root: int, orientation: str, location: int) -> bytes:
         count = len(self.records)
-        header = {
-            "V1": "CASCADE Topology V1, (c) Matra-Datavision",
-            "V2": "CASCADE Topology V2, (c) Matra-Datavision",
-            "V3": "CASCADE Topology V3, (c) Open Cascade",
-        }[self.version]
         flags = {
             "Ve": "0101101",
             "Ed": "0101000",
@@ -934,6 +930,70 @@ class _Writer:
             "So": "0100000",
             "Co": "1100000",
         }
+        if count > 0 and _native_codecs.mesh_io_available("phx_mc_brep_text_serialize"):
+            kind_codes = {
+                "Ve": 0,
+                "Ed": 1,
+                "Wi": 2,
+                "Fa": 3,
+                "Sh": 4,
+                "So": 5,
+                "CS": 6,
+                "Co": 7,
+            }
+            ori_codes = {"+": 0, "-": 1, "i": 2, "e": 3}
+            match self.version:
+                case "V1":
+                    ver_code = 1
+                case "V2":
+                    ver_code = 2
+                case "V3":
+                    ver_code = 3
+                case _ as unreachable_ver:
+                    assert_never(unreachable_ver)
+            rec_kinds = np.asarray(
+                [kind_codes[kind] for kind, _, _ in self.records], dtype=np.int32
+            )
+            rec_geoms = [geom.encode("ascii") for _, geom, _ in self.records]
+            rec_flags = "".join(
+                self.record_flags.get(rec_i, flags[kind])
+                for rec_i, (kind, _, _) in enumerate(self.records)
+            ).encode("ascii")
+            child_offs = [0]
+            child_oris: list[int] = []
+            child_recs: list[int] = []
+            child_locs: list[int] = []
+            for _, _, children in self.records:
+                for orient, rec_idx, loc in children:
+                    child_oris.append(ori_codes[orient])
+                    child_recs.append(rec_idx)
+                    child_locs.append(loc)
+                child_offs.append(len(child_oris))
+            serialized = _native_codecs.brep_text_serialize(
+                version=ver_code,
+                root_orientation=ori_codes[orientation],
+                root_record_index=root,
+                root_location=location,
+                locations=[item.encode("ascii") for item in self.locations],
+                curves2d=[item.encode("ascii") for item in self.curves2d],
+                curves3d=[item.encode("ascii") for item in self.curves],
+                surfaces=[item.encode("ascii") for item in self.surfaces],
+                record_kinds=rec_kinds,
+                record_geoms=rec_geoms,
+                record_flags_7=rec_flags,
+                record_child_offsets=np.asarray(child_offs, dtype=np.int64),
+                child_orientations=np.asarray(child_oris, dtype=np.int32),
+                child_record_indices=np.asarray(child_recs, dtype=np.int64),
+                child_locations=np.asarray(child_locs, dtype=np.int64),
+            )
+            if serialized is not None:
+                return serialized
+
+        header = {
+            "V1": "CASCADE Topology V1, (c) Matra-Datavision",
+            "V2": "CASCADE Topology V2, (c) Matra-Datavision",
+            "V3": "CASCADE Topology V3, (c) Open Cascade",
+        }[self.version]
         parts = [_DRAWABLE, "", header]
         parts.append(f"Locations {len(self.locations)}")
         parts.extend(self.locations)

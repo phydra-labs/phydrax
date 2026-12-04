@@ -18,6 +18,13 @@ import numpy as np
 from .._exact_kernels import interval_bernstein_restrict
 from .._fingerprint import canonical_fingerprint
 from .._meshcore import meshcore_available
+from .._meshcore._splines import (
+    bernstein_product_1d_exact,
+    bernstein_product_2d_exact,
+    bspline_bezier_extract_f64,
+    bspline_bezier_extract_interval,
+    bspline_span_extract_exact,
+)
 
 
 if TYPE_CHECKING:
@@ -204,6 +211,23 @@ def bezier_refinement(
     lower, upper = knots_[degree_], knots_[-degree_ - 1]
     if not lower < upper:
         raise ValueError("B-spline knots must define a positive active interval.")
+    if not exact:
+        if upper_values is None:
+            native_f64 = bspline_bezier_extract_f64(knots_, values, degree_)
+            if native_f64 is not None:
+                native_pieces, native_bounds = native_f64
+                return np.moveaxis(native_pieces, 1, axis_ + 1), native_bounds
+        else:
+            native_interval = bspline_bezier_extract_interval(
+                knots_, values, upper_values, degree_
+            )
+            if native_interval is not None:
+                native_lo, native_hi, native_bounds = native_interval
+                return (
+                    np.moveaxis(native_lo, 1, axis_ + 1),
+                    np.moveaxis(native_hi, 1, axis_ + 1),
+                    native_bounds,
+                )
     for endpoint in (lower, upper):
         while int(np.count_nonzero(knots_ == endpoint)) < degree_ + 1:
             if upper_values is None:
@@ -363,7 +387,14 @@ def _univariate_span_extraction(
 ) -> tuple[tuple[ExactScalar, ...], ...]:
     if degree == 0:
         return ((Fraction(1),),)
-    local_knots = np.asarray(knots[span - degree : span + degree + 2], dtype=object)
+    local_window = knots[span - degree : span + degree + 2]
+    if _all_fractions(local_window):
+        native = bspline_span_extract_exact(
+            cast(Sequence[Fraction], local_window), degree
+        )
+        if native is not None:
+            return native
+    local_knots = np.asarray(local_window, dtype=object)
     identity = np.asarray(
         [
             [Fraction(int(row == column)) for column in range(degree + 1)]
@@ -489,6 +520,11 @@ def _bernstein_product(
 ) -> tuple[ExactScalar, ...]:
     left_degree, right_degree = len(left) - 1, len(right) - 1
     if _all_fractions(left, right):
+        native = bernstein_product_1d_exact(
+            cast(Sequence[Fraction], left), cast(Sequence[Fraction], right)
+        )
+        if native is not None:
+            return native
         # Rational nets multiply as integer numerators over one shared
         # denominator; each product coefficient is normalized once.
         left_numerators, left_denominator = _shared_denominator(left)
@@ -1182,6 +1218,12 @@ def _tensor_bernstein_product(
     first_u, first_v = _tensor_bernstein_shape(first)
     second_u, second_v = _tensor_bernstein_shape(second)
     if _all_fractions(*first, *second):
+        native = bernstein_product_2d_exact(
+            cast(Sequence[Sequence[Fraction]], first),
+            cast(Sequence[Sequence[Fraction]], second),
+        )
+        if native is not None:
+            return native
         # Integer numerators over one shared denominator per net; the binomial
         # weights are integers until the single normalization per coefficient.
         first_numerators, first_denominator = _shared_denominator(

@@ -33,6 +33,11 @@ import jax.numpy as jnp
 import numpy as np
 from jax import Array
 
+from .._compute._sparse import (
+    sparse_colamd,
+    sparse_column_etree_counts,
+    sparse_cpu_available,
+)
 from .._strict import StrictModule
 from ._sparse_contract import SparseStorage
 from ._sparse_ordering import _column_minimum_degree, _validated_inverse, _WorkMeter
@@ -187,35 +192,51 @@ def _gram_column_counts(
 @jax.ensure_compile_time_eval()
 def analyze_sparse_lu(storage: SparseStorage, /) -> SparseLUSymbolicAnalysis:
     """Own the column ordering and bound the pivoted LU fill of ``storage``."""
-    import scipy.sparse as sp
-    from scipy.sparse.csgraph import structural_rank
-
     rows, columns = storage.shape
     if rows != columns:
         raise ValueError("Sparse LU symbolic analysis requires a square pattern.")
     indices = np.asarray(storage.indices, dtype=np.int64)
     indptr = np.asarray(storage.indptr, dtype=np.int64)
-    row_lists = _row_lists(indices, indptr, rows)
-    # LU analysis has no symbolic work cap; its factor bound is charged by plans.
-    meter = _WorkMeter(None)
-    permutation = np.asarray(
-        _column_minimum_degree(row_lists, columns, meter), dtype=np.int64
-    )
-    inverse = _validated_inverse(permutation)
-    permuted_rows = [sorted(inverse[row].tolist()) for row in map(np.asarray, row_lists)]
-    permuted_columns: list[list[int]] = [[] for _ in range(columns)]
-    for row, pattern in enumerate(permuted_rows):
-        for column in pattern:
-            permuted_columns[column].append(row)
-    parent = _column_etree(permuted_columns, rows)
-    post = _postorder(parent)
-    counts = _gram_column_counts(permuted_rows, parent, post)
-    pattern = sp.csr_matrix(
-        (np.ones(indices.size, dtype=np.int8), indices, indptr), shape=(rows, columns)
-    )
-    # Static metadata: a host bool, not a NumPy scalar.
-    nonsingular = bool(structural_rank(pattern) == columns)
-    bound = 2 * sum(counts) if nonsingular else rows * columns
+    if sparse_cpu_available():
+        ordering = sparse_colamd(rows, columns, indptr, indices)
+        permutation = ordering.permutation
+        inverse = _validated_inverse(permutation)
+        _, _, counts_arr, nonsingular = sparse_column_etree_counts(
+            rows, columns, indptr, indices, inverse
+        )
+        bound = (
+            2 * int(np.sum(counts_arr, dtype=np.int64)) if nonsingular else rows * columns
+        )
+        ordering_work = ordering.work
+    else:
+        import scipy.sparse as sp
+        from scipy.sparse.csgraph import structural_rank
+
+        row_lists = _row_lists(indices, indptr, rows)
+        # LU analysis has no symbolic work cap; its factor bound is charged by plans.
+        meter = _WorkMeter(None)
+        permutation = np.asarray(
+            _column_minimum_degree(row_lists, columns, meter), dtype=np.int64
+        )
+        inverse = _validated_inverse(permutation)
+        permuted_rows = [
+            sorted(inverse[row].tolist()) for row in map(np.asarray, row_lists)
+        ]
+        permuted_columns: list[list[int]] = [[] for _ in range(columns)]
+        for row, pattern in enumerate(permuted_rows):
+            for column in pattern:
+                permuted_columns[column].append(row)
+        parent = _column_etree(permuted_columns, rows)
+        post = _postorder(parent)
+        counts = _gram_column_counts(permuted_rows, parent, post)
+        pattern = sp.csr_matrix(
+            (np.ones(indices.size, dtype=np.int8), indices, indptr),
+            shape=(rows, columns),
+        )
+        # Static metadata: a host bool, not a NumPy scalar.
+        nonsingular = bool(structural_rank(pattern) == columns)
+        bound = 2 * sum(counts) if nonsingular else rows * columns
+        ordering_work = meter.total
     payload = b"|".join(
         (
             np.asarray(storage.shape, dtype=np.int64).tobytes(),
@@ -231,7 +252,7 @@ def analyze_sparse_lu(storage: SparseStorage, /) -> SparseLUSymbolicAnalysis:
         size=columns,
         input_nnz=storage.nnz,
         analysis_id=sha256(payload).hexdigest(),
-        ordering_work=meter.total,
+        ordering_work=ordering_work,
     )
 
 

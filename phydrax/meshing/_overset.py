@@ -5286,6 +5286,7 @@ class OversetConnectivity(StrictModule, NonTrainableState):
 
 
 _NATIVE_CELL_KINDS = frozenset({"tetrahedron", "hexahedron"})
+_NATIVE_CELL_KINDS_2D = frozenset({"triangle", "quadrilateral"})
 
 
 def _p1q1_part(part: MeshPart, spec: OversetPartSpec, /) -> bool:
@@ -5314,6 +5315,54 @@ def _p1q1_part(part: MeshPart, spec: OversetPartSpec, /) -> bool:
     )
 
 
+def _p1q1_part_2d(part: MeshPart, spec: OversetPartSpec, /) -> bool:
+    """A 2D part of affine triangles or bilinear quadrilaterals without a solid query."""
+    if spec.solid_query is not None or not isinstance(part.carrier, CellMeshingResult):
+        return False
+    result = part.carrier
+    mesh = result.mesh
+    if (
+        mesh.ambient_dimension != 2
+        or mesh.topological_dimension != 2
+        or isinstance(mesh.connectivity, PolyhedralConnectivity)
+        or result.geometry.source_map is not None
+        or not result.audit.validity.all_certified
+    ):
+        return False
+    elements, routes, points = result.geometry.resolve(mesh)
+    if not np.array_equal(np.asarray(points), np.asarray(mesh.coordinates)):
+        return False
+    return all(
+        block.cell_kind in _NATIVE_CELL_KINDS_2D
+        and isinstance(element, FiniteElementSpec)
+        and element.degree == 1
+        and np.array_equal(np.asarray(route), np.asarray(block.vertices))
+        for block, element, route in zip(mesh.blocks, elements, routes, strict=True)
+    )
+
+
+def _polyhedral_part(part: MeshPart, spec: OversetPartSpec, /) -> bool:
+    """A 3D polyhedral part without a source solid query."""
+    if spec.solid_query is not None or not isinstance(part.carrier, CellMeshingResult):
+        return False
+    result = part.carrier
+    mesh = result.mesh
+    if (
+        mesh.ambient_dimension != 3
+        or mesh.topological_dimension != 3
+        or not isinstance(mesh.connectivity, PolyhedralConnectivity)
+        or len(mesh.blocks) != 1
+        or result.geometry.source_map is not None
+    ):
+        return False
+    return bool(
+        np.array_equal(
+            np.asarray(mesh.connectivity.cell_global_ids, dtype=np.int64),
+            np.asarray(mesh.blocks[0].global_ids, dtype=np.int64),
+        )
+    )
+
+
 def _require_certified_validity(
     parts: tuple[MeshPart, ...], specs: tuple[OversetPartSpec, ...], /
 ) -> None:
@@ -5337,12 +5386,106 @@ def _native_assembly_supported(
     parts: tuple[MeshPart, ...], specs: tuple[OversetPartSpec, ...], /
 ) -> bool:
     """Whether ``phx_mc_overset_assemble`` owns these parts: every part is
-    P1/Q1 and meshcore loads. The Python owner stays the path for 2D,
-    polyhedral, curved and solid-query parts and for a missing library."""
+    3D P1/Q1 and meshcore loads."""
     from .._meshcore import meshcore_available
 
     return meshcore_available() and all(
         _p1q1_part(part, spec) for part, spec in zip(parts, specs, strict=True)
+    )
+
+
+def _native_assembly_2d_supported(
+    parts: tuple[MeshPart, ...], specs: tuple[OversetPartSpec, ...], /
+) -> bool:
+    from .._meshcore import meshcore_available
+
+    return meshcore_available() and all(
+        _p1q1_part_2d(part, spec) for part, spec in zip(parts, specs, strict=True)
+    )
+
+
+def _native_assembly_poly_supported(
+    parts: tuple[MeshPart, ...], specs: tuple[OversetPartSpec, ...], /
+) -> bool:
+    from .._meshcore import meshcore_available
+
+    return meshcore_available() and all(
+        _polyhedral_part(part, spec) for part, spec in zip(parts, specs, strict=True)
+    )
+
+
+def _native_edges_2d(
+    part: MeshPart, spec: OversetPartSpec, /
+) -> tuple[np.ndarray, np.ndarray]:
+    """Exterior 2D edges with roles 0 other, 1 wall, 2 receptor boundary."""
+    mesh = _cell_result(part).mesh
+    connectivity = mesh.connectivity
+    if isinstance(connectivity, SimplicialConnectivity):
+        entities = np.asarray(connectivity.entities[1], dtype=np.int64)
+        boundary = np.asarray(connectivity.boundary_facets, dtype=np.bool_)
+    elif isinstance(connectivity, PolygonalConnectivity):
+        entities = np.asarray(connectivity.edges, dtype=np.int64)
+        boundary = np.asarray(connectivity.boundary_edges, dtype=np.bool_)
+    else:
+        raise TypeError(
+            "Native 2D overset edges require simplicial or polygonal incidence."
+        )
+    identifiers = np.asarray(mesh.entity_set(1).entity_ids, dtype=np.int64)
+    rows = np.flatnonzero(boundary)
+    edges = entities[rows].astype(np.int64, copy=False)
+    roles = np.zeros((rows.size,), dtype=np.uint8)
+    if spec.wall is not None:
+        _require_closed_wall(_facet_rows(part, spec.wall), 2)
+        roles[np.isin(identifiers[rows], np.asarray(spec.wall.entity_ids))] = 1
+    if spec.boundary is not None:
+        _facet_rows(part, spec.boundary)
+        roles[np.isin(identifiers[rows], np.asarray(spec.boundary.entity_ids))] = 2
+    return edges, roles
+
+
+def _native_poly_geometry(part: MeshPart, /) -> _PartGeometry:
+    """Lightweight cell bank for native polyhedral overset assembly."""
+    mesh = _cell_result(part).mesh
+    connectivity = mesh.connectivity
+    if not isinstance(connectivity, PolyhedralConnectivity):
+        raise TypeError("Native polyhedral geometry requires PolyhedralConnectivity.")
+    cell_count = connectivity.cell_count
+    cell_ids = np.asarray(connectivity.cell_global_ids, dtype=np.int64)
+    face_owner = np.asarray(connectivity.face_owner, dtype=np.int64)
+    face_neighbor = np.asarray(connectivity.face_neighbor, dtype=np.int64)
+    fo = np.asarray(connectivity.face_vertex_offsets, dtype=np.int64)
+    fv = np.asarray(connectivity.face_vertex_values, dtype=np.int64)
+    per_cell: list[set[int]] = [set() for _ in range(cell_count)]
+    for f_idx in range(connectivity.face_count):
+        verts = fv[fo[f_idx] : fo[f_idx + 1]].tolist()
+        per_cell[int(face_owner[f_idx])].update(verts)
+        nb = int(face_neighbor[f_idx])
+        if nb >= 0:
+            per_cell[nb].update(verts)
+    rows = [sorted(s) for s in per_cell]
+    width = max((len(r) for r in rows), default=1)
+    cell_vertices = np.zeros((cell_count, width), dtype=np.int64)
+    cell_vertex_valid = np.zeros((cell_count, width), dtype=np.bool_)
+    for c_idx, r in enumerate(rows):
+        cell_vertices[c_idx, : len(r)] = r
+        cell_vertex_valid[c_idx, : len(r)] = True
+    vertices, vertex_valid, identifiers = _place_overset_fields(
+        (cell_vertices, cell_vertex_valid, cell_ids)
+    )
+    return _PartGeometry(
+        part_id=part.part_id,
+        cell_vertices=vertices,
+        cell_vertex_valid=vertex_valid,
+        cell_ids=identifiers,
+        cell_measures=None,
+        cell_lower=None,
+        cell_upper=None,
+        cell_locators=(),
+        block_offsets=(0, cell_count),
+        block_names=(mesh.blocks[0].name,),
+        wall_facets=None,
+        wall_lower=None,
+        wall_upper=None,
     )
 
 
@@ -5523,6 +5666,341 @@ def _native_records(
     return blanking, tuple(choices)
 
 
+def _native_records_2d(
+    parts: tuple[MeshPart, ...],
+    specs: tuple[OversetPartSpec, ...],
+    geometries: tuple[_PartGeometry, ...],
+    policy: OversetPolicy,
+    prove: bool,
+    /,
+) -> tuple[tuple[OversetPartBlanking, ...], tuple[_DonorChoice, ...]] | None:
+    """Blanking and donor choices for 2D P1/Q1 parts from native assembly."""
+    from .._meshcore._wave2_meshing import overset_assemble_2d
+
+    vertex_rows, cell_rows, edge_rows, role_rows, excluded_rows = [], [], [], [], []
+    vertex_offsets, cell_offsets, edge_offsets = [0], [0], [0]
+    for part, spec, geometry in zip(parts, specs, geometries, strict=True):
+        points = np.asarray(_cell_result(part).mesh.coordinates, dtype=np.float64)
+        if spec.image_rotation is not None and spec.image_translation is not None:
+            points = points @ np.asarray(spec.image_rotation).T + np.asarray(
+                spec.image_translation
+            )
+        base = vertex_offsets[-1]
+        corners = np.asarray(geometry.cell_vertices, dtype=np.int64)
+        valid = np.asarray(geometry.cell_vertex_valid, dtype=np.bool_)
+        padded = np.full((corners.shape[0], 4), -1, dtype=np.int64)
+        padded[:, : corners.shape[1]] = np.where(valid, corners + base, -1)
+        edges, roles = _native_edges_2d(part, spec)
+        cell_ids = np.asarray(geometry.cell_ids, dtype=np.int64)
+        excluded = (
+            np.zeros(cell_ids.shape, dtype=np.uint8)
+            if spec.excluded is None
+            else np.isin(cell_ids, np.asarray(spec.excluded.entity_ids)).astype(np.uint8)
+        )
+        vertex_rows.append(points)
+        cell_rows.append(padded)
+        edge_rows.append(edges + base)
+        role_rows.append(roles)
+        excluded_rows.append(excluded)
+        vertex_offsets.append(base + points.shape[0])
+        cell_offsets.append(cell_offsets[-1] + padded.shape[0])
+        edge_offsets.append(edge_offsets[-1] + edges.shape[0])
+    names = [spec.part_name for spec in specs]
+    name_ranks = np.argsort(np.argsort(names, kind="stable"), kind="stable")
+    match policy.donor_priority:
+        case "finest-donor":
+            donor_priority = 0
+        case "part-priority":
+            donor_priority = 1
+        case other:
+            assert_never(other)
+    result = overset_assemble_2d(
+        np.asarray(vertex_offsets, dtype=np.int64),
+        np.concatenate(vertex_rows),
+        np.asarray(cell_offsets, dtype=np.int64),
+        np.concatenate(cell_rows).astype(np.int32),
+        np.concatenate([np.asarray(item.cell_ids) for item in geometries]).astype(
+            np.int64
+        ),
+        np.concatenate(excluded_rows),
+        np.asarray(edge_offsets, dtype=np.int64),
+        np.concatenate(edge_rows).astype(np.int32),
+        np.concatenate(role_rows),
+        np.asarray([spec.priority for spec in specs], dtype=np.int32),
+        name_ranks.astype(np.int32),
+        fringe_layers=policy.fringe_layers,
+        donor_priority=donor_priority,
+        fringe_donors=policy.fringe_donors,
+        prove=prove,
+    )
+    if result is None:
+        return None
+    blanking = tuple(
+        OversetPartBlanking(
+            part,
+            result.vertex_status[vertex_offsets[index] : vertex_offsets[index + 1]],
+            result.fringe_layer[vertex_offsets[index] : vertex_offsets[index + 1]],
+            result.wall_contact[vertex_offsets[index] : vertex_offsets[index + 1]],
+            result.protected_conflict[vertex_offsets[index] : vertex_offsets[index + 1]],
+            result.cell_status[cell_offsets[index] : cell_offsets[index + 1]],
+            result.ambiguous[cell_offsets[index] : cell_offsets[index + 1]],
+        )
+        for index, part in enumerate(parts)
+    )
+    vertex_ids = [
+        np.asarray(_cell_result(part).mesh.vertex_global_ids, dtype=np.int64)
+        for part in parts
+    ]
+    choices: list[_DonorChoice] = []
+    for index, part in enumerate(parts):
+        rows = vertex_offsets[index] + _receptor_rows(part, blanking[index])
+        count = rows.size
+        status = result.donor_status[rows]
+        found = status == int(CouplingSearchStatus.FOUND)
+        donor_cells = result.donor_cell[rows]
+        donor_parts = np.where(
+            found, np.searchsorted(cell_offsets, donor_cells, side="right") - 1, -1
+        ).astype(np.int32)
+        local = np.where(found, donor_cells - np.asarray(cell_offsets)[donor_parts], -1)
+        blocks = np.full((count,), -1, dtype=np.int32)
+        ids = np.full((count, 3), -1, dtype=np.int64)
+        weights = np.zeros((count, 3), dtype=np.float64)
+        explicit = np.zeros((count,), dtype=np.bool_)
+        measures = np.where(found, result.donor_measure[rows], np.inf)
+        references = result.donor_reference[rows]
+        for donor, geometry in enumerate(geometries):
+            slots = np.flatnonzero(found & (donor_parts == donor))
+            if not slots.size:
+                continue
+            cells = local[slots]
+            blocks[slots] = (
+                np.searchsorted(np.asarray(geometry.block_offsets), cells, side="right")
+                - 1
+            )
+            valid = np.asarray(geometry.cell_vertex_valid, dtype=np.bool_)[cells]
+            tris = np.sum(valid, axis=1) == 3
+            slots, cells = slots[tris], cells[tris]
+            if not slots.size:
+                continue
+            reference = references[slots]
+            stencil = np.maximum(
+                np.concatenate(
+                    (1.0 - np.sum(reference, axis=1, keepdims=True), reference), axis=1
+                ),
+                0.0,
+            )
+            weights[slots] = stencil / np.sum(stencil, axis=1, keepdims=True)
+            ids[slots] = vertex_ids[donor][
+                np.asarray(geometry.cell_vertices, dtype=np.int64)[cells, :3]
+            ]
+            explicit[slots] = True
+        choices.append(
+            _DonorChoice(
+                donor_parts,
+                local,
+                blocks,
+                ids,
+                weights,
+                explicit,
+                references,
+                measures,
+                status.astype(np.int32),
+                result.candidate_parts[rows],
+                result.donor_residual[rows],
+                (),
+            )
+        )
+    return blanking, tuple(choices)
+
+
+def _native_records_poly(
+    parts: tuple[MeshPart, ...],
+    specs: tuple[OversetPartSpec, ...],
+    geometries: tuple[_PartGeometry, ...],
+    policy: OversetPolicy,
+    prove: bool,
+    /,
+) -> tuple[tuple[OversetPartBlanking, ...], tuple[_DonorChoice, ...]] | None:
+    """Blanking and donor choices for 3D polyhedral parts from native assembly."""
+    from .._meshcore._wave2_meshing import overset_assemble_polyhedral
+
+    vertex_rows: list[np.ndarray] = []
+    vertex_offsets = [0]
+    cell_offsets = [0]
+    excluded_rows: list[np.ndarray] = []
+    cell_face_offsets = [0]
+    cell_faces_list: list[int] = []
+    cell_face_orient_list: list[int] = []
+    face_vertex_offsets = [0]
+    face_vertices_list: list[int] = []
+    ext_face_offsets = [0]
+    ext_face_indices_list: list[int] = []
+    ext_face_roles_list: list[int] = []
+    total_face_count = 0
+
+    for part, spec, geometry in zip(parts, specs, geometries, strict=True):
+        mesh = _cell_result(part).mesh
+        connectivity = mesh.connectivity
+        if not isinstance(connectivity, PolyhedralConnectivity):
+            return None
+        points = np.asarray(mesh.coordinates, dtype=np.float64)
+        if spec.image_rotation is not None and spec.image_translation is not None:
+            points = points @ np.asarray(spec.image_rotation).T + np.asarray(
+                spec.image_translation
+            )
+        base = vertex_offsets[-1]
+        face_base = total_face_count
+        cell_count = connectivity.cell_count
+        fo = np.asarray(connectivity.face_vertex_offsets, dtype=np.int64)
+        fv = np.asarray(connectivity.face_vertex_values, dtype=np.int64)
+        owners = np.asarray(connectivity.face_owner, dtype=np.int64)
+        neighbors = np.asarray(connectivity.face_neighbor, dtype=np.int64)
+        boundary = np.asarray(connectivity.boundary_faces, dtype=np.bool_)
+
+        per_cell_faces: list[list[tuple[int, int]]] = [[] for _ in range(cell_count)]
+        for f_idx in range(connectivity.face_count):
+            verts = [int(v) + base for v in fv[fo[f_idx] : fo[f_idx + 1]]]
+            face_vertices_list.extend(verts)
+            face_vertex_offsets.append(len(face_vertices_list))
+            global_f = face_base + f_idx
+            per_cell_faces[int(owners[f_idx])].append((global_f, 1))
+            nb = int(neighbors[f_idx])
+            if nb >= 0:
+                per_cell_faces[nb].append((global_f, 0))
+        total_face_count += connectivity.face_count
+        for c_faces in per_cell_faces:
+            for global_f, orient in c_faces:
+                cell_faces_list.append(global_f)
+                cell_face_orient_list.append(orient)
+            cell_face_offsets.append(len(cell_faces_list))
+
+        wall_rows_set: set[int] = set()
+        if spec.wall is not None:
+            wall_rows = _facet_rows(part, spec.wall)
+            wall_tris = [
+                [int(fv[fo[r]]), int(fv[fo[r] + k]), int(fv[fo[r] + k + 1])]
+                for r in wall_rows
+                for k in range(1, int(fo[r + 1] - fo[r]) - 1)
+            ]
+            _require_closed_wall(np.asarray(wall_tris, dtype=np.int64), 3)
+            wall_rows_set = set(wall_rows.tolist())
+        boundary_rows_set: set[int] = set()
+        if spec.boundary is not None:
+            boundary_rows_set = set(_facet_rows(part, spec.boundary).tolist())
+
+        ext_rows = np.flatnonzero(boundary)
+        for r in ext_rows:
+            r_int = int(r)
+            ext_face_indices_list.append(face_base + r_int)
+            if r_int in wall_rows_set:
+                ext_face_roles_list.append(1)
+            elif r_int in boundary_rows_set:
+                ext_face_roles_list.append(2)
+            else:
+                ext_face_roles_list.append(0)
+        ext_face_offsets.append(len(ext_face_roles_list))
+
+        cell_ids = np.asarray(geometry.cell_ids, dtype=np.int64)
+        excluded = (
+            np.zeros(cell_ids.shape, dtype=np.uint8)
+            if spec.excluded is None
+            else np.isin(cell_ids, np.asarray(spec.excluded.entity_ids)).astype(np.uint8)
+        )
+        vertex_rows.append(points)
+        excluded_rows.append(excluded)
+        vertex_offsets.append(base + points.shape[0])
+        cell_offsets.append(cell_offsets[-1] + cell_count)
+
+    names = [spec.part_name for spec in specs]
+    name_ranks = np.argsort(np.argsort(names, kind="stable"), kind="stable")
+    match policy.donor_priority:
+        case "finest-donor":
+            donor_priority = 0
+        case "part-priority":
+            donor_priority = 1
+        case other:
+            assert_never(other)
+    result = overset_assemble_polyhedral(
+        np.asarray(vertex_offsets, dtype=np.int64),
+        np.concatenate(vertex_rows),
+        np.asarray(cell_offsets, dtype=np.int64),
+        np.concatenate([np.asarray(item.cell_ids) for item in geometries]).astype(
+            np.int64
+        ),
+        np.concatenate(excluded_rows),
+        np.asarray(cell_face_offsets, dtype=np.int64),
+        np.asarray(cell_faces_list, dtype=np.int32),
+        np.asarray(cell_face_orient_list, dtype=np.uint8),
+        total_face_count,
+        np.asarray(face_vertex_offsets, dtype=np.int64),
+        np.asarray(face_vertices_list, dtype=np.int32),
+        np.asarray(ext_face_offsets, dtype=np.int64),
+        np.asarray(ext_face_indices_list, dtype=np.int32),
+        np.asarray(ext_face_roles_list, dtype=np.uint8),
+        np.asarray([spec.priority for spec in specs], dtype=np.int32),
+        name_ranks.astype(np.int32),
+        fringe_layers=policy.fringe_layers,
+        donor_priority=donor_priority,
+        fringe_donors=policy.fringe_donors,
+        prove=prove,
+    )
+    if result is None:
+        return None
+    blanking = tuple(
+        OversetPartBlanking(
+            part,
+            result.vertex_status[vertex_offsets[index] : vertex_offsets[index + 1]],
+            result.fringe_layer[vertex_offsets[index] : vertex_offsets[index + 1]],
+            result.wall_contact[vertex_offsets[index] : vertex_offsets[index + 1]],
+            result.protected_conflict[vertex_offsets[index] : vertex_offsets[index + 1]],
+            result.cell_status[cell_offsets[index] : cell_offsets[index + 1]],
+            result.ambiguous[cell_offsets[index] : cell_offsets[index + 1]],
+        )
+        for index, part in enumerate(parts)
+    )
+    choices: list[_DonorChoice] = []
+    for index, part in enumerate(parts):
+        rows = vertex_offsets[index] + _receptor_rows(part, blanking[index])
+        count = rows.size
+        status = result.donor_status[rows]
+        found = status == int(CouplingSearchStatus.FOUND)
+        donor_cells = result.donor_cell[rows]
+        donor_parts = np.where(
+            found, np.searchsorted(cell_offsets, donor_cells, side="right") - 1, -1
+        ).astype(np.int32)
+        local = np.where(found, donor_cells - np.asarray(cell_offsets)[donor_parts], -1)
+        blocks = np.where(found, 0, -1).astype(np.int32)
+        ids = np.full((count, 4), -1, dtype=np.int64)
+        weights = np.zeros((count, 4), dtype=np.float64)
+        explicit = np.zeros((count,), dtype=np.bool_)
+        measures = np.where(found, result.donor_measure[rows], np.inf)
+        references = result.donor_reference[rows].copy()
+        for donor, d_spec in enumerate(specs):
+            if d_spec.image_rotation is not None and d_spec.image_translation is not None:
+                slots = np.flatnonzero(found & (donor_parts == donor))
+                if slots.size:
+                    references[slots] = (
+                        references[slots] - np.asarray(d_spec.image_translation)
+                    ) @ np.asarray(d_spec.image_rotation)
+        choices.append(
+            _DonorChoice(
+                donor_parts,
+                local,
+                blocks,
+                ids,
+                weights,
+                explicit,
+                references,
+                measures,
+                status.astype(np.int32),
+                result.candidate_parts[rows],
+                result.donor_residual[rows],
+                (),
+            )
+        )
+    return blanking, tuple(choices)
+
+
 def _prepare_connectivity(
     parts: tuple[MeshPart, ...],
     retained: tuple[MeshCoupling, ...],
@@ -5537,13 +6015,46 @@ def _prepare_connectivity(
 ) -> OversetConnectivity:
     _require_certified_validity(parts, specs)
     native = partition_priority is None and _native_assembly_supported(parts, specs)
-    geometries = tuple(
-        _native_geometry(part) if native else _geometry(part, spec)
-        for part, spec in zip(parts, specs, strict=True)
+    native_2d = (
+        partition_priority is None
+        and not native
+        and _native_assembly_2d_supported(parts, specs)
+    )
+    native_poly = (
+        partition_priority is None
+        and not native
+        and not native_2d
+        and _native_assembly_poly_supported(parts, specs)
     )
     if native:
+        geometries = tuple(_native_geometry(part) for part in parts)
         blanking, choices = _native_records(parts, specs, geometries, policy, prove)
+    elif native_2d:
+        geometries = tuple(_native_geometry(part) for part in parts)
+        native_out = _native_records_2d(parts, specs, geometries, policy, prove)
+        if native_out is not None:
+            blanking, choices = native_out
+        else:
+            geometries = tuple(
+                _geometry(part, spec) for part, spec in zip(parts, specs, strict=True)
+            )
+            blanking = _make_blanking(parts, specs, geometries, policy)
+            choices = _python_choices(parts, specs, geometries, blanking, policy)
+    elif native_poly:
+        geometries = tuple(_native_poly_geometry(part) for part in parts)
+        native_out = _native_records_poly(parts, specs, geometries, policy, prove)
+        if native_out is not None:
+            blanking, choices = native_out
+        else:
+            geometries = tuple(
+                _geometry(part, spec) for part, spec in zip(parts, specs, strict=True)
+            )
+            blanking = _make_blanking(parts, specs, geometries, policy)
+            choices = _python_choices(parts, specs, geometries, blanking, policy)
     else:
+        geometries = tuple(
+            _geometry(part, spec) for part, spec in zip(parts, specs, strict=True)
+        )
         blanking = _make_blanking(parts, specs, geometries, policy)
         choices = _python_choices(parts, specs, geometries, blanking, policy)
     receptors, packets, overlays = _receptor_records(

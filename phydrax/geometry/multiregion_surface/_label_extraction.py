@@ -36,6 +36,7 @@ import numpy as np
 from jax.typing import ArrayLike
 
 from ..._fingerprint import array_tree_fingerprint, canonical_fingerprint
+from ..._meshcore._multiregion import multiregion_freudenthal_extract
 from ..._strict import StrictModule
 from ..._trainable import NonTrainableState
 from ..._validation import (
@@ -904,6 +905,19 @@ def _dual_surface(
     /,
 ) -> _DualSurface:
     """Build a junction-conforming interface in physical image coordinates."""
+    native = multiregion_freudenthal_extract(
+        labels,
+        np.asarray(affine, dtype=np.float64),
+        np.asarray(lattice_offset, dtype=np.int64),
+    )
+    if native is not None:
+        _, _, positions, faces, face_labels, source_keys = native
+        return _DualSurface(
+            positions=positions,
+            faces=faces,
+            face_labels=face_labels,
+            vertex_source_keys=source_keys,
+        )
     shape = labels.shape
     transform = np.asarray(affine, dtype=np.float64)
     linear, translation = transform[:, :3], transform[:, 3]
@@ -1190,7 +1204,22 @@ def _extract(
     regions = _region_map(prepared, state)
     plan = prepared.plan
     padded = np.pad(regions.dense_labels, 1, constant_values=regions.boundary_index)
-    ambiguous, multi_label_tetrahedra = _ambiguities(padded)
+    native_extract = multiregion_freudenthal_extract(
+        padded,
+        np.asarray(regions.extraction_affine, dtype=np.float64),
+        np.asarray(regions.lattice_offset, dtype=np.int64),
+    )
+    if native_extract is not None:
+        (
+            ambiguous,
+            multi_label_tetrahedra,
+            native_positions,
+            native_faces,
+            native_face_labels,
+            native_source_keys,
+        ) = native_extract
+    else:
+        ambiguous, multi_label_tetrahedra = _ambiguities(padded)
     empty = _empty_counts(len(regions.region_ids))
     empty_plan = _exact_capacity_plan(empty, len(regions.region_ids), plan.source)
     empty_capacity = empty_plan.capacity_evidence(empty)
@@ -1210,7 +1239,15 @@ def _extract(
             None, None, None, None, lineage, evidence
         )
 
-    dual = _dual_surface(padded, regions.extraction_affine, regions.lattice_offset)
+    if native_extract is not None:
+        dual = _DualSurface(
+            positions=native_positions,
+            faces=native_faces,
+            face_labels=native_face_labels,
+            vertex_source_keys=native_source_keys,
+        )
+    else:
+        dual = _dual_surface(padded, regions.extraction_affine, regions.lattice_offset)
     seed = MultiRegionSurfaceSeed(
         dual.positions,
         dual.faces,

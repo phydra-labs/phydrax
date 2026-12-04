@@ -13,9 +13,15 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
-from jax import Array
+from jax import Array, core as jax_core
 from jax.typing import ArrayLike, DTypeLike
 
+from .._compute._sparse import (
+    ffi_sparse_trsv,
+    sparse_cpu_available,
+    sparse_cpu_ffi_available,
+    sparse_triangular_levels,
+)
 from .._dtype_names import (
     accumulation_dtype_for,
     canonical_dtype,
@@ -163,7 +169,7 @@ def _storage(value: AbstractSparseLinearOperator | SparseStorage, /) -> SparseSt
     raise TypeError("Expected AbstractSparseLinearOperator or SparseStorage.")
 
 
-def _validated_host_pattern(storage: SparseStorage, /) -> tuple[np.ndarray, np.ndarray]:
+def _validated_host_bounds(storage: SparseStorage, /) -> tuple[np.ndarray, np.ndarray]:
     if storage.shape[0] != storage.shape[1]:
         raise ValueError("Sparse triangular analysis requires a square pattern.")
     indices = np.asarray(storage.indices, dtype=np.int64)
@@ -174,6 +180,11 @@ def _validated_host_pattern(storage: SparseStorage, /) -> tuple[np.ndarray, np.n
         raise ValueError("CSR indptr must be nondecreasing.")
     if np.any(indices < 0) or np.any(indices >= storage.shape[1]):
         raise ValueError("CSR column index is out of range.")
+    return indices, indptr
+
+
+def _validated_host_pattern(storage: SparseStorage, /) -> tuple[np.ndarray, np.ndarray]:
+    indices, indptr = _validated_host_bounds(storage)
     for row in range(storage.shape[0]):
         columns = indices[indptr[row] : indptr[row + 1]]
         if columns.size > 1 and np.any(columns[1:] <= columns[:-1]):
@@ -287,11 +298,70 @@ def analyze_sparse_triangular(
     """Analyze one immutable CSR triangular pattern on the host."""
     triangle = parse(triangle, SparseTriangle, "triangle")
     storage = _storage(operator_or_storage)
-    indices, indptr = _validated_host_pattern(storage)
-    diagonal, levels = _orientation_analysis(
-        indices, indptr, triangle, bool(unit_diagonal)
-    )
     size = storage.shape[0]
+    index_dtype = storage.indices.dtype
+    unit_diag = bool(unit_diagonal)
+    if sparse_cpu_available():
+        indices, indptr = _validated_host_bounds(storage)
+        native = sparse_triangular_levels(
+            size, indptr, indices, is_upper=(triangle == "upper"), unit_diagonal=unit_diag
+        )
+        if native.validation_error == 1:
+            raise ValueError(
+                f"CSR pattern contains entries outside its {triangle} triangle."
+            )
+        if native.validation_error == 2:
+            raise ValueError(
+                f"Non-unit triangular row {native.validation_row} has no diagonal entry."
+            )
+        if native.validation_error == 3:
+            raise ValueError(
+                "Sparse triangular analysis requires sorted, duplicate-free rows."
+            )
+        pattern_bytes = b"|".join(
+            (
+                np.asarray(storage.shape, dtype=np.int64).tobytes(),
+                indices.tobytes(),
+                indptr.tobytes(),
+                triangle.encode(),
+                str(unit_diag).encode(),
+            )
+        )
+        return SparseTriangularAnalysis(
+            indices=jnp.asarray(indices, dtype=index_dtype),
+            indptr=jnp.asarray(indptr, dtype=index_dtype),
+            row_indices=jnp.asarray(native.row_indices, dtype=index_dtype),
+            diagonal_positions=jnp.asarray(native.diagonal_positions, dtype=index_dtype),
+            row_levels=jnp.asarray(native.row_levels, dtype=jnp.int32),
+            level_schedule=jnp.asarray(native.level_schedule, dtype=index_dtype),
+            transpose_indices=jnp.asarray(native.transpose_indices, dtype=index_dtype),
+            transpose_indptr=jnp.asarray(native.transpose_indptr, dtype=index_dtype),
+            transpose_row_indices=jnp.asarray(
+                native.transpose_row_indices, dtype=index_dtype
+            ),
+            transpose_value_positions=jnp.asarray(
+                native.transpose_value_positions, dtype=index_dtype
+            ),
+            transpose_diagonal_positions=jnp.asarray(
+                native.transpose_diagonal_positions, dtype=index_dtype
+            ),
+            transpose_row_levels=jnp.asarray(
+                native.transpose_row_levels, dtype=jnp.int32
+            ),
+            transpose_level_schedule=jnp.asarray(
+                native.transpose_level_schedule, dtype=index_dtype
+            ),
+            shape=storage.shape,
+            triangle=triangle,
+            unit_diagonal=unit_diag,
+            number_levels=native.number_levels,
+            transpose_number_levels=native.transpose_number_levels,
+            row_width=native.row_width,
+            transpose_row_width=native.transpose_row_width,
+            pattern_id=sha256(pattern_bytes).hexdigest(),
+        )
+    indices, indptr = _validated_host_pattern(storage)
+    diagonal, levels = _orientation_analysis(indices, indptr, triangle, unit_diag)
     rows = np.repeat(np.arange(size, dtype=np.int64), np.diff(indptr))
     transpose_rows = indices
     order = np.lexsort((rows, transpose_rows))
@@ -304,18 +374,17 @@ def analyze_sparse_triangular(
         transpose_indices,
         transpose_indptr,
         transpose_triangle,
-        bool(unit_diagonal),
+        unit_diag,
     )
     row_width = int(np.max(np.diff(indptr), initial=0))
     transpose_row_width = int(np.max(transpose_counts, initial=0))
-    index_dtype = storage.indices.dtype
     pattern_bytes = b"|".join(
         (
             np.asarray(storage.shape, dtype=np.int64).tobytes(),
             indices.tobytes(),
             indptr.tobytes(),
             triangle.encode(),
-            str(bool(unit_diagonal)).encode(),
+            str(unit_diag).encode(),
         )
     )
     return SparseTriangularAnalysis(
@@ -340,7 +409,7 @@ def analyze_sparse_triangular(
         ),
         shape=storage.shape,
         triangle=triangle,
-        unit_diagonal=bool(unit_diagonal),
+        unit_diagonal=unit_diag,
         number_levels=int(levels.max(initial=-1)) + 1,
         transpose_number_levels=int(transpose_levels.max(initial=-1)) + 1,
         row_width=row_width,
@@ -425,6 +494,178 @@ def _oriented_triangular_view(
     )
 
 
+_NATIVE_TRSV_DTYPES = frozenset(
+    (
+        np.dtype(np.float32),
+        np.dtype(np.float64),
+        np.dtype(np.complex64),
+        np.dtype(np.complex128),
+    )
+)
+
+
+def _is_cpu_target(*arrays: Array) -> bool:
+    """Whether the current solve targets a CPU JAX device."""
+    for array in arrays:
+        if isinstance(array, jax_core.Tracer):
+            continue
+        devices = array.devices()
+        if devices:
+            return all(device.platform == "cpu" for device in devices)
+    return jax.default_backend() == "cpu"
+
+
+def _is_cuda_target(*arrays: Array) -> bool:
+    """Whether the current solve targets a CUDA JAX device."""
+    for array in arrays:
+        if isinstance(array, jax_core.Tracer):
+            continue
+        devices = array.devices()
+        if devices:
+            return all(device.platform in ("cuda", "gpu") for device in devices)
+    return jax.default_backend() in ("cuda", "gpu")
+
+
+def _cusparse_precond_available() -> bool:
+    """Whether the native CUDA cuSPARSE preconditioner component is available."""
+    from .._cuda_native import cuda_component_status
+
+    available, _, _, _ = cuda_component_status("cusparse_precond")
+    return available
+
+
+def _substitute_triangular_cuda_ffi(
+    analysis: SparseTriangularAnalysis,
+    raw_values: Array,
+    rhs_accum: Array,
+    accum_dtype: np.dtype,
+    /,
+    *,
+    pivot_tolerance: float,
+    transpose: bool,
+    adjoint: bool,
+) -> Array:
+    """Unpadded CSR triangular solve via CUDA cuSPARSE SpSV FFI."""
+    from .._cuda_native import cuda_partition_key
+    from .backends import _cusparse_precond_ffi as cusparse_ffi
+
+    if analysis.shape[0] == 0 or rhs_accum.shape[1] == 0:
+        return jnp.zeros_like(rhs_accum)
+    values_accum = raw_values.astype(accum_dtype)
+    token = cusparse_ffi.analyze(
+        values_accum,
+        analysis.indptr,
+        analysis.indices,
+        partition=cuda_partition_key("cusparse_precond_trsv"),
+        capacity=64,
+        mode="triangular",
+        triangle=analysis.triangle,
+        unit_diagonal=analysis.unit_diagonal,
+    )
+    factored = cusparse_ffi.factorize(
+        token, values_accum, pivot_tolerance=pivot_tolerance
+    )
+    op: cusparse_ffi.CusparseSolveOp = (
+        "conjugate_transpose"
+        if adjoint
+        else ("transpose" if transpose else "non_transpose")
+    )
+    if rhs_accum.shape[1] == 1:
+        sol, _, _ = cusparse_ffi.solve(
+            factored, rhs_accum[:, 0], op=op, pivot_tolerance=pivot_tolerance
+        )
+        return sol[:, None]
+    sol_cols = jax.vmap(
+        lambda col: cusparse_ffi.solve(
+            factored, col, op=op, pivot_tolerance=pivot_tolerance
+        )[0],
+        in_axes=1,
+        out_axes=1,
+    )(rhs_accum)
+    return sol_cols
+
+
+def _substitute_triangular_cpu_ffi(
+    analysis: SparseTriangularAnalysis,
+    raw_values: Array,
+    safe_diagonal: Array,
+    rhs_accum: Array,
+    accum_dtype: np.dtype,
+    /,
+    *,
+    transpose: bool,
+    adjoint: bool,
+) -> Array:
+    """Unpadded CSR triangular solve via CPU XLA FFI with arbitrary-order AD."""
+    size = analysis.shape[0]
+    if size == 0 or rhs_accum.shape[1] == 0:
+        return jnp.zeros_like(rhs_accum)
+    base_values = jnp.conj(raw_values) if adjoint else raw_values
+    zero_storage = jnp.zeros((), dtype=raw_values.dtype)
+    raw_off = jnp.where(
+        analysis.indices != analysis.row_indices, base_values, zero_storage
+    ).astype(accum_dtype)
+    trans_off = raw_off[analysis.transpose_value_positions]
+    if transpose or adjoint:
+        fwd_indptr = analysis.transpose_indptr
+        fwd_indices = analysis.transpose_indices
+        fwd_rows = analysis.transpose_row_indices
+        fwd_off = trans_off
+        fwd_upper = analysis.triangle == "lower"
+        tr_indptr = analysis.indptr
+        tr_indices = analysis.indices
+        tr_off = raw_off
+        tr_upper = analysis.triangle == "upper"
+    else:
+        fwd_indptr = analysis.indptr
+        fwd_indices = analysis.indices
+        fwd_rows = analysis.row_indices
+        fwd_off = raw_off
+        fwd_upper = analysis.triangle == "upper"
+        tr_indptr = analysis.transpose_indptr
+        tr_indices = analysis.transpose_indices
+        tr_off = trans_off
+        tr_upper = analysis.triangle == "lower"
+
+    def matvec(x: Array) -> Array:
+        diag_term = safe_diagonal[:, None] * x
+        if fwd_off.size == 0:
+            return diag_term
+        off_term = jax.ops.segment_sum(
+            fwd_off[:, None] * x[fwd_indices], fwd_rows, num_segments=size
+        )
+        return diag_term + off_term
+
+    def solve_fwd(_matvec: object, b: Array) -> Array:
+        return ffi_sparse_trsv(
+            size=size,
+            is_upper=fwd_upper,
+            indptr=fwd_indptr,
+            indices=fwd_indices,
+            off_values=fwd_off,
+            safe_diagonal=safe_diagonal,
+            rhs=b,
+        )
+
+    def solve_t(_matvec: object, b: Array) -> Array:
+        return ffi_sparse_trsv(
+            size=size,
+            is_upper=tr_upper,
+            indptr=tr_indptr,
+            indices=tr_indices,
+            off_values=tr_off,
+            safe_diagonal=safe_diagonal,
+            rhs=b,
+        )
+
+    return jax.lax.custom_linear_solve(
+        matvec,
+        rhs_accum,
+        solve=solve_fwd,
+        transpose_solve=solve_t,
+    )
+
+
 def _substitute_triangular_levels(
     indices: Array,
     indptr: Array,
@@ -499,6 +740,7 @@ def solve_sparse_triangular(
     accum_dtype, output_dtype = _resolve_triangular_accumulation_dtype(
         storage_dtype, rhs.dtype, accumulation_dtype
     )
+    raw_values = values_
     (
         indices,
         indptr,
@@ -524,23 +766,56 @@ def solve_sparse_triangular(
         diagonal.astype(accum_dtype),
         jnp.ones((analysis.shape[0],), dtype=accum_dtype),
     )
-    entry_positions = jnp.arange(values_.size, dtype=diagonal_positions.dtype)
-    off_diagonal = (
-        jnp.ones(values_.shape, dtype=jnp.bool_)
-        if analysis.unit_diagonal
-        else entry_positions != safe_diagonal_positions[rows]
-    )
-    off_values = jnp.where(off_diagonal, values_, jnp.zeros((), dtype=storage_dtype))
-    solution_accum = _substitute_triangular_levels(
-        indices,
-        indptr,
-        off_values,
-        safe_diagonal,
-        schedule,
-        row_width,
-        rhs.astype(accum_dtype),
-        accum_dtype,
-    )
+    rhs_accum = rhs.astype(accum_dtype)
+    if (
+        accum_dtype in _NATIVE_TRSV_DTYPES
+        and sparse_cpu_ffi_available()
+        and _is_cpu_target(raw_values, rhs)
+    ):
+        solution_accum = _substitute_triangular_cpu_ffi(
+            analysis,
+            raw_values,
+            safe_diagonal,
+            rhs_accum,
+            accum_dtype,
+            transpose=transpose,
+            adjoint=adjoint,
+        )
+    elif (
+        accum_dtype in _NATIVE_TRSV_DTYPES
+        and analysis.shape[0] > 0
+        and analysis.indices.dtype == jnp.dtype(jnp.int32)
+        and analysis.indptr.dtype == jnp.dtype(jnp.int32)
+        and _is_cuda_target(raw_values, rhs)
+        and _cusparse_precond_available()
+    ):
+        solution_accum = _substitute_triangular_cuda_ffi(
+            analysis,
+            raw_values,
+            rhs_accum,
+            accum_dtype,
+            pivot_tolerance=tolerance,
+            transpose=transpose,
+            adjoint=adjoint,
+        )
+    else:
+        entry_positions = jnp.arange(values_.size, dtype=diagonal_positions.dtype)
+        off_diagonal = (
+            jnp.ones(values_.shape, dtype=jnp.bool_)
+            if analysis.unit_diagonal
+            else entry_positions != safe_diagonal_positions[rows]
+        )
+        off_values = jnp.where(off_diagonal, values_, jnp.zeros((), dtype=storage_dtype))
+        solution_accum = _substitute_triangular_levels(
+            indices,
+            indptr,
+            off_values,
+            safe_diagonal,
+            schedule,
+            row_width,
+            rhs_accum,
+            accum_dtype,
+        )
     solution = solution_accum.astype(output_dtype)
     finite = (
         jnp.all(jnp.isfinite(solution_accum))

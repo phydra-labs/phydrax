@@ -10,6 +10,9 @@ from ._common import (
     _atom_value_bounds,
     _empty_index_set,
     _index_sets,
+    _native_get_id,
+    _native_set_id,
+    _native_store,
     IndexSet,
     StateBounds,
     StateConsts,
@@ -43,28 +46,39 @@ def _prop_select_n(
     out_size = _atom_numel(out_var)
     cases = eqn.invars[1:]  # value cases (which is invars[0])
 
-    case_indices = [_index_sets(state_indices, c) for c in cases]
-
     # When the selector is a known constant,
     # each output element takes index sets from exactly one branch.
     which_atom = eqn.invars[0]
     which_val = _atom_const_val(which_atom, state_consts)
 
-    if which_val is not None:
-        flat_which = (
-            np.broadcast_to(which_val, _atom_shape(out_var)).ravel().astype(np.intp)
-        )
-        out_indices = [case_indices[flat_which[i]][i] for i in range(out_size)]
+    store = _native_store(state_indices)
+    if store is not None:
+        case_ids = [_native_get_id(state_indices, c) for c in cases]
+        if which_val is not None:
+            flat_which = (
+                np.broadcast_to(which_val, _atom_shape(out_var)).ravel().astype(np.int64)
+            )
+            out_id = store.select_const(case_ids, flat_which)
+        else:
+            out_id = store.elementwise_nary(case_ids, out_size)
+        _native_set_id(state_indices, out_var, out_id)
     else:
-        # Dynamic selector: union across all value cases.
-        out_indices = []
-        for i in range(out_size):
-            merged: IndexSet = _empty_index_set()
-            for c_idx in case_indices:
-                merged |= c_idx[i]
-            out_indices.append(merged)
+        case_indices = [_index_sets(state_indices, c) for c in cases]
+        if which_val is not None:
+            flat_which = (
+                np.broadcast_to(which_val, _atom_shape(out_var)).ravel().astype(np.intp)
+            )
+            out_indices = [case_indices[flat_which[i]][i] for i in range(out_size)]
+        else:
+            # Dynamic selector: union across all value cases.
+            out_indices = []
+            for i in range(out_size):
+                merged: IndexSet = _empty_index_set()
+                for c_idx in case_indices:
+                    merged |= c_idx[i]
+                out_indices.append(merged)
 
-    state_indices[out_var] = out_indices
+        state_indices[out_var] = out_indices
 
     # When all inputs are statically known, compute the concrete result
     # so state_consts tracking isn't broken by this op.

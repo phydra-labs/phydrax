@@ -44,6 +44,13 @@ import equinox as eqx
 import jax
 import numpy as np
 
+from .._compute._sparse import (
+    sparse_amd,
+    sparse_cpu_available,
+    sparse_nested_dissection,
+    sparse_rcm,
+    SparseOrderingRefusal,
+)
 from .._strict import StrictModule
 from ..typing import (
     as_host_array,
@@ -268,6 +275,14 @@ class _WorkMeter:
     limit: int | None
     forward: Callable[[int], None] | None = None
     total: int = 0
+    native_limit: int | None = None
+
+    def effective_limit(self) -> int | None:
+        remaining = None if self.limit is None else max(0, self.limit - self.total)
+        if self.native_limit is None:
+            return remaining
+        cap = max(0, self.native_limit)
+        return cap if remaining is None else min(remaining, cap)
 
     def add(self, count: int, /) -> None:
         if self.forward is not None:
@@ -979,6 +994,69 @@ def _host_coordinates(
     return points, sha256(payload).hexdigest()
 
 
+def _native_order_pattern(
+    size: int,
+    indices: np.ndarray,
+    indptr: np.ndarray,
+    policy: SparseOrderingPolicy,
+    points: np.ndarray | None,
+    meter: _WorkMeter,
+    /,
+) -> tuple[np.ndarray, NestedDissectionEvidence | None]:
+    """Execute one non-natural symmetric ordering through ``phx_sparse_cpu``."""
+    work_limit = meter.effective_limit()
+    match policy.method:
+        case "reverse-cuthill-mckee":
+            native = sparse_rcm(size, indptr, indices, work_limit=work_limit)
+            if native.refusal is SparseOrderingRefusal.WORK:
+                meter.add(native.work)
+            meter.add(native.work)
+            return native.permutation, None
+        case "approximate-minimum-degree":
+            native = sparse_amd(size, indptr, indices, work_limit=work_limit)
+            if native.refusal is SparseOrderingRefusal.WORK:
+                meter.add(native.work)
+            meter.add(native.work)
+            return native.permutation, None
+        case "nested-dissection":
+            leaf_capacity = policy.leaf_capacity
+            separator_capacity = policy.separator_capacity
+            if leaf_capacity is None or separator_capacity is None:
+                raise ValueError(
+                    "Nested dissection requires leaf and separator capacities."
+                )
+            native = sparse_nested_dissection(
+                size,
+                indptr,
+                indices,
+                coordinates=points,
+                leaf_capacity=leaf_capacity,
+                separator_capacity=separator_capacity,
+                work_limit=work_limit,
+            )
+            if native.refusal is SparseOrderingRefusal.WORK:
+                meter.add(native.work)
+            if native.refusal is SparseOrderingRefusal.SEPARATOR:
+                raise LinearCapabilityError(
+                    "Sparse ordering refused before completion: nested-dissection "
+                    f"separator of {native.refusal_value} vertices exceeds "
+                    f"separator_capacity {separator_capacity}."
+                )
+            meter.add(native.work)
+            dissection = NestedDissectionEvidence(
+                separator_sizes=np.asarray(native.separator_sizes, dtype=np.int64),
+                leaf_sizes=np.asarray(native.leaf_sizes, dtype=np.int64),
+                route="graph" if points is None else "geometric",
+                leaf_capacity=leaf_capacity,
+                separator_capacity=separator_capacity,
+            )
+            return native.permutation, dissection
+        case "natural":
+            return np.arange(size, dtype=np.int64), None
+        case _:
+            assert_never(policy.method)
+
+
 def _order_pattern(
     size: int,
     indices: np.ndarray,
@@ -994,50 +1072,55 @@ def _order_pattern(
     pattern_id = _pattern_identifier((size, size), indices, indptr)
     dissection: NestedDissectionEvidence | None = None
     coordinates_id: str | None = None
-    match policy.method:
-        case "natural":
-            permutation = np.arange(size, dtype=np.int64)
-        case "reverse-cuthill-mckee":
-            permutation = _reverse_cuthill_mckee(size, indices, indptr, meter)
-        case "approximate-minimum-degree":
-            graph = _symmetric_graph(size, indices, indptr, meter)
-            permutation = np.asarray(
-                _symmetric_minimum_degree(
-                    _adjacency_lists(graph.indptr, graph.indices), meter
-                ),
-                dtype=np.int64,
-            )
-        case "nested-dissection":
-            leaf_capacity = policy.leaf_capacity
-            separator_capacity = policy.separator_capacity
-            if leaf_capacity is None or separator_capacity is None:
-                raise ValueError(
-                    "Nested dissection requires leaf and separator capacities."
+    points: np.ndarray | None = None
+    if policy.method == "nested-dissection" and coordinates is not None:
+        points, coordinates_id = _host_coordinates(coordinates, size)
+    if policy.method != "natural" and sparse_cpu_available():
+        permutation, dissection = _native_order_pattern(
+            size, indices, indptr, policy, points, meter
+        )
+    else:
+        match policy.method:
+            case "natural":
+                permutation = np.arange(size, dtype=np.int64)
+            case "reverse-cuthill-mckee":
+                permutation = _reverse_cuthill_mckee(size, indices, indptr, meter)
+            case "approximate-minimum-degree":
+                graph = _symmetric_graph(size, indices, indptr, meter)
+                permutation = np.asarray(
+                    _symmetric_minimum_degree(
+                        _adjacency_lists(graph.indptr, graph.indices), meter
+                    ),
+                    dtype=np.int64,
                 )
-            points: np.ndarray | None = None
-            if coordinates is not None:
-                points, coordinates_id = _host_coordinates(coordinates, size)
-            dissected = _nested_dissection(
-                _symmetric_graph(size, indices, indptr, meter),
-                points,
-                leaf_capacity,
-                separator_capacity,
-                meter,
-            )
-            permutation = (
-                np.concatenate(dissected.order)
-                if dissected.order
-                else np.zeros(0, dtype=np.int64)
-            )
-            dissection = NestedDissectionEvidence(
-                separator_sizes=np.asarray(dissected.separator_sizes, dtype=np.int64),
-                leaf_sizes=np.asarray(dissected.leaf_sizes, dtype=np.int64),
-                route="graph" if points is None else "geometric",
-                leaf_capacity=leaf_capacity,
-                separator_capacity=separator_capacity,
-            )
-        case _:
-            assert_never(policy.method)
+            case "nested-dissection":
+                leaf_capacity = policy.leaf_capacity
+                separator_capacity = policy.separator_capacity
+                if leaf_capacity is None or separator_capacity is None:
+                    raise ValueError(
+                        "Nested dissection requires leaf and separator capacities."
+                    )
+                dissected = _nested_dissection(
+                    _symmetric_graph(size, indices, indptr, meter),
+                    points,
+                    leaf_capacity,
+                    separator_capacity,
+                    meter,
+                )
+                permutation = (
+                    np.concatenate(dissected.order)
+                    if dissected.order
+                    else np.zeros(0, dtype=np.int64)
+                )
+                dissection = NestedDissectionEvidence(
+                    separator_sizes=np.asarray(dissected.separator_sizes, dtype=np.int64),
+                    leaf_sizes=np.asarray(dissected.leaf_sizes, dtype=np.int64),
+                    route="graph" if points is None else "geometric",
+                    leaf_capacity=leaf_capacity,
+                    separator_capacity=separator_capacity,
+                )
+            case _:
+                assert_never(policy.method)
     return PreparedSparseOrdering(
         permutation,
         policy=policy,

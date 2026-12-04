@@ -8,6 +8,9 @@ from jax._src.core import JaxprEqn
 from ._common import (
     _atom_shape,
     _index_sets,
+    _native_get_id,
+    _native_set_id,
+    _native_store,
     _propagate_const_unary,
     _transform_indices,
     StateConsts,
@@ -37,12 +40,21 @@ def _prop_transpose(
 
     https://docs.jax.dev/en/latest/_autosummary/jax.lax.transpose.html
     """
-    in_indices = _index_sets(state_indices, eqn.invars[0])
     in_shape = _atom_shape(eqn.invars[0])
     permutation = eqn.params["permutation"]
 
-    state_indices[eqn.outvars[0]] = _transform_indices(
-        in_indices, in_shape, lambda p: p.transpose(permutation)
-    )
+    store = _native_store(state_indices)
+    if store is not None:
+        in_id = _native_get_id(state_indices, eqn.invars[0])
+        _native_set_id(
+            state_indices,
+            eqn.outvars[0],
+            store.transpose(in_id, in_shape, tuple(permutation)),
+        )
+    else:
+        in_indices = _index_sets(state_indices, eqn.invars[0])
+        state_indices[eqn.outvars[0]] = _transform_indices(
+            in_indices, in_shape, lambda p: p.transpose(permutation)
+        )
 
     _propagate_const_unary(eqn, state_consts, partial(np.transpose, axes=permutation))

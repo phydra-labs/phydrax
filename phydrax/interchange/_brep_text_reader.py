@@ -116,6 +116,11 @@ class _Resolver:
         self.free_shapes = self._free_shape_map()
 
     def _reachable_shape_numbers(self) -> tuple[int, ...]:
+        if self.decoded.native_reachable is not None:
+            return tuple(
+                int(idx) + 1
+                for idx in np.flatnonzero(self.decoded.native_reachable).tolist()
+            )
         seen: set[int] = set()
         pending = [self.decoded.root.number]
         while pending:
@@ -129,6 +134,9 @@ class _Resolver:
         return tuple(sorted(seen))
 
     def _free_shape_map(self) -> dict[int, bool]:
+        if self.decoded.native_free_shape is not None:
+            free_arr = self.decoded.native_free_shape
+            return {number: bool(free_arr[number - 1]) for number in self.reachable}
         body_members: set[int] = set()
         pending = [
             child.number

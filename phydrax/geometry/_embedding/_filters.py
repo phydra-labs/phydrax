@@ -745,6 +745,52 @@ class _VolumePieceFilter:
         return cleared, certificates, declared
 
 
+def _point_integer_rows(
+    points: list[Point3], /
+) -> tuple[list[int], NDArray[np.bool_], int]:
+    """Homogeneous integer rows ``(X, W)`` for all rational points over one scale."""
+    all_rows = common_denominator_rows(points)
+    if all_rows is not None:
+        scaled, point_scale = all_rows
+        point_integers: list[int] = []
+        for offset in range(0, len(scaled), 3):
+            point_integers.extend(
+                (
+                    scaled[offset],
+                    scaled[offset + 1],
+                    scaled[offset + 2],
+                    point_scale,
+                )
+            )
+        return point_integers, np.ones((len(points),), dtype=np.bool_), point_scale
+    rational = np.zeros((len(points),), dtype=np.bool_)
+    rational_indices: list[int] = []
+    rational_points: list[Point3] = []
+    for index, point in enumerate(points):
+        if all(
+            isinstance(value, (Fraction, int)) and not isinstance(value, bool)
+            for value in point
+        ):
+            rational[index] = True
+            rational_indices.append(index)
+            rational_points.append(point)
+    subset_rows = common_denominator_rows(rational_points)
+    if subset_rows is None:
+        raise RuntimeError(
+            "Internal invariant failed: rational points failed common denominator conversion."
+        )
+    scaled, point_scale = subset_rows
+    point_integers = [0, 0, 0, 1] * len(points)
+    for position, point_index in enumerate(rational_indices):
+        source = 3 * position
+        target = 4 * point_index
+        point_integers[target] = scaled[source]
+        point_integers[target + 1] = scaled[source + 1]
+        point_integers[target + 2] = scaled[source + 2]
+        point_integers[target + 3] = point_scale
+    return point_integers, rational, point_scale
+
+
 def _polyhedral_contact_bank(
     cells: tuple[EmbeddingCell, ...],
     counts: NDArray[np.intp],
@@ -763,14 +809,7 @@ def _polyhedral_contact_bank(
     corners are distinct rational vertices in R3 and every point it names is
     rational and binary64-bounded; points of other cells stay placeholders.
     """
-    point_integers: list[int] = []
-    rational = np.zeros((len(points),), dtype=np.bool_)
-    for index, point in enumerate(points):
-        integer_row = common_denominator_rows((point,))
-        rational[index] = integer_row is not None
-        point_integers.extend(
-            (*integer_row[0], integer_row[1]) if integer_row is not None else (0, 0, 0, 1)
-        )
+    point_integers, rational, point_scale = _point_integer_rows(points)
     # Rational points with finite enclosures: the rational pass orders contact
     # vertices by their binary64 values.
     bounded = rational & np.all(np.isfinite(lower) & np.isfinite(upper), axis=1)
@@ -792,13 +831,9 @@ def _polyhedral_contact_bank(
         own = corner_ids[cursor : cursor + size]
         cursor += size
         tets = point_ids[offsets[index] : offsets[index + 1]]
-        integer_rows = (
-            common_denominator_rows(cell.corner_images)
-            if size == len(cell.corner_images) and size
-            else None
-        )
         if (
-            integer_rows is None
+            size == 0
+            or size != len(cell.corner_images)
             # The rational convex-loop decision and contact arithmetic stay
             # exact only on Fraction corners.
             or not all(
@@ -821,10 +856,13 @@ def _polyhedral_contact_bank(
             continue
         tet_rows.append(tets)
         tet_offsets.append(tet_offsets[-1] + len(tets))
-        corner_points.extend(own.tolist())
+        own_list = own.tolist()
+        corner_points.extend(own_list)
         corner_vertices.extend(cell.vertex_ids)
-        corner_integers.extend(integer_rows[0])
-        scales[index] = integer_rows[1]
+        for point_index in own_list:
+            base = 4 * point_index
+            corner_integers.extend(point_integers[base : base + 3])
+        scales[index] = point_scale
         corner_offsets.append(len(corner_points))
         for route in cell.facet_routes:
             face_corners.extend(route)

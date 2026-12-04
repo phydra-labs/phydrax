@@ -10,6 +10,9 @@ from ._common import (
     _empty_index_set,
     _flat_to_coords,
     _index_sets,
+    _native_get_id,
+    _native_set_id,
+    _native_store,
     _numel,
     _row_strides,
     IndexSet,
@@ -50,7 +53,6 @@ def _prop_conv_general_dilated(eqn: JaxprEqn, state_indices: StateIndices) -> No
 
     https://docs.jax.dev/en/latest/_autosummary/jax.lax.conv_general_dilated.html
     """
-    lhs_indices = _index_sets(state_indices, eqn.invars[0])  # Input image dependencies
     # TODO: include kernel (rhs) index sets in output dependencies.
     _check_no_index_sets(state_indices, eqn.invars[1], eqn.primitive.name)
 
@@ -87,12 +89,37 @@ def _prop_conv_general_dilated(eqn: JaxprEqn, state_indices: StateIndices) -> No
     feature_group_count = eqn.params.get("feature_group_count", 1)
     # JAX requires at most one of these to be > 1 at a time.
 
+    kernel_spatial_sizes = [rhs_shape[d] for d in rhs_spatial_dims]
+    store = _native_store(state_indices)
+    if store is not None:
+        lhs_id = _native_get_id(state_indices, eqn.invars[0])
+        out_id = store.conv(
+            lhs_id,
+            lhs_shape,
+            out_shape,
+            lhs_batch_dim,
+            lhs_feature_dim,
+            tuple(lhs_spatial_dims),
+            out_batch_dim,
+            out_feature_dim,
+            tuple(out_spatial_dims),
+            tuple(kernel_spatial_sizes),
+            tuple(window_strides),
+            tuple(lhs_dilation),
+            tuple(rhs_dilation),
+            tuple(pair[0] for pair in padding),
+            feature_group_count,
+            batch_group_count,
+        )
+        _native_set_id(state_indices, eqn.outvars[0], out_id)
+        return
+
+    lhs_indices = _index_sets(state_indices, eqn.invars[0])  # Input image dependencies
     lhs_strides = _row_strides(lhs_shape)
     out_strides = _row_strides(out_shape)
 
     # Get spatial sizes
     lhs_spatial_sizes = [lhs_shape[d] for d in lhs_spatial_dims]
-    kernel_spatial_sizes = [rhs_shape[d] for d in rhs_spatial_dims]
     n_in_features = lhs_shape[lhs_feature_dim]
     n_out_features = out_shape[out_feature_dim]
 

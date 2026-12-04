@@ -269,7 +269,11 @@ class StepTessellatedExportResult(StrictModule):
 
 
 def _decode_coordinates_list(
-    decoder: _Decoder, reference: Any, /
+    decoder: _Decoder,
+    reference: Any,
+    /,
+    *,
+    bulk_coords: dict[int, np.ndarray] | None = None,
 ) -> tuple[int, np.ndarray]:
     instance = decoder._get(reference)
     record = decoder._simple(instance)
@@ -292,6 +296,10 @@ def _decode_coordinates_list(
             instance,
             f"Expected COORDINATES_LIST or CARTESIAN_POINT_LIST_3D; got {record.name}.",
         )
+    if bulk_coords is not None and instance.id in bulk_coords:
+        fast = bulk_coords[instance.id]
+        if fast.shape == (len(raw_points), 3) and bool(np.all(np.isfinite(fast))):
+            return instance.id, fast
     points = np.empty((len(raw_points), 3), dtype=np.float64)
     for row_idx, item in enumerate(raw_points):
         coords = decoder._floats(item, instance)
@@ -311,9 +319,24 @@ def _parse_pnindex(
     coord_count: int,
     instance: _Instance,
     /,
+    *,
+    bulk_pnindex: dict[int, np.ndarray] | None = None,
 ) -> np.ndarray | None:
     if raw_pnindex is None:
         return None
+    if bulk_pnindex is not None and instance.id in bulk_pnindex:
+        raw_arr = bulk_pnindex[instance.id]
+        if raw_arr.size == 0:
+            return None
+        bad = np.flatnonzero((raw_arr < 1) | (raw_arr > coord_count))
+        if bad.size > 0:
+            bad_val = int(raw_arr[bad[0]])
+            raise decoder._refuse(
+                "malformed",
+                instance,
+                f"pnindex entry {bad_val} is out of bounds for {coord_count} coordinates.",
+            )
+        return raw_arr - 1
     items = decoder._list(raw_pnindex, instance)
     if not items:
         return None
@@ -363,11 +386,17 @@ def _decode_triangulated_face(
     vertex_offset: int,
     scale: float,
     /,
+    *,
+    bulk_coords: dict[int, np.ndarray] | None = None,
+    bulk_pnindex: dict[int, np.ndarray] | None = None,
+    bulk_triangles: dict[int, np.ndarray] | None = None,
 ) -> tuple[str, np.ndarray, int]:
     record = decoder._simple(instance)
     if record.name == "TRIANGULATED_FACE":
         name_, coords_ref, _, _, _, pnindex_, triangles_ = decoder._params(instance, 7)
-        coord_id, coord_pts = _decode_coordinates_list(decoder, coords_ref)
+        coord_id, coord_pts = _decode_coordinates_list(
+            decoder, coords_ref, bulk_coords=bulk_coords
+        )
         if coord_id in coord_cache:
             base_offset, coord_count = coord_cache[coord_id]
         else:
@@ -376,7 +405,35 @@ def _decode_triangulated_face(
             coord_cache[coord_id] = (base_offset, coord_count)
             all_points.append(coord_pts * scale if scale != 1.0 else coord_pts)
             vertex_offset += coord_count
-        pnindex = _parse_pnindex(decoder, pnindex_, coord_count, instance)
+        pnindex = _parse_pnindex(
+            decoder, pnindex_, coord_count, instance, bulk_pnindex=bulk_pnindex
+        )
+        if bulk_triangles is not None and instance.id in bulk_triangles:
+            raw_tri_arr = bulk_triangles[instance.id]
+            flat = raw_tri_arr.reshape((-1,))
+            if pnindex is not None:
+                limit = pnindex.shape[0]
+                bad = np.flatnonzero((flat < 1) | (flat > limit))
+                if bad.size > 0:
+                    bad_val = int(flat[bad[0]])
+                    raise decoder._refuse(
+                        "malformed",
+                        instance,
+                        f"Tessellated vertex index {bad_val} is out of bounds for pnindex length {limit}.",
+                    )
+                tris = (base_offset + pnindex[raw_tri_arr - 1]).astype(np.int32)
+            else:
+                bad = np.flatnonzero((flat < 1) | (flat > coord_count))
+                if bad.size > 0:
+                    bad_val = int(flat[bad[0]])
+                    raise decoder._refuse(
+                        "malformed",
+                        instance,
+                        f"Tessellated vertex index {bad_val} is out of bounds for {coord_count} coordinates.",
+                    )
+                tris = (base_offset + (raw_tri_arr - 1)).astype(np.int32)
+            name = name_ if isinstance(name_, str) else ""
+            return name, tris, vertex_offset
         raw_tris = decoder._list(triangles_, instance)
         tris = np.empty((len(raw_tris), 3), dtype=np.int32)
         for t_idx, raw_tri in enumerate(raw_tris):
@@ -409,7 +466,9 @@ def _decode_triangulated_face(
             strips_,
             fans_,
         ) = decoder._params(instance, 8)
-        coord_id, coord_pts = _decode_coordinates_list(decoder, coords_ref)
+        coord_id, coord_pts = _decode_coordinates_list(
+            decoder, coords_ref, bulk_coords=bulk_coords
+        )
         if coord_id in coord_cache:
             base_offset, coord_count = coord_cache[coord_id]
         else:
@@ -535,7 +594,7 @@ def _decode_tessellated_resource(
     resource: CadResource, policy: CadImportPolicy, /
 ) -> StepTessellatedImportResult:
     payload, compressed = decompress_step_payload(resource.data)
-    parsed = _parse_step_native(payload)
+    parsed = _parse_step_native(payload, bulk_tessellated=True)
     schema = _schema(parsed.header)
     decoder = _Decoder(
         parsed.instances,
@@ -579,6 +638,9 @@ def _decode_tessellated_resource(
                 all_points,
                 vertex_offset,
                 rep_units.scale,
+                bulk_coords=parsed.bulk_coordinate_lists,
+                bulk_pnindex=parsed.bulk_triangulated_pnindex,
+                bulk_triangles=parsed.bulk_triangulated_triangles,
             )
             n_tris = tris.shape[0]
             if n_tris == 0:

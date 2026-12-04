@@ -12,6 +12,10 @@ import numpy as np
 from scipy import ndimage
 
 from .._fingerprint import canonical_fingerprint
+from .._meshcore._multiregion import (
+    voxel_compartment_extract,
+    voxel_observed_pairs,
+)
 from ..geometry import (
     CompartmentComplex,
     CompartmentDefinition,
@@ -252,23 +256,35 @@ def build_compartment_complex(
             raise ValueError(f"Compartment {compartment.compartment_id!r} is empty.")
         measures.append((compartment.compartment_id, count * voxel_measure))
     observed: set[tuple[str, str]] = set()
-    for axis in range(3):
-        lower_slice = [slice(None)] * 3
-        upper_slice = [slice(None)] * 3
-        lower_slice[axis] = slice(0, -1)
-        upper_slice[axis] = slice(1, None)
-        lower = data[tuple(lower_slice)]
-        upper = data[tuple(upper_slice)]
-        supported = (
-            valid[tuple(lower_slice)] & valid[tuple(upper_slice)] & (lower != upper)
-        )
-        for first_value, second_value in zip(
-            lower[supported], upper[supported], strict=True
-        ):
-            first = value_to_compartment.get(int(first_value))
-            second = value_to_compartment.get(int(second_value))
-            if first is not None and second is not None and first != second:
-                observed.add((first, second) if first < second else (second, first))
+    compartment_ids = tuple(compartment.compartment_id for compartment in compartments)
+    compartment_code = np.full(data.shape, -1, dtype=np.int32)
+    for code, compartment in enumerate(compartments):
+        values = [ontology[value] for value in compartment.label_ids]
+        compartment_code[np.isin(data, values)] = code
+    native_pairs = voxel_observed_pairs(compartment_code, valid)
+    if native_pairs is not None:
+        for row in native_pairs.tolist():
+            first = compartment_ids[row[0]]
+            second = compartment_ids[row[1]]
+            observed.add((first, second) if first < second else (second, first))
+    else:
+        for axis in range(3):
+            lower_slice = [slice(None)] * 3
+            upper_slice = [slice(None)] * 3
+            lower_slice[axis] = slice(0, -1)
+            upper_slice[axis] = slice(1, None)
+            lower = data[tuple(lower_slice)]
+            upper = data[tuple(upper_slice)]
+            supported = (
+                valid[tuple(lower_slice)] & valid[tuple(upper_slice)] & (lower != upper)
+            )
+            for first_value, second_value in zip(
+                lower[supported], upper[supported], strict=True
+            ):
+                first = value_to_compartment.get(int(first_value))
+                second = value_to_compartment.get(int(second_value))
+                if first is not None and second is not None and first != second:
+                    observed.add((first, second) if first < second else (second, first))
     return CompartmentComplex(
         labels.label_volume_id,
         compartments,
@@ -311,9 +327,80 @@ def extract_compartment_surfaces(
     valid = np.asarray(labels.asset.valid_mask)
     # Doubled voxel-index coordinates make half-index boundary vertices integral.
     axes = ((1, 2), (2, 0), (0, 1))
-    reflected_world_frame = (
+    reflected_world_frame = bool(
         np.linalg.det(labels.asset.spatial_affine.matrix[:3, :3]) < 0.0
     )
+    code_by_id = {cid: idx for idx, cid in enumerate(compartment_ids)}
+    native_extracted: (
+        tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None
+    ) = None
+    if all(
+        defn.first_compartment_id in code_by_id
+        and defn.second_compartment_id in code_by_id
+        for defn in complex.interfaces
+    ):
+        first_codes = np.asarray(
+            [code_by_id[defn.first_compartment_id] for defn in complex.interfaces],
+            dtype=np.int32,
+        )
+        second_codes = np.asarray(
+            [code_by_id[defn.second_compartment_id] for defn in complex.interfaces],
+            dtype=np.int32,
+        )
+        native_extracted = voxel_compartment_extract(
+            compartment_code, valid, first_codes, second_codes, reflected_world_frame
+        )
+    if native_extracted is not None:
+        v_off, t_off, lower_arr, all_index_coords, all_tris = native_extracted
+        surfaces = []
+        for idx, definition in enumerate(complex.interfaces):
+            t_start = int(t_off[idx])
+            t_end = int(t_off[idx + 1])
+            if t_start == t_end:
+                if definition.required:
+                    raise ValueError(
+                        f"Required interface {definition.interface_id!r} has no voxel faces."
+                    )
+                continue
+            v_start = int(v_off[idx])
+            v_end = int(v_off[idx + 1])
+            coordinates = labels.asset.spatial_affine.index_to_world(
+                all_index_coords[v_start:v_end]
+            )
+            surface = SurfaceModel.from_triangles(
+                coordinates,
+                all_tris[t_start:t_end],
+                SurfaceMetadata(
+                    source_id=labels.asset.asset_id,
+                    source_revision=labels.label_volume_id,
+                    coordinate_contract=labels.asset.spatial_affine.coordinate_contract,
+                    provenance=("voxel-compartment-interface", definition.interface_id),
+                ),
+            )
+            surface_id = canonical_fingerprint(
+                {
+                    "kind": "compartment-surface",
+                    "interface": definition.interface_id,
+                    "source": labels.label_volume_id,
+                    "mesh": surface.mesh.mesh_id,
+                }
+            )
+            surfaces.append(
+                CompartmentSurface(
+                    definition,
+                    surface,
+                    int(lower_arr[idx]),
+                    surface_id,
+                )
+            )
+        extraction_id = canonical_fingerprint(
+            {
+                "kind": "compartment-surface-result",
+                "complex": complex.complex_id,
+                "surfaces": [value.surface_id for value in surfaces],
+            }
+        )
+        return CompartmentSurfaceResult(complex, tuple(surfaces), extraction_id)
     for axis in range(3):
         first_axis, second_axis = axes[axis]
         lower_slice = [slice(None)] * 3

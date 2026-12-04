@@ -1,5 +1,8 @@
 """Propagation rule for scatter operations."""
 
+import itertools
+import math
+
 import numpy as np
 from jax._src.core import JaxprEqn
 from jax.lax import GatherScatterMode
@@ -14,6 +17,9 @@ from ._common import (
     _enumerate_bounded_patterns,
     _index_sets,
     _MAX_ENUM_COMBINATIONS,
+    _native_get_id,
+    _native_set_id,
+    _native_store,
     _numel,
     _row_strides,
     IndexSet,
@@ -203,9 +209,83 @@ def _prop_scatter(
     ):
         raise ValueError(f"Unsupported structural scatter mode: {mode!r}.")
 
-    operand_indices = _index_sets(state_indices, eqn.invars[0])
     indices_atom = eqn.invars[1]
     _check_no_index_sets(state_indices, indices_atom, eqn.primitive.name)
+
+    store = _native_store(state_indices)
+    if store is not None:
+        operand_id = _native_get_id(state_indices, eqn.invars[0])
+        updates_id = _native_get_id(state_indices, eqn.invars[2])
+        if _atom_numel(eqn.invars[2]) == 0:
+            _native_set_id(state_indices, eqn.outvars[0], operand_id)
+            return
+        is_combine = eqn.params.get("update_jaxpr") is not None
+        operand_shape = _atom_shape(eqn.invars[0])
+        updates_shape = _atom_shape(eqn.invars[2])
+        concrete_indices = _atom_const_val(indices_atom, state_consts)
+        if concrete_indices is not None:
+            flat_map = _scatter_flat_map(
+                concrete_indices, eqn, operand_shape, updates_shape
+            )
+            if flat_map is None:
+                raise ValueError(
+                    "Scatter window violates the PROMISE_IN_BOUNDS contract."
+                )
+            _native_set_id(
+                state_indices,
+                eqn.outvars[0],
+                store.scatter(
+                    operand_id,
+                    updates_id,
+                    flat_map.astype(np.int64),
+                    is_combine=is_combine,
+                ),
+            )
+            return
+        bounds = _atom_value_bounds(indices_atom, state_consts, state_bounds)
+        if bounds is not None:
+            lo, hi = bounds
+            lo_flat, hi_flat = lo.flatten(), hi.flatten()
+            si_shape = _atom_shape(indices_atom)
+            ranges = [
+                range(int(lo_flat[i]), int(hi_flat[i]) + 1) for i in range(len(lo_flat))
+            ]
+            if (
+                all(r.stop - r.start <= _MAX_ENUM_COMBINATIONS for r in ranges)
+                and math.prod(len(r) for r in ranges) <= _MAX_ENUM_COMBINATIONS
+            ):
+                acc_id: int | None = None
+                valid_enum = True
+                for candidate_values in itertools.product(*ranges):
+                    candidate = np.array(candidate_values, dtype=lo.dtype).reshape(
+                        si_shape
+                    )
+                    flat_map = _scatter_flat_map(
+                        candidate, eqn, operand_shape, updates_shape
+                    )
+                    if flat_map is None:
+                        valid_enum = False
+                        break
+                    cand_id = store.scatter(
+                        operand_id,
+                        updates_id,
+                        flat_map.astype(np.int64),
+                        is_combine=is_combine,
+                    )
+                    acc_id = (
+                        cand_id if acc_id is None else store.union_pair(acc_id, cand_id)
+                    )
+                if valid_enum and acc_id is not None:
+                    _native_set_id(state_indices, eqn.outvars[0], acc_id)
+                    return
+        _native_set_id(
+            state_indices,
+            eqn.outvars[0],
+            store.conservative([operand_id, updates_id], _atom_numel(eqn.outvars[0])),
+        )
+        return
+
+    operand_indices = _index_sets(state_indices, eqn.invars[0])
     updates_indices = _index_sets(state_indices, eqn.invars[2])
     if not updates_indices:
         state_indices[eqn.outvars[0]] = operand_indices

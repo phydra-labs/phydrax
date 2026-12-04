@@ -605,9 +605,11 @@ def _varying_relocation_metric_jacobian(
         # admissible.
         scale = max(float(np.max(np.abs(local_points))), 1.0)
         step = sqrt(np.finfo(np.float64).eps) * scale
-        derivatives = []
+        carriers: list[np.ndarray] = []
+        trial_metrics: list[np.ndarray] = []
+        displacements: list[float] = []
         for direction in basis:
-            derivative = None
+            found = False
             for sign in (1.0, -1.0):
                 trial = points[row] + sign * step * direction
                 located = _quantized_relocation(state, simplices, trial, points[row])
@@ -628,19 +630,39 @@ def _varying_relocation_metric_jacobian(
                     trial_stencil,
                     source_metric_log=state.source_metric_log,
                 )
-                trial_points = local_points.copy()
-                trial_points[0] = carrier
-                trial_metrics = local_metrics.copy()
-                trial_metrics[0] = trial_metric
-                derivative = (
-                    metric_lengths(trial_points, trial_metrics, spokes) - lengths
-                ) / displacement
+                carriers.append(carrier)
+                trial_metrics.append(trial_metric)
+                displacements.append(displacement)
+                found = True
                 break
-            derivatives.append(derivative)
-        if derivatives and all(derivative is not None for derivative in derivatives):
-            jacobian = np.stack(
-                [value for value in derivatives if value is not None], axis=0
+            if not found:
+                return None
+        if carriers:
+            direction_count = len(carriers)
+            spoke_count = spokes.shape[0]
+            base_count = local_points.shape[0]
+            batched_points = np.concatenate(
+                (local_points, np.stack(carriers, axis=0)), axis=0
             )
+            batched_metrics = np.concatenate(
+                (local_metrics, np.stack(trial_metrics, axis=0)), axis=0
+            )
+            trial_rows = np.repeat(
+                base_count + np.arange(direction_count, dtype=np.int64), spoke_count
+            )
+            batched_edges = np.tile(spokes, (direction_count, 1))
+            batched_edges[:, 0] = np.where(
+                batched_edges[:, 0] == 0, trial_rows, batched_edges[:, 0]
+            )
+            batched_edges[:, 1] = np.where(
+                batched_edges[:, 1] == 0, trial_rows, batched_edges[:, 1]
+            )
+            trial_lengths = metric_lengths(
+                batched_points, batched_metrics, batched_edges
+            ).reshape((direction_count, spoke_count))
+            jacobian = (trial_lengths - lengths[None, :]) / np.asarray(
+                displacements, dtype=np.float64
+            )[:, None]
     return jacobian
 
 

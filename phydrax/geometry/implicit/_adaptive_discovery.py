@@ -2943,6 +2943,64 @@ def _root_on_edge(
     return _root_on_edges(bounds, endpoint_bounds, endpoint_signs, tolerance)[0]
 
 
+def _extract_native_scalar_program(
+    bounds: _FieldEnclosures | _RootPointEnclosures, /
+) -> (
+    tuple[
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        int,
+        int,
+    ]
+    | None
+):
+    if isinstance(bounds, _RootPointEnclosures):
+        owner = bounds._bounds
+        prog = bounds._values
+    else:
+        owner = bounds
+        prog = bounds._values
+    if prog is None:
+        return None
+    if owner.selector == "interval":
+        pass
+    elif (
+        owner.selector == "lipschitz"
+        and owner.certificate.zero_set_accuracy is ZeroSetAccuracy.EXACT
+    ):
+        pass
+    else:
+        return None
+    native_prog = prog.native_program
+    if (
+        native_prog is None
+        or not native_prog.elementwise
+        or native_prog.input_dimension != _DIMENSION
+        or native_prog.domain_guards.size > 0
+        or native_prog.output.locations is not None
+        or int(math.prod(native_prog.output.shape)) != 1
+    ):
+        return None
+    seeds_lower = np.zeros((native_prog.workspace_size,), dtype=np.float64)
+    seeds_upper = np.zeros((native_prog.workspace_size,), dtype=np.float64)
+    for seed in native_prog.seeds:
+        size = seed.lower.size
+        seeds_lower[seed.offset : seed.offset + size] = seed.lower
+        seeds_upper[seed.offset : seed.offset + size] = seed.upper
+    return (
+        native_prog.instructions,
+        native_prog.indices,
+        native_prog.parameters,
+        seeds_lower,
+        seeds_upper,
+        native_prog.workspace_size,
+        native_prog.output.offset,
+    )
+
+
 def _root_on_edges(
     bounds: _FieldEnclosures | _RootPointEnclosures,
     endpoint_bounds: np.ndarray,
@@ -2965,6 +3023,51 @@ def _root_on_edges(
     sign_high = signs[:, 1].copy()
     if np.any(sign_low == sign_high):
         raise ValueError("A root bracket must have opposite certified endpoint signs.")
+
+    if count > 0:
+        prog_parts = _extract_native_scalar_program(bounds)
+        if prog_parts is not None:
+            from ..._meshcore._wave2_meshing import implicit_bisect_edges
+
+            (
+                instructions,
+                indices,
+                parameters,
+                seeds_lower,
+                seeds_upper,
+                workspace_size,
+                output_idx,
+            ) = prog_parts
+            native_roots = implicit_bisect_edges(
+                instructions,
+                indices,
+                parameters,
+                seeds_lower,
+                seeds_upper,
+                workspace_size,
+                output_idx,
+                endpoints,
+                signs,
+                float(tolerance),
+                issue_representability=int(AdaptiveImplicitBoxIssue.REPRESENTABILITY),
+                issue_physical_resolution=int(
+                    AdaptiveImplicitBoxIssue.PHYSICAL_RESOLUTION
+                ),
+            )
+            if native_roots is not None:
+                n_pts, n_errs, n_issues, n_brackets, n_signs = native_roots
+                return tuple(
+                    (
+                        n_pts[row],
+                        float(n_errs[row]),
+                        int(n_issues[row]),
+                        n_brackets[row, 0],
+                        n_brackets[row, 1],
+                        int(n_signs[row, 0]),
+                        int(n_signs[row, 1]),
+                    )
+                    for row in range(count)
+                )
 
     low = np.array(endpoints[:, 0], copy=True)
     high = np.array(endpoints[:, 1], copy=True)
@@ -3164,6 +3267,13 @@ def _widest_corner_offsets(corners: np.ndarray, /) -> np.ndarray:
     offsets = np.zeros(points.shape[0], dtype=np.int64)
     if points.shape[0] == 0:
         return offsets
+    from ..._meshcore._wave2_meshing import implicit_certify_triangles
+
+    native_cert = implicit_certify_triangles(
+        points, None, None, need_certified=False, need_widest=True
+    )
+    if native_cert is not None and native_cert[1] is not None:
+        return native_cert[1]
     with np.errstate(over="ignore", invalid="ignore", under="ignore"):
         # The edge opposite corner k joins corners k + 1 and k + 2.
         opposite = np.roll(points, -2, axis=1) - np.roll(points, -1, axis=1)
@@ -3212,6 +3322,14 @@ def _certified_triangle_orientations(
     corners = np.asarray(points, dtype=np.float64)
     bounds = np.asarray(errors, dtype=np.float64)
     references = np.asarray(gradients, dtype=np.float64)
+    if corners.shape[0] > 0:
+        from ..._meshcore._wave2_meshing import implicit_certify_triangles
+
+        native_cert = implicit_certify_triangles(
+            corners, bounds, references, need_certified=True, need_widest=False
+        )
+        if native_cert is not None and native_cert[0] is not None:
+            return native_cert[0]
     with np.errstate(over="ignore", invalid="ignore"):
         widened = bounds + 4.0 * eps * np.max(np.abs(corners), axis=2)
         first = corners[:, 1] - corners[:, 0]
@@ -3255,6 +3373,31 @@ def _triangulate_polygon(
     """
     if len(cycle) == 3:
         return ((cycle[0], cycle[1], cycle[2]),)
+    from ..._meshcore._wave2_meshing import implicit_exact_ear_clip
+
+    unique_ids = sorted(set(cycle))
+    id_to_local = {vid: pos for pos, vid in enumerate(unique_ids)}
+    local_pts = np.asarray([vertices[vid] for vid in unique_ids], dtype=np.float64)
+    local_cycle = np.asarray([id_to_local[vid] for vid in cycle], dtype=np.int64)
+    native_clip = implicit_exact_ear_clip(
+        local_pts,
+        np.asarray([0, len(cycle)], dtype=np.int64),
+        local_cycle,
+    )
+    if native_clip is not None:
+        tri_off, tris, valid = native_clip
+        if not bool(valid[0]):
+            return None
+        start = int(tri_off[0])
+        stop = int(tri_off[1])
+        return tuple(
+            (
+                unique_ids[int(tris[row, 0])],
+                unique_ids[int(tris[row, 1])],
+                unique_ids[int(tris[row, 2])],
+            )
+            for row in range(start, stop)
+        )
     values = _exact_binary64_integers(
         [float(value) for index in cycle for value in vertices[index]]
     )

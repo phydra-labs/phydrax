@@ -44,6 +44,13 @@ from ..._geometry_predicates import (
     PredicateMode,
     resolve_host_predicate_mode,
 )
+from ..._meshcore._multiregion import (
+    multiregion_degenerate_faces,
+    multiregion_edge_wedges,
+    multiregion_region_cycles,
+    multiregion_shell_nesting,
+    multiregion_vertex_stars,
+)
 from .._rational import (
     fraction_down,
     fraction_up,
@@ -120,6 +127,17 @@ def _region_cycles(
     /,
 ) -> _Combinatorial:
     """Signed/unsigned incidence of every finite label at every edge (exact)."""
+    native = multiregion_region_cycles(
+        labels, face_edges, face_edge_signs, finite, edge_count, region_count
+    )
+    if native is not None:
+        inc_edges, open_edges = native
+        return _Combinatorial(
+            consistent=inc_edges == 0,
+            inconsistent_edges=inc_edges,
+            watertight=open_edges == 0,
+            open_edges=open_edges,
+        )
     edges = face_edges.reshape(-1)
     signs = face_edge_signs.reshape(-1)
     left = np.repeat(labels[:, 0], 3)
@@ -227,6 +245,19 @@ def _edge_wedges(
     returned ``links`` join face sides ``2 f + s`` (``s = 0`` left, ``1`` right)
     across every consistent wedge; they generate the label components.
     """
+    if mode is PredicateMode.EXACT:
+        native = multiregion_edge_wedges(
+            points, faces, labels, edges, edge_faces, edge_signs, finite
+        )
+        if native is not None:
+            inc_edges, unc_edges, border_arr, links_arr = native
+            return _Wedges(
+                consistent=inc_edges == 0,
+                inconsistent_edges=inc_edges,
+                border=border_arr,
+                uncertain=unc_edges,
+                links=links_arr,
+            )
     valence = np.sum(edge_faces >= 0, axis=1)
     inconsistent = np.zeros((edges.shape[0],), dtype=np.bool_)
     border = np.zeros((edges.shape[0],), dtype=np.bool_)
@@ -357,6 +388,11 @@ def _vertex_stars(
     edges; it is complete when it has ``n (n - 1) / 2`` pairs. Border vertices
     (wires) are exempt from completeness.
     """
+    native = multiregion_vertex_stars(
+        faces, labels, edges, edge_faces, border, vertex_count, region_count
+    )
+    if native is not None:
+        return _Stars(singular=native[0], incomplete=native[1])
     ordered = np.sort(labels, axis=1)
     pair_key = ordered[:, 0] * region_count + ordered[:, 1]
     corner_vertices = faces.reshape(-1)
@@ -465,6 +501,12 @@ def _degenerate_faces(
     One certified nonzero projection proves a face nondegenerate; otherwise all
     three projections must be certified.
     """
+    if mode is PredicateMode.EXACT and triangles.shape[0] > 0:
+        flat_points = np.ascontiguousarray(triangles, dtype=np.float64).reshape((-1, 3))
+        indexed_faces = np.arange(3 * triangles.shape[0], dtype=np.int64).reshape((-1, 3))
+        native = multiregion_degenerate_faces(flat_points, indexed_faces)
+        if native is not None:
+            return native
     degenerate = np.ones((triangles.shape[0],), dtype=np.bool_)
     all_certain = np.ones((triangles.shape[0],), dtype=np.bool_)
     proven = np.zeros((triangles.shape[0],), dtype=np.bool_)
@@ -882,6 +924,11 @@ def _shell_nesting_consistent(
     finite_indices = np.flatnonzero(finite_mask).tolist()
     if not finite_indices:
         return True
+    native_nesting = multiregion_shell_nesting(
+        points, faces, labels, finite_mask, component, topology.edge_count
+    )
+    if native_nesting is not None:
+        return native_nesting
     if bvh is None:
         if faces.shape[0] == 0:
             return True

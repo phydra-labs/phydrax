@@ -9,8 +9,10 @@ from typing import Any
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jax import Array
 
+from ..._compute import _ml as _native_ml
 from ..._differentiation import DerivativeRegularity
 from .._numerics import pairwise_distances
 from .._numerics._pairwise import blocked_logsumexp, blocked_top_k, pair_block_size
@@ -107,6 +109,34 @@ def blocked_case_top_k(
     workspace_bytes: int = 4 * 1024 * 1024,
 ) -> tuple[Array, Array]:
     x, query_shape = _case_queries(query, support, case_shape)
+    shape = case_shape + query_shape + (count,)
+    cases = size(case_shape)
+    q = x.shape[-2]
+    n = support.shape[-2]
+    p = x.shape[-1]
+    if (
+        isinstance(metric, str)
+        and metric in _native_ml.METRIC_CODES
+        and count > 0
+        and cases > 0
+        and q > 0
+        and n > 0
+        and p > 0
+        and _native_ml.ml_compute_available()
+        and _native_ml.is_concrete_cpu(x, support, mask)
+    ):
+        indices_np, distances_np = _native_ml.knn_top_k(
+            np.asarray(x.reshape((cases, q, p))),
+            np.asarray(support.reshape((cases, n, p))),
+            np.asarray(mask.reshape((cases, n)), dtype=np.bool_),
+            metric=metric,
+            k=count,
+        )
+        dist_dtype = jnp.result_type(jnp.real(x), jnp.real(support))
+        return (
+            jnp.asarray(indices_np, dtype=jnp.int32).reshape(shape),
+            jnp.asarray(distances_np, dtype=dist_dtype).reshape(shape),
+        )
     indices, distances = blocked_top_k(
         x,
         support,
@@ -115,7 +145,6 @@ def blocked_case_top_k(
         metric=metric,
         workspace_bytes=workspace_bytes // size(case_shape),
     )
-    shape = case_shape + query_shape + (count,)
     return indices.reshape(shape), distances.reshape(shape)
 
 
@@ -179,6 +208,47 @@ def blocked_radius_sum(
             ),
             jnp.zeros(case_shape + query_shape, dtype=weight.dtype),
         )
+    cases = size(case_shape)
+    p = x.shape[-1]
+    channels = values.shape[-1]
+    if (
+        isinstance(metric, str)
+        and metric in _native_ml.METRIC_CODES
+        and cases > 0
+        and n > 0
+        and p > 0
+        and channels > 0
+        and _native_ml.ml_compute_available()
+        and _native_ml.is_concrete_cpu(x, support, mask, weight, values, radius)
+    ):
+        rad_arr = jnp.asarray(radius)
+        radii_np: np.ndarray | None = None
+        if rad_arr.ndim == 0 or rad_arr.size == 1:
+            radii_np = np.full(
+                (cases,), float(np.asarray(rad_arr).reshape(())), dtype=np.float64
+            )
+        elif rad_arr.shape in (
+            case_shape,
+            case_shape + (1,),
+            case_shape + (1, 1),
+        ):
+            radii_np = np.asarray(rad_arr, dtype=np.float64).reshape((cases,))
+        if radii_np is not None:
+            num_np, den_np = _native_ml.radius_sum(
+                np.asarray(x.reshape((cases, q, p))),
+                np.asarray(support.reshape((cases, n, p))),
+                np.asarray(mask.reshape((cases, n)), dtype=np.bool_),
+                np.asarray(weight.reshape((cases, n)), dtype=np.float64),
+                np.asarray(values.reshape((cases, n, channels))),
+                radii_np,
+                metric=metric,
+            )
+            return (
+                jnp.asarray(num_np, dtype=jnp.result_type(values, weight)).reshape(
+                    case_shape + query_shape + (channels,)
+                ),
+                jnp.asarray(den_np, dtype=weight.dtype).reshape(case_shape + query_shape),
+            )
     if b >= max(q, n):
         weights = jnp.where(
             mask[..., None, :]

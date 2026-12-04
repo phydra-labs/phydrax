@@ -29,6 +29,11 @@ if TYPE_CHECKING:
     from ...discretization.contact._surface import PreparedCollisionScene
 
 from ..._geometry_predicates import PredicateMode, resolve_host_predicate_mode
+from ..._meshcore._multiregion import (
+    multiregion_face_aabb_query,
+    multiregion_local_intersections,
+    multiregion_restore_volumes,
+)
 from ...linalg import ArraySpace
 from ._contracts import (
     DRY_FOAM_EDGE_VALENCE,
@@ -578,6 +583,31 @@ def _restore_volumes(
         ),
         dtype=np.int64,
     )
+    native_restore = multiregion_restore_volumes(
+        points,
+        patch.new_faces,
+        patch.new_labels,
+        mesh.region_finite,
+        regions,
+        reference,
+        base,
+        tolerance,
+        volume_scale,
+        core,
+        ring,
+    )
+    if native_restore is not None:
+        restored_pts, rel_res, restored_ok = native_restore
+        if not restored_ok:
+            return edit, rel_res, False
+        moved_map = {slot: position for slot, position in edit.moved}
+        for slot in ring.tolist():
+            if slot < mesh.vertex_count and not np.array_equal(
+                restored_pts[slot], points[slot]
+            ):
+                moved_map[slot] = restored_pts[slot]
+        restored = _with_positions(edit, restored_pts[mesh.vertex_count :], moved_map)
+        return restored, rel_res, True
     best_values = points.copy()
     best_defect = initial_defect
     best_size = initial_size
@@ -651,6 +681,9 @@ def _local_intersections(
 
     if changed.size == 0 or others.size == 0:
         return False
+    native = multiregion_local_intersections(points, faces, changed, others)
+    if native is not None:
+        return native
     first = faces[changed]
     second = faces[others]
     low_a, high_a = np.min(points[first], axis=1), np.max(points[first], axis=1)
@@ -847,6 +880,18 @@ def _face_aabb_chunks(
         sorted({int(value) for value in excluded_faces}), dtype=np.int64
     )
     alive = np.asarray(mesh.face_alive[: mesh.face_count], dtype=np.bool_)
+    native_hits = multiregion_face_aabb_query(
+        mesh.positions[: mesh.vertex_count],
+        mesh.faces[: mesh.face_count],
+        alive,
+        np.asarray(low, dtype=np.float64),
+        np.asarray(high, dtype=np.float64),
+        excluded,
+    )
+    if native_hits is not None:
+        for start in range(0, native_hits.size, _CCD_FACE_SCAN_CHUNK):
+            yield native_hits[start : start + _CCD_FACE_SCAN_CHUNK]
+        return
     finite_sweep = np.all(np.isfinite(lower)) and np.all(np.isfinite(upper))
     for start in range(0, mesh.face_count, _CCD_FACE_SCAN_CHUNK):
         stop = min(start + _CCD_FACE_SCAN_CHUNK, mesh.face_count)

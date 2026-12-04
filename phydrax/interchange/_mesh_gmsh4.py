@@ -38,6 +38,7 @@ from .._external_resource import (
     ResourceReadError,
 )
 from .._fingerprint import array_tree_fingerprint, canonical_fingerprint
+from .._meshcore import _codecs as _native_codecs
 from .._physical import SpatialCoordinateContract
 from .._publication import publish_bytes
 from .._strict import StrictModule
@@ -79,6 +80,7 @@ from ._mesh_exodus import (
     _facet_lookup,
     _geometry_element as _base_geometry_element,
     _is_serendipity_element,
+    _match_mesh_facets,
     _node_permutation,
 )
 from ._mesh_table import NativeCellBlock, NativeMeshData, PeriodicEntry
@@ -1299,9 +1301,46 @@ def _parse_physical_names(body: bytes) -> dict[tuple[int, int], str]:
     return result
 
 
+def _raise_gmsh_native_error(
+    error_kind: _native_codecs.MeshIoErrorKind, message: str
+) -> None:
+    if error_kind is _native_codecs.MeshIoErrorKind.NONE:
+        return
+    if error_kind is _native_codecs.MeshIoErrorKind.LIMIT:
+        raise ResourceReadError("limit", message or "Gmsh count exceeds policy limit.")
+    raise ResourceReadError("malformed", message or "Malformed Gmsh section.")
+
+
 def _parse_entities_msh4(
     body: bytes, binary: bool, endian: Literal["<", ">"]
 ) -> list[GmshEntityClassification]:
+    native = _native_codecs.gmsh_parse_entities_msh4(
+        body, binary=binary, big_endian=(endian == ">")
+    )
+    if native is not None:
+        _raise_gmsh_native_error(native.error_kind, native.error_message)
+        phys_list = native.phys_tags.tolist()
+        bnd_list = native.bnd_tags.tolist()
+        out: list[GmshEntityClassification] = []
+        for row in native.entities:
+            p_off = int(row["phys_offset"])
+            p_cnt = int(row["phys_count"])
+            b_off = int(row["bnd_offset"])
+            b_cnt = int(row["bnd_count"])
+            bmin = row["bounds_min"]
+            bmax = row["bounds_max"]
+            out.append(
+                GmshEntityClassification(
+                    int(row["dimension"]),
+                    int(row["tag"]),
+                    (float(bmin[0]), float(bmin[1]), float(bmin[2])),
+                    (float(bmax[0]), float(bmax[1]), float(bmax[2])),
+                    physical_tags=tuple(phys_list[p_off : p_off + p_cnt]),
+                    boundary_tags=tuple(bnd_list[b_off : b_off + b_cnt]),
+                )
+            )
+        return out
+
     entities: list[GmshEntityClassification] = []
     if binary:
         cur = _BinaryCursor(body, endian)
@@ -1505,6 +1544,32 @@ def _parse_partitioned_entities_msh4(
 def _parse_nodes_msh4(
     body: bytes, binary: bool, endian: Literal["<", ">"], policy: GmshInteropPolicy
 ) -> tuple[np.ndarray, np.ndarray, list[tuple[int, int, np.ndarray, np.ndarray]]]:
+    native = _native_codecs.gmsh_parse_nodes_msh4(
+        body,
+        binary=binary,
+        big_endian=(endian == ">"),
+        max_vertices=policy.maximum_vertices,
+    )
+    if native is not None:
+        _raise_gmsh_native_error(native.error_kind, native.error_message)
+        pblocks_out: list[tuple[int, int, np.ndarray, np.ndarray]] = []
+        for row in native.param_blocks:
+            n_off = int(row["node_offset"])
+            n_cnt = int(row["node_count"])
+            p_dim = int(row["param_dim"])
+            v_off = int(row["value_offset"])
+            pblocks_out.append(
+                (
+                    int(row["entity_dim"]),
+                    int(row["entity_tag"]),
+                    native.param_node_tags[n_off : n_off + n_cnt].copy(),
+                    native.param_values[v_off : v_off + n_cnt * p_dim]
+                    .reshape((n_cnt, p_dim))
+                    .copy(),
+                )
+            )
+        return native.node_tags, native.coords, pblocks_out
+
     tag_chunks: list[np.ndarray] = []
     coord_chunks: list[np.ndarray] = []
     param_blocks: list[tuple[int, int, np.ndarray, np.ndarray]] = []
@@ -1567,6 +1632,16 @@ def _parse_nodes_msh4(
 def _parse_nodes_msh2(
     body: bytes, binary: bool, endian: Literal["<", ">"], policy: GmshInteropPolicy
 ) -> tuple[np.ndarray, np.ndarray]:
+    native = _native_codecs.gmsh_parse_nodes_msh2(
+        body,
+        binary=binary,
+        big_endian=(endian == ">"),
+        max_vertices=policy.maximum_vertices,
+    )
+    if native is not None:
+        _raise_gmsh_native_error(native.error_kind, native.error_message)
+        return native.node_tags, native.coords
+
     if binary:
         cur = _BinaryCursor(body, endian)
         n_nodes = int(cur.read_line())
@@ -1625,6 +1700,37 @@ def _parse_elements_msh4(
     for pe in partitioned:
         if not pe.ghost:
             phys_by_entity[(pe.dimension, pe.tag)] = pe.physical_tags
+    native = _native_codecs.gmsh_parse_elements_msh4(
+        body,
+        binary=binary,
+        big_endian=(endian == ">"),
+        max_elems=policy.maximum_cells * 4 + 1024,
+    )
+    if native is not None:
+        _raise_gmsh_native_error(native.error_kind, native.error_message)
+        blocks_native: list[_RawGmshElementBlock] = []
+        for row in native.blocks:
+            edim = int(row["entity_dim"])
+            etag = int(row["entity_tag"])
+            etype = int(row["elem_type"])
+            npe = int(row["node_count_per_elem"])
+            e_off = int(row["elem_offset"])
+            e_cnt = int(row["elem_count"])
+            n_off = int(row["node_offset"])
+            blocks_native.append(
+                _RawGmshElementBlock(
+                    edim,
+                    etag,
+                    phys_by_entity.get((edim, etag), ()),
+                    etype,
+                    native.elem_tags[e_off : e_off + e_cnt].copy(),
+                    native.elem_nodes[n_off : n_off + e_cnt * npe]
+                    .reshape((e_cnt, npe))
+                    .copy(),
+                )
+            )
+        return blocks_native
+
     blocks: list[_RawGmshElementBlock] = []
     if binary:
         cur = _BinaryCursor(body, endian)
@@ -1697,6 +1803,35 @@ def _parse_elements_msh4(
 def _parse_elements_msh2(
     body: bytes, binary: bool, endian: Literal["<", ">"], policy: GmshInteropPolicy
 ) -> list[_RawGmshElementBlock]:
+    native = _native_codecs.gmsh_parse_elements_msh2(
+        body,
+        binary=binary,
+        big_endian=(endian == ">"),
+        max_elems=policy.maximum_cells * 4 + 1024,
+    )
+    if native is not None:
+        _raise_gmsh_native_error(native.error_kind, native.error_message)
+        out_blocks: list[_RawGmshElementBlock] = []
+        for row in native.blocks:
+            ptag = int(row["phys_tag"])
+            npe = int(row["node_count_per_elem"])
+            e_off = int(row["elem_offset"])
+            e_cnt = int(row["elem_count"])
+            n_off = int(row["node_offset"])
+            out_blocks.append(
+                _RawGmshElementBlock(
+                    int(row["entity_dim"]),
+                    int(row["entity_tag"]),
+                    (ptag,) if ptag > 0 else (),
+                    int(row["elem_type"]),
+                    native.elem_tags[e_off : e_off + e_cnt].copy(),
+                    native.elem_nodes[n_off : n_off + e_cnt * npe]
+                    .reshape((e_cnt, npe))
+                    .copy(),
+                )
+            )
+        return out_blocks
+
     grouped: dict[
         tuple[int, int, tuple[int, ...], int], tuple[list[int], list[list[int]]]
     ] = {}
@@ -2168,7 +2303,10 @@ def _assemble_gmsh_lower_dim_sets(
     point_to_vertex: np.ndarray,
     labels_list: list[MeshLabel],
 ) -> list[MeshPatch]:
-    facet_map = _facet_lookup(mesh)
+    use_native = _native_codecs.mesh_io_available("phx_mc_facet_lookup_match")
+    facet_map: Mapping[tuple[int, ...], int] | None = (
+        None if use_native else _facet_lookup(mesh)
+    )
     patch_facets_by_ptag: dict[int, list[int]] = {}
     label_verts_by_ptag: dict[int, list[int]] = {}
     for blk in parsed.element_blocks:
@@ -2176,18 +2314,43 @@ def _assemble_gmsh_lower_dim_sets(
         if desc.dimension == top_dim or not blk.physical_tags:
             continue
         if desc.dimension == top_dim - 1:
-            for row in blk.node_tags[:, : desc.corner_count]:
-                v_rows = [
-                    int(point_to_vertex[tag_to_point[int(t)]]) for t in row.tolist()
-                ]
-                fid = (
-                    None
-                    if any(v < 0 for v in v_rows)
-                    else facet_map.get(tuple(sorted(v_rows)))
-                )
-                if fid is not None:
-                    for ptag in blk.physical_tags:
-                        patch_facets_by_ptag.setdefault(ptag, []).append(fid)
+            if use_native:
+                q_off_list = [0]
+                q_vert_list: list[int] = []
+                for row in blk.node_tags[:, : desc.corner_count]:
+                    v_rows = [
+                        int(point_to_vertex[tag_to_point[int(t)]]) for t in row.tolist()
+                    ]
+                    if all(v >= 0 for v in v_rows):
+                        q_vert_list.extend(v_rows)
+                        q_off_list.append(len(q_vert_list))
+                if len(q_off_list) > 1:
+                    matched_fids = _match_mesh_facets(
+                        mesh,
+                        np.asarray(q_off_list, dtype=np.int64),
+                        np.asarray(q_vert_list, dtype=np.int32),
+                        mode=0,
+                        not_found_id=-1,
+                    )
+                    valid_fids = [int(f) for f in matched_fids.tolist() if f >= 0]
+                    if valid_fids:
+                        for ptag in blk.physical_tags:
+                            patch_facets_by_ptag.setdefault(ptag, []).extend(valid_fids)
+            else:
+                if facet_map is None:
+                    facet_map = _facet_lookup(mesh)
+                for row in blk.node_tags[:, : desc.corner_count]:
+                    v_rows = [
+                        int(point_to_vertex[tag_to_point[int(t)]]) for t in row.tolist()
+                    ]
+                    fid = (
+                        None
+                        if any(v < 0 for v in v_rows)
+                        else facet_map.get(tuple(sorted(v_rows)))
+                    )
+                    if fid is not None:
+                        for ptag in blk.physical_tags:
+                            patch_facets_by_ptag.setdefault(ptag, []).append(fid)
         elif desc.dimension == 0:
             for row in blk.node_tags:
                 v_tag = int(row[0])

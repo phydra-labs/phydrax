@@ -23,8 +23,15 @@ import equinox as eqx
 import numpy as np
 
 from ..._fingerprint import canonical_fingerprint
+from ..._meshcore import (
+    BREP_BOOLEAN_DIFFERENCE,
+    BREP_BOOLEAN_INTERSECTION,
+    BREP_BOOLEAN_UNION,
+    NativeBrepCounts,
+    NativeBrepSession,
+)
 from ..._strict import StrictModule
-from ...typing import checked
+from ...typing import checked, parse
 from .._cad_revision import (
     AssociationCoverageEvidence,
     AssociationGraph,
@@ -2273,3 +2280,192 @@ def _full_overlay_partition(
         tuple(sorted(vertex_pairs)),
         certificate,
     )
+
+
+@dataclass(frozen=True, slots=True)
+class NativeBooleanSessionSummary:
+    """Committed native B-Rep session Boolean summary and per-face lineage."""
+
+    counts: NativeBrepCounts
+    boolean_status: int
+    total_volume: float
+    broad_phase_pairs: int
+    intersected_pairs: int
+    touched_faces_a: int
+    touched_faces_b: int
+    face_lineage: np.ndarray
+
+
+def native_brep_session_from_model(
+    model: BRepModel,
+    /,
+    *,
+    reconstruct_shells: bool = True,
+) -> NativeBrepSession:
+    """Marshal a ``BRepModel`` into a committed native ``NativeBrepSession``."""
+    if not isinstance(model, BRepModel):
+        raise TypeError("model must be a BRepModel.")
+    geometry = model.geometry
+    vertex_points = np.asarray(geometry.vertex_points, dtype=np.float64).reshape((-1, 3))
+    edge_vertices = (
+        np.asarray(geometry.edge_vertices, dtype=np.int32).reshape((-1, 2))
+        if geometry.edge_vertices
+        else np.empty((0, 2), dtype=np.int32)
+    )
+    face_count = len(model.patches)
+    raw_orient = np.asarray(model.orientation, dtype=np.int8).reshape((face_count,))
+    shell_orient = np.ones((face_count,), dtype=np.int8)
+    for faces_in_shell, orients_in_shell in zip(
+        geometry.shell_faces, geometry.shell_orientations, strict=True
+    ):
+        for f_idx, s_orient in zip(faces_in_shell, orients_in_shell, strict=True):
+            if 0 <= f_idx < face_count:
+                shell_orient[f_idx] = np.int8(1 if s_orient >= 0 else -1)
+    effective_orient = np.where(raw_orient * shell_orient >= 0, np.int8(1), np.int8(-1))
+    face_orientations = np.ones((face_count,), dtype=np.int8)
+    param_bounds = np.asarray(model.parameter_bounds, dtype=np.float64)
+
+    flat_ce_edges: list[int] = []
+    flat_ce_senses: list[int] = []
+    loop_faces: list[int] = []
+    loop_coedge_offsets: list[int] = [0]
+    loop_is_outer: list[int] = []
+    face_loop_offsets: list[int] = [0]
+    for face_idx, loops in enumerate(geometry.face_loops):
+        eff = int(effective_orient[face_idx])
+        for loop_idx, coedges in enumerate(loops):
+            loop_faces.append(face_idx)
+            loop_is_outer.append(1 if loop_idx == 0 else 0)
+            ordered = coedges if eff > 0 else tuple(reversed(coedges))
+            for ce in ordered:
+                flat_ce_edges.append(geometry.coedge_edges[ce])
+                sense = 1 if geometry.coedge_senses[ce] >= 0 else -1
+                flat_ce_senses.append(sense if eff > 0 else -sense)
+            loop_coedge_offsets.append(len(flat_ce_edges))
+        face_loop_offsets.append(len(loop_faces))
+
+    face_is_planar = np.zeros((face_count,), dtype=np.uint8)
+    face_plane_normals = np.zeros((face_count, 3), dtype=np.float64)
+    face_plane_offsets = np.zeros((face_count,), dtype=np.float64)
+    face_uv_domains = np.zeros((face_count, 4), dtype=np.float64)
+    face_bboxes = np.zeros((face_count, 6), dtype=np.float64)
+    all_bboxes_finite = True
+    for face_idx, patch in enumerate(model.patches):
+        eff = float(effective_orient[face_idx])
+        box = param_bounds[face_idx]
+        face_uv_domains[face_idx, 0] = float(box[0, 0])
+        face_uv_domains[face_idx, 1] = float(box[1, 0])
+        face_uv_domains[face_idx, 2] = float(box[0, 1])
+        face_uv_domains[face_idx, 3] = float(box[1, 1])
+        lo_raw, hi_raw = patch.bounding_box(box)
+        lo = np.asarray(lo_raw, dtype=np.float64).reshape((3,))
+        hi = np.asarray(hi_raw, dtype=np.float64).reshape((3,))
+        if np.all(np.isfinite(lo)) and np.all(np.isfinite(hi)) and np.all(lo <= hi):
+            face_bboxes[face_idx, :3] = lo
+            face_bboxes[face_idx, 3:] = hi
+        else:
+            all_bboxes_finite = False
+        if isinstance(patch, PlanePatch):
+            origin = np.asarray(patch.origin, dtype=np.float64)
+            u_axis = np.asarray(patch.first_axis, dtype=np.float64)
+            v_axis = np.asarray(patch.second_axis, dtype=np.float64)
+            normal = np.cross(u_axis, v_axis)
+            norm = float(np.linalg.norm(normal))
+            if norm > 0.0 and np.isfinite(norm):
+                unit = (eff * normal) / norm
+                face_is_planar[face_idx] = 1
+                face_plane_normals[face_idx] = unit
+                face_plane_offsets[face_idx] = float(np.dot(unit, origin))
+
+    return NativeBrepSession.from_topology(
+        vertex_points=vertex_points,
+        edge_vertices=edge_vertices,
+        coedge_edges=np.asarray(flat_ce_edges, dtype=np.int32),
+        coedge_senses=np.asarray(flat_ce_senses, dtype=np.int8),
+        loop_faces=np.asarray(loop_faces, dtype=np.int32),
+        loop_coedge_offsets=np.asarray(loop_coedge_offsets, dtype=np.int64),
+        loop_is_outer=np.asarray(loop_is_outer, dtype=np.uint8),
+        face_orientations=face_orientations,
+        face_loop_offsets=np.asarray(face_loop_offsets, dtype=np.int64),
+        edge_ranges=(
+            np.asarray(geometry.edge_ranges, dtype=np.float64).reshape((-1, 2))
+            if edge_vertices.shape[0] > 0
+            else None
+        ),
+        face_uv_domains=face_uv_domains,
+        face_is_planar=face_is_planar,
+        face_plane_normals=face_plane_normals,
+        face_plane_offsets=face_plane_offsets,
+        face_bboxes=face_bboxes if all_bboxes_finite else None,
+        reconstruct_shells=reconstruct_shells,
+    )
+
+
+def native_session_locate_points(
+    model: BRepModel,
+    points: np.ndarray,
+    /,
+    *,
+    boundary_tolerance: float = 1.0e-9,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Classify query points against a ``BRepModel`` using ``NativeBrepSession``."""
+    with native_brep_session_from_model(model, reconstruct_shells=True) as session:
+        return session.locate_points(points, boundary_tolerance=boundary_tolerance)
+
+
+def native_session_total_volume(model: BRepModel, /) -> float:
+    """Compute signed solid total volume via ``NativeBrepSession.total_volume``."""
+    with native_brep_session_from_model(model, reconstruct_shells=True) as session:
+        return session.total_volume()
+
+
+def native_boolean_session_overlay(
+    first: BRepModel,
+    second: BRepModel,
+    operation: BRepBooleanOperation,
+    /,
+    *,
+    tolerance: float = 1.0e-9,
+) -> NativeBooleanSessionSummary:
+    """Run planar-capable ``NativeBrepSession.boolean`` and export lineage + volume."""
+    op_name = parse(operation, BRepBooleanOperation, "operation")
+    match op_name:
+        case "union":
+            op_code = BREP_BOOLEAN_UNION
+        case "intersection":
+            op_code = BREP_BOOLEAN_INTERSECTION
+        case "difference":
+            op_code = BREP_BOOLEAN_DIFFERENCE
+        case other:
+            assert_never(other)
+    with (
+        native_brep_session_from_model(first, reconstruct_shells=True) as session_a,
+        native_brep_session_from_model(second, reconstruct_shells=True) as session_b,
+    ):
+        outcome = session_a.boolean(session_b, op_code, tolerance=tolerance)
+        if outcome.session is None:
+            empty_counts = NativeBrepCounts(0, 0, 0, 0, 0, 0, 0)
+            return NativeBooleanSessionSummary(
+                counts=empty_counts,
+                boolean_status=outcome.boolean_status,
+                total_volume=0.0,
+                broad_phase_pairs=outcome.broad_phase_pairs,
+                intersected_pairs=outcome.intersected_pairs,
+                touched_faces_a=outcome.touched_faces_a,
+                touched_faces_b=outcome.touched_faces_b,
+                face_lineage=np.empty((0,), dtype=np.int32),
+            )
+        with outcome.session as result_session:
+            counts = result_session.counts()
+            volume = result_session.total_volume()
+            lineage = result_session.boolean_lineage()
+        return NativeBooleanSessionSummary(
+            counts=counts,
+            boolean_status=outcome.boolean_status,
+            total_volume=volume,
+            broad_phase_pairs=outcome.broad_phase_pairs,
+            intersected_pairs=outcome.intersected_pairs,
+            touched_faces_a=outcome.touched_faces_a,
+            touched_faces_b=outcome.touched_faces_b,
+            face_lineage=lineage,
+        )

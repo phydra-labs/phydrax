@@ -234,15 +234,35 @@ class MolecularRHFProvider(AbstractElectronicProvider):
             representation = IntegralRepresentationKind.DENSE
             execution = "host"
         else:
-            from ...operators.quantum.gaussian import CuestIntegralPlan
+            from ...operators.quantum.gaussian import (
+                CuestIntegralPlan,
+                LibcintIntegralPlan,
+            )
 
-            if not isinstance(source, CuestIntegralPlan):
+            if isinstance(source, CuestIntegralPlan):
+                representation = IntegralRepresentationKind.GAUSSIAN_DENSITY_FITTING
+                execution = "device"
+            elif isinstance(source, LibcintIntegralPlan):
+                match source.mode:
+                    case "dense":
+                        representation = IntegralRepresentationKind.DENSE
+                    case "direct":
+                        representation = IntegralRepresentationKind.DIRECT
+                    case "density-fitting":
+                        representation = (
+                            IntegralRepresentationKind.GAUSSIAN_DENSITY_FITTING
+                        )
+                    case _:
+                        raise ElectronicCapabilityError(
+                            f"Unsupported libcint integral mode {source.mode!r}."
+                        )
+                execution = "host"
+            else:
                 raise ElectronicCapabilityError(
-                    "MolecularRHFProvider analytic forces require native exact or "
-                    "cuEST integrals; fixed factors and native direct J/K are not admitted."
+                    "MolecularRHFProvider analytic forces require native exact, "
+                    "cuEST, or libcint integrals; fixed factors and native direct "
+                    "J/K are not admitted."
                 )
-            representation = IntegralRepresentationKind.GAUSSIAN_DENSITY_FITTING
-            execution = "device"
         numerical = ElectronicNumericalPlan(
             integrals=representation,
             derivative_route=ElectronicDerivativeRoute.ANALYTIC_LAGRANGIAN,

@@ -14,6 +14,7 @@ import numpy as np
 from jax import Array
 from jax.typing import ArrayLike
 
+from ..._compute import _secondary as _native_secondary
 from ..._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from ..._strict import StrictModule
 from ..._trainable import NonTrainableState
@@ -117,83 +118,154 @@ def read_wannier90_mmn(
         )
     if len(payload) > int(maximum_bytes):
         raise PeriodicResourceError("Wannier90 MMN payload exceeds maximum_bytes.")
-    lines = payload.decode("utf-8", errors="strict").splitlines()
-    if len(lines) < 3 or not lines[0].strip():
-        raise ValueError("Wannier90 MMN requires comment, dimensions, and link records.")
-    dimensions = lines[1].split()
-    if len(dimensions) != 3:
-        raise ValueError("Wannier90 MMN dimension line requires three integers.")
-    band_count, point_count, neighbors_per_point = (
-        _integer(token, "dimension") for token in dimensions
-    )
-    if band_count != context.basis.orbital_count:
-        raise ValueError("Wannier90 MMN band count does not match source basis order.")
-    if point_count != connectivity.plan.mesh.fractional_points.shape[0]:
-        raise ValueError("Wannier90 MMN k-point count does not match connectivity.")
-    if band_count <= 0 or band_count > int(maximum_bands) or neighbors_per_point <= 0:
-        raise PeriodicResourceError(
-            "Wannier90 MMN band or neighbor count exceeds policy."
-        )
-    edge_count = point_count * neighbors_per_point
-    record_count = edge_count * band_count * band_count
-    if edge_count != connectivity.edge_count:
-        raise ValueError(
-            "Wannier90 MMN neighbor count does not cover prepared connectivity."
-        )
-    if record_count > int(maximum_records):
-        raise PeriodicResourceError("Wannier90 MMN overlap record count exceeds policy.")
-    expected_lines = 2 + edge_count * (1 + band_count * band_count)
-    if len(lines) != expected_lines:
-        raise ValueError("Wannier90 MMN payload is truncated or contains extra records.")
+    if not payload.isascii():
+        payload.decode("utf-8", errors="strict")
     plan = connectivity.plan
-    edge_lookup = {
-        (
-            int(np.asarray(plan.source_indices)[edge]),
-            int(np.asarray(plan.target_indices)[edge]),
-            tuple(np.asarray(plan.reciprocal_shifts)[edge]),
-        ): edge
-        for edge in range(connectivity.edge_count)
-    }
-    overlaps = np.empty((edge_count, band_count, band_count), dtype=np.complex128)
-    covered = np.zeros((edge_count,), dtype=np.bool_)
-    cursor = 2
-    for _ in range(edge_count):
-        header = lines[cursor].split()
-        cursor += 1
-        if len(header) != 5:
-            raise ValueError("Wannier90 MMN neighbor header requires five integers.")
-        source = _integer(header[0], "source k index") - 1
-        target = _integer(header[1], "target k index") - 1
-        shift_three = tuple(_integer(token, "reciprocal shift") for token in header[2:])
-        if context.basis.cell.rank < 3 and any(
-            shift_three[axis] != 0 for axis in range(context.basis.cell.rank, 3)
-        ):
+    if _native_secondary.secondary_compute_available():
+        band_count, point_count, neighbors_per_point, body_offset, hdr_err = (
+            _native_secondary.parse_wannier90_mmn_header(payload)
+        )
+        if hdr_err == 1:
             raise ValueError(
-                "Wannier90 MMN uses reciprocal shifts outside source cell rank."
+                "Wannier90 MMN requires comment, dimensions, and link records."
             )
-        key = (source, target, shift_three[: context.basis.cell.rank])
-        if key not in edge_lookup:
+        if hdr_err == 2:
+            raise ValueError("Wannier90 MMN dimension line requires three integers.")
+        if hdr_err == 3:
+            raise ValueError("Wannier90 MMN dimension is not an integer.")
+        if band_count != context.basis.orbital_count:
             raise ValueError(
-                "Wannier90 MMN neighbor is absent from prepared connectivity."
+                "Wannier90 MMN band count does not match source basis order."
             )
-        edge = edge_lookup[key]
-        if covered[edge]:
-            raise ValueError("Wannier90 MMN duplicates a prepared connectivity edge.")
-        covered[edge] = True
-        for row in range(band_count):
-            for column in range(band_count):
-                tokens = lines[cursor].split()
-                cursor += 1
-                if len(tokens) != 2:
-                    raise ValueError(
-                        "Wannier90 MMN overlap records require real and imaginary fields."
-                    )
-                overlaps[edge, row, column] = complex(
-                    _float(tokens[0], "real part"),
-                    _float(tokens[1], "imaginary part"),
+        if point_count != plan.mesh.fractional_points.shape[0]:
+            raise ValueError("Wannier90 MMN k-point count does not match connectivity.")
+        if band_count <= 0 or band_count > int(maximum_bands) or neighbors_per_point <= 0:
+            raise PeriodicResourceError(
+                "Wannier90 MMN band or neighbor count exceeds policy."
+            )
+        edge_count = point_count * neighbors_per_point
+        record_count = edge_count * band_count * band_count
+        if edge_count != connectivity.edge_count:
+            raise ValueError(
+                "Wannier90 MMN neighbor count does not cover prepared connectivity."
+            )
+        if record_count > int(maximum_records):
+            raise PeriodicResourceError(
+                "Wannier90 MMN overlap record count exceeds policy."
+            )
+        overlaps, body_err = _native_secondary.parse_wannier90_mmn_body(
+            payload,
+            body_offset=body_offset,
+            band_count=band_count,
+            cell_rank=context.basis.cell.rank,
+            edge_sources=np.asarray(plan.source_indices, dtype=np.int32),
+            edge_targets=np.asarray(plan.target_indices, dtype=np.int32),
+            edge_shifts=np.asarray(plan.reciprocal_shifts, dtype=np.int32),
+        )
+        if body_err != 0:
+            mmn_errors = {
+                1: "Wannier90 MMN payload is truncated or contains extra records.",
+                2: "Wannier90 MMN neighbor header requires five integers.",
+                3: "Wannier90 MMN header field is not an integer.",
+                4: "Wannier90 MMN uses reciprocal shifts outside source cell rank.",
+                5: "Wannier90 MMN neighbor is absent from prepared connectivity.",
+                6: "Wannier90 MMN duplicates a prepared connectivity edge.",
+                7: "Wannier90 MMN overlap records require real and imaginary fields.",
+                8: "Wannier90 MMN overlap value is not a finite decimal.",
+                9: "Wannier90 MMN does not completely cover prepared connectivity.",
+            }
+            raise ValueError(
+                mmn_errors.get(body_err, "Wannier90 MMN payload is malformed.")
+            )
+    else:
+        lines = payload.decode("utf-8", errors="strict").splitlines()
+        if len(lines) < 3 or not lines[0].strip():
+            raise ValueError(
+                "Wannier90 MMN requires comment, dimensions, and link records."
+            )
+        dimensions = lines[1].split()
+        if len(dimensions) != 3:
+            raise ValueError("Wannier90 MMN dimension line requires three integers.")
+        band_count, point_count, neighbors_per_point = (
+            _integer(token, "dimension") for token in dimensions
+        )
+        if band_count != context.basis.orbital_count:
+            raise ValueError(
+                "Wannier90 MMN band count does not match source basis order."
+            )
+        if point_count != plan.mesh.fractional_points.shape[0]:
+            raise ValueError("Wannier90 MMN k-point count does not match connectivity.")
+        if band_count <= 0 or band_count > int(maximum_bands) or neighbors_per_point <= 0:
+            raise PeriodicResourceError(
+                "Wannier90 MMN band or neighbor count exceeds policy."
+            )
+        edge_count = point_count * neighbors_per_point
+        record_count = edge_count * band_count * band_count
+        if edge_count != connectivity.edge_count:
+            raise ValueError(
+                "Wannier90 MMN neighbor count does not cover prepared connectivity."
+            )
+        if record_count > int(maximum_records):
+            raise PeriodicResourceError(
+                "Wannier90 MMN overlap record count exceeds policy."
+            )
+        expected_lines = 2 + edge_count * (1 + band_count * band_count)
+        if len(lines) != expected_lines:
+            raise ValueError(
+                "Wannier90 MMN payload is truncated or contains extra records."
+            )
+        edge_lookup = {
+            (
+                int(np.asarray(plan.source_indices)[edge]),
+                int(np.asarray(plan.target_indices)[edge]),
+                tuple(np.asarray(plan.reciprocal_shifts)[edge]),
+            ): edge
+            for edge in range(connectivity.edge_count)
+        }
+        overlaps = np.empty((edge_count, band_count, band_count), dtype=np.complex128)
+        covered = np.zeros((edge_count,), dtype=np.bool_)
+        cursor = 2
+        for _ in range(edge_count):
+            header = lines[cursor].split()
+            cursor += 1
+            if len(header) != 5:
+                raise ValueError("Wannier90 MMN neighbor header requires five integers.")
+            source = _integer(header[0], "source k index") - 1
+            target = _integer(header[1], "target k index") - 1
+            shift_three = tuple(
+                _integer(token, "reciprocal shift") for token in header[2:]
+            )
+            if context.basis.cell.rank < 3 and any(
+                shift_three[axis] != 0 for axis in range(context.basis.cell.rank, 3)
+            ):
+                raise ValueError(
+                    "Wannier90 MMN uses reciprocal shifts outside source cell rank."
                 )
-    if not np.all(covered):
-        raise ValueError("Wannier90 MMN does not completely cover prepared connectivity.")
+            key = (source, target, shift_three[: context.basis.cell.rank])
+            if key not in edge_lookup:
+                raise ValueError(
+                    "Wannier90 MMN neighbor is absent from prepared connectivity."
+                )
+            edge = edge_lookup[key]
+            if covered[edge]:
+                raise ValueError("Wannier90 MMN duplicates a prepared connectivity edge.")
+            covered[edge] = True
+            for row in range(band_count):
+                for column in range(band_count):
+                    tokens = lines[cursor].split()
+                    cursor += 1
+                    if len(tokens) != 2:
+                        raise ValueError(
+                            "Wannier90 MMN overlap records require real and imaginary fields."
+                        )
+                    overlaps[edge, row, column] = complex(
+                        _float(tokens[0], "real part"),
+                        _float(tokens[1], "imaginary part"),
+                    )
+        if not np.all(covered):
+            raise ValueError(
+                "Wannier90 MMN does not completely cover prepared connectivity."
+            )
     reverse = np.asarray(plan.reverse_indices)
     reverse_defect = np.max(
         np.abs(overlaps[reverse] - np.conj(np.swapaxes(overlaps, -1, -2))), initial=0.0

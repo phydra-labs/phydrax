@@ -23,6 +23,18 @@ from jax.extend import core as jex_core
 from jax.interpreters import ad, batching, mlir
 from jax.typing import ArrayLike, DTypeLike
 
+from .._compute._sparse import (
+    ffi_sparse_csr_elim,
+    ffi_supernodal_admit,
+    ffi_supernodal_factor,
+    ffi_supernodal_product,
+    ffi_supernodal_solve,
+    ffi_supernodal_tangent,
+    sparse_cpu_available,
+    sparse_cpu_ffi_available,
+    sparse_ilu_symbolic,
+    SparseSymbolicRefusal,
+)
 from .._dtype_names import (
     accumulation_dtype_for,
     canonical_dtype,
@@ -48,11 +60,42 @@ from ._sparse_ordering import (
 )
 from ._sparse_supernodal import SupernodalAnalysis
 from ._sparse_triangular import (
+    _cusparse_precond_available,
+    _is_cpu_target,
+    _is_cuda_target,
     analyze_sparse_triangular,
     solve_sparse_triangular,
     SparseTriangularAnalysis,
     SparseTriangularStatus,
 )
+
+
+_NATIVE_SPARSE_DTYPES = frozenset(
+    (
+        np.dtype(np.float32),
+        np.dtype(np.float64),
+        np.dtype(np.complex64),
+        np.dtype(np.complex128),
+    )
+)
+_ORIGINAL_SUPERNODAL_FACTOR = _supernodal.factor_values
+_ORIGINAL_SUPERNODAL_SOLVE = _supernodal.solve_values
+_ORIGINAL_SUPERNODAL_TANGENT = _supernodal.tangent_values
+_ORIGINAL_SUPERNODAL_PRODUCT = _supernodal.symmetric_product
+
+
+def _use_supernodal_cpu_ffi(
+    dtype: DTypeLike,
+    original: object,
+    current: object,
+    *arrays: Array,
+) -> bool:
+    return (
+        current is original
+        and np.dtype(dtype) in _NATIVE_SPARSE_DTYPES
+        and sparse_cpu_ffi_available()
+        and _is_cpu_target(*arrays)
+    )
 
 
 SparseFactorizationKind: TypeAlias = Literal["auto", "lu", "cholesky"]
@@ -600,6 +643,25 @@ def _supernodal_solve(
     callback = _SupernodalSolveCallback(analysis)
 
     def sweep(block: Array, /) -> tuple[Array, tuple[Array, Array]]:
+        if _use_supernodal_cpu_ffi(
+            dtype,
+            _ORIGINAL_SUPERNODAL_SOLVE,
+            _supernodal.solve_values,
+            panels,
+            block,
+        ):
+            solution, lower, upper = ffi_supernodal_solve(
+                size=analysis.size,
+                factor_size=analysis.factor_size,
+                elimination=analysis.elimination,
+                supernode_columns=analysis.supernode_columns,
+                row_offsets=analysis.row_offsets,
+                rows=analysis.rows,
+                value_offsets=analysis.value_offsets,
+                panels=panels.astype(dtype),
+                rhs=block,
+            )
+            return solution, (lower, upper)
         solution, lower, upper = jax.pure_callback(
             callback,
             (
@@ -851,7 +913,11 @@ def _resolved_ordering(
                 separator_capacity=(isqrt(8 * policy.max_factor_nnz + 1) - 1) // 2,
             ),
             None,
-            _WorkMeter(None, tracker.add_work),
+            _WorkMeter(
+                None,
+                tracker.add_work,
+                native_limit=max(0, tracker.max_symbolic_work - tracker.symbolic_work),
+            ),
         )
     if not isinstance(ordering, PreparedSparseOrdering):
         raise TypeError("ordering must be a PreparedSparseOrdering or None.")
@@ -1482,11 +1548,8 @@ def _supernodal_analysis(
     """
     size = storage.shape[0]
     tracker.add_work(2 * indices.size + 2 * size)
-    counts = _supernodal.symbolic_counts(
+    counts, boundaries, heights = _supernodal.symbolic_counts_and_supernodes(
         size, indices, indptr, ordering.inverse_permutation
-    )
-    boundaries, heights = _supernodal.relaxed_supernodes(
-        counts.parent, counts.column_counts
     )
     widths = np.diff(boundaries)
     entries = int(counts.source_rows.size)
@@ -1518,6 +1581,125 @@ def _supernodal_analysis(
     return analysis, routes, counts.source_conjugate
 
 
+def _native_elimination_schedule(
+    storage: SparseStorage,
+    input_indices: np.ndarray,
+    input_indptr: np.ndarray,
+    ordering: PreparedSparseOrdering,
+    kind: Literal["lu", "cholesky"],
+    policy: SparseFactorizationPolicy,
+    tracker: _SymbolicResourceTracker,
+    /,
+) -> tuple[SparseEliminationSchedule, np.ndarray, int, tuple[bytes, ...]]:
+    """Build symbolic ILU/IC/LU/Cholesky elimination schedule via ``phx_sparse_cpu``."""
+    size = storage.shape[0]
+    native = sparse_ilu_symbolic(
+        size,
+        input_indptr,
+        input_indices,
+        ordering.permutation,
+        is_cholesky=kind == "cholesky",
+        fill_level=policy.fill_level,
+        batch_count=tracker.batch_count,
+        value_itemsize=tracker.value_itemsize,
+        index_itemsize=tracker.index_itemsize,
+        base_bytes=tracker.base_bytes,
+        max_factor_nnz=tracker.max_factor_nnz,
+        max_factor_bytes=tracker.max_factor_bytes,
+        max_symbolic_work=tracker.max_symbolic_work,
+        initial_symbolic_work=tracker.symbolic_work,
+    )
+    if native.refusal is SparseSymbolicRefusal.NNZ:
+        tracker._refuse(
+            "factor_nnz",
+            native.refusal_required,
+            native.refusal_limit,
+            factor_nnz=native.factor_nnz,
+            factor_bytes=native.factor_bytes,
+            symbolic_work=native.symbolic_work,
+        )
+    if native.refusal is SparseSymbolicRefusal.BYTES:
+        tracker._refuse(
+            "factor_bytes",
+            native.refusal_required,
+            native.refusal_limit,
+            factor_nnz=native.factor_nnz,
+            factor_bytes=native.factor_bytes,
+            symbolic_work=native.symbolic_work,
+        )
+    if native.refusal is SparseSymbolicRefusal.WORK:
+        tracker._refuse(
+            "symbolic_work",
+            native.refusal_required,
+            native.refusal_limit,
+            factor_nnz=native.factor_nnz,
+            factor_bytes=native.factor_bytes,
+            symbolic_work=native.symbolic_work,
+        )
+    tracker.factor_nnz = native.factor_nnz
+    tracker.lower_nnz = native.lower_positions.size
+    tracker.strictly_lower_nnz = native.column_positions.size
+    tracker.upper_nnz = (
+        0 if native.upper_positions is None else native.upper_positions.size
+    )
+    tracker.factor_bytes = native.factor_bytes
+    tracker.symbolic_work = native.symbolic_work
+
+    index_dtype = storage.indices.dtype
+    lower_storage = SparseStorage(
+        jnp.ones((native.lower_indices.size,), dtype=jnp.float64),
+        jnp.asarray(native.lower_indices, dtype=index_dtype),
+        jnp.asarray(native.lower_indptr, dtype=index_dtype),
+        shape=(size, size),
+    )
+    lower_analysis = analyze_sparse_triangular(
+        lower_storage, triangle="lower", unit_diagonal=kind == "lu"
+    )
+    if (
+        kind == "lu"
+        and native.upper_indices is not None
+        and native.upper_indptr is not None
+        and native.upper_positions is not None
+    ):
+        upper_storage = SparseStorage(
+            jnp.ones((native.upper_indices.size,), dtype=jnp.float64),
+            jnp.asarray(native.upper_indices, dtype=index_dtype),
+            jnp.asarray(native.upper_indptr, dtype=index_dtype),
+            shape=(size, size),
+        )
+        upper_analysis: SparseTriangularAnalysis | None = analyze_sparse_triangular(
+            upper_storage, triangle="upper", unit_diagonal=False
+        )
+        upper_positions: Array | None = jnp.asarray(
+            native.upper_positions, dtype=index_dtype
+        )
+    else:
+        upper_analysis = None
+        upper_positions = None
+    schedule = SparseEliminationSchedule(
+        factor_indices=jnp.asarray(native.factor_indices, dtype=index_dtype),
+        factor_indptr=jnp.asarray(native.factor_indptr, dtype=index_dtype),
+        factor_rows=jnp.asarray(native.factor_rows, dtype=index_dtype),
+        input_positions=jnp.asarray(native.input_positions, dtype=index_dtype),
+        input_conjugate=jnp.asarray(native.input_conjugate),
+        column_positions=jnp.asarray(native.column_positions, dtype=index_dtype),
+        column_offsets=jnp.asarray(native.column_offsets, dtype=index_dtype),
+        lower_positions=jnp.asarray(native.lower_positions, dtype=index_dtype),
+        upper_positions=upper_positions,
+        lower_analysis=lower_analysis,
+        upper_analysis=upper_analysis,
+        row_width=native.row_width,
+        column_width=native.column_width,
+        upper_width=native.upper_width,
+    )
+    return (
+        schedule,
+        native.diagonal_positions,
+        native.factor_flops,
+        (native.factor_indices.tobytes(), native.factor_indptr.tobytes()),
+    )
+
+
 def _elimination_schedule(
     storage: SparseStorage,
     input_indices: np.ndarray,
@@ -1534,6 +1716,10 @@ def _elimination_schedule(
     (exact for complete factors, an upper bound under dropping) and the
     pattern bytes that enter the plan identity.
     """
+    if sparse_cpu_available():
+        return _native_elimination_schedule(
+            storage, input_indices, input_indptr, ordering, kind, policy, tracker
+        )
     size = storage.shape[0]
     for row in range(size):
         tracker.add_work()
@@ -1635,31 +1821,32 @@ def _window(start: Array, stop: Array, width: int, /) -> tuple[Array, Array]:
     return jnp.where(valid, positions, 0), valid
 
 
-def _prune_row(
+def _prune_row_raw(
     values: Array,
-    plan: SparseFactorizationPlan,
-    schedule: SparseEliminationSchedule,
+    factor_indptr: Array,
+    diagonal_positions: Array,
     row: Array,
+    row_width: int,
+    drop_tolerance: float,
+    maximum_fill_per_row: int | None,
     /,
 ) -> tuple[Array, Array]:
-    safe_positions, valid = _window(
-        schedule.factor_indptr[row], schedule.factor_indptr[row + 1], schedule.row_width
-    )
+    safe_positions, valid = _window(factor_indptr[row], factor_indptr[row + 1], row_width)
     row_values = values[safe_positions]
     real_dtype = row_values.real.dtype
-    diagonal = safe_positions == plan.diagonal_positions[row]
+    diagonal = safe_positions == diagonal_positions[row]
     row_scale = jnp.max(
         jnp.where(valid, jnp.abs(row_values), jnp.zeros((), dtype=real_dtype))
     )
-    drop_tol = jnp.asarray(plan.policy.drop_tolerance, dtype=real_dtype)
+    drop_tol = jnp.asarray(drop_tolerance, dtype=real_dtype)
     threshold_keep = jnp.abs(row_values) >= (drop_tol * row_scale)
     candidate = valid & ~diagonal & threshold_keep
-    if plan.policy.maximum_fill_per_row is None:
+    if maximum_fill_per_row is None:
         selected = candidate
-    elif plan.policy.maximum_fill_per_row == 0:
+    elif maximum_fill_per_row == 0:
         selected = jnp.zeros_like(candidate)
     else:
-        count = min(plan.policy.maximum_fill_per_row, schedule.row_width)
+        count = min(maximum_fill_per_row, row_width)
         scores = jnp.where(
             candidate, jnp.abs(row_values), jnp.asarray(-jnp.inf, dtype=real_dtype)
         )
@@ -1677,6 +1864,77 @@ def _prune_row(
         jnp.zeros((), values.dtype), mode="drop"
     )
     return pruned, jnp.sum(removed, dtype=jnp.int32)
+
+
+def _prune_row(
+    values: Array,
+    plan: SparseFactorizationPlan,
+    schedule: SparseEliminationSchedule,
+    row: Array,
+    /,
+) -> tuple[Array, Array]:
+    return _prune_row_raw(
+        values,
+        schedule.factor_indptr,
+        plan.diagonal_positions,
+        row,
+        schedule.row_width,
+        plan.policy.drop_tolerance,
+        plan.policy.maximum_fill_per_row,
+    )
+
+
+def _eliminate_pivot_raw(
+    values: Array,
+    marker: Array,
+    factor_indptr: Array,
+    factor_indices: Array,
+    factor_rows: Array,
+    diagonal_positions: Array,
+    column_offsets: Array,
+    column_positions: Array,
+    row_width: int,
+    column_width: int,
+    upper_width: int,
+    is_cholesky: bool,
+    pivot: Array,
+    denominator: Array,
+    /,
+) -> tuple[Array, Array]:
+    size = values.size
+    below, below_valid = _window(
+        column_offsets[pivot],
+        column_offsets[pivot + 1],
+        column_width,
+    )
+    below = column_positions[below]
+    multipliers = values[below] / denominator
+    values = values.at[jnp.where(below_valid, below, size)].set(multipliers, mode="drop")
+    if not is_cholesky and upper_width == 0:
+        return values, marker
+    if not is_cholesky:
+        right, right_valid = _window(
+            diagonal_positions[pivot] + 1,
+            factor_indptr[pivot + 1],
+            upper_width,
+        )
+        keys = factor_indices[right]
+        right_values = values[right]
+    else:
+        right_valid = below_valid
+        keys = factor_rows[below]
+        right_values = jnp.conj(multipliers)
+    marked = jnp.where(right_valid, keys, marker.size)
+    marker = marker.at[marked].set(jnp.arange(keys.size, dtype=marker.dtype), mode="drop")
+    rows = factor_rows[below]
+    tail = below[:, None] + 1 + jnp.arange(row_width, dtype=below.dtype)[None, :]
+    tail_valid = below_valid[:, None] & (tail < factor_indptr[rows + 1][:, None])
+    tail = jnp.where(tail_valid, tail, 0)
+    slot = marker[factor_indices[tail]]
+    hit = tail_valid & (slot >= 0)
+    updates = multipliers[:, None] * right_values[jnp.where(hit, slot, 0)]
+    values = values.at[jnp.where(hit, tail, size)].add(-updates, mode="drop")
+    return values, marker.at[marked].set(-1, mode="drop")
 
 
 def _eliminate_pivot(
@@ -1697,40 +1955,25 @@ def _eliminate_pivot(
     is applied exactly where the symbolic pattern holds ``(i, j)``. Targets are
     unique within one pivot, which keeps the scatter deterministic.
     """
-    size = values.size
-    below, below_valid = _window(
-        schedule.column_offsets[pivot],
-        schedule.column_offsets[pivot + 1],
+    return _eliminate_pivot_raw(
+        values,
+        marker,
+        schedule.factor_indptr,
+        schedule.factor_indices,
+        schedule.factor_rows,
+        plan.diagonal_positions,
+        schedule.column_offsets,
+        schedule.column_positions,
+        schedule.row_width,
         schedule.column_width,
+        schedule.upper_width,
+        plan.kind == "cholesky",
+        pivot,
+        denominator,
     )
-    below = schedule.column_positions[below]
-    multipliers = values[below] / denominator
-    values = values.at[jnp.where(below_valid, below, size)].set(multipliers, mode="drop")
-    if plan.kind == "lu" and schedule.upper_width == 0:
-        return values, marker
-    if plan.kind == "lu":
-        right, right_valid = _window(
-            plan.diagonal_positions[pivot] + 1,
-            schedule.factor_indptr[pivot + 1],
-            schedule.upper_width,
-        )
-        keys = schedule.factor_indices[right]
-        right_values = values[right]
-    else:
-        right_valid = below_valid
-        keys = schedule.factor_rows[below]
-        right_values = jnp.conj(multipliers)
-    marked = jnp.where(right_valid, keys, marker.size)
-    marker = marker.at[marked].set(jnp.arange(keys.size, dtype=marker.dtype), mode="drop")
-    rows = schedule.factor_rows[below]
-    tail = below[:, None] + 1 + jnp.arange(schedule.row_width, dtype=below.dtype)[None, :]
-    tail_valid = below_valid[:, None] & (tail < schedule.factor_indptr[rows + 1][:, None])
-    tail = jnp.where(tail_valid, tail, 0)
-    slot = marker[schedule.factor_indices[tail]]
-    hit = tail_valid & (slot >= 0)
-    updates = multipliers[:, None] * right_values[jnp.where(hit, slot, 0)]
-    values = values.at[jnp.where(hit, tail, size)].add(-updates, mode="drop")
-    return values, marker.at[marked].set(-1, mode="drop")
+
+
+_ORIGINAL_ELIMINATE_PIVOT = _eliminate_pivot
 
 
 def _refresh_workspace_bytes(plan: SparseFactorizationPlan, itemsize: int, /) -> int:
@@ -2065,6 +2308,489 @@ def _factor_elimination_single(
     )
 
 
+def _csr_elimination_jax_batch(
+    factor_indptr: Array,
+    factor_indices: Array,
+    factor_rows: Array,
+    diagonal_positions: Array,
+    input_positions: Array,
+    input_conjugate: Array,
+    column_offsets: Array,
+    column_positions: Array,
+    input_accum: Array,
+    /,
+    *,
+    size: int,
+    factor_nnz: int,
+    row_width: int,
+    column_width: int,
+    upper_width: int,
+    is_cholesky: bool,
+    diagonal_shift: float,
+    pivot_tolerance: float,
+    drop_tolerance: float,
+    maximum_fill_per_row: int | None,
+    allow_replacement: bool,
+    replacement_value: float,
+) -> tuple[Array, Array, Array, Array, Array, Array]:
+    """Differentiable JAX fallback for unpadded CSR elimination."""
+    accum_dtype = np.dtype(input_accum.dtype)
+    accum_real_dtype = np.dtype(jnp.finfo(accum_dtype).dtype)
+    zero_real = jnp.zeros((), dtype=accum_real_dtype)
+    one_real = jnp.ones((), dtype=accum_real_dtype)
+    one_accum = jnp.ones((), dtype=accum_dtype)
+    pivot_tol_real = jnp.asarray(pivot_tolerance, dtype=accum_real_dtype)
+    shift_accum = jnp.asarray(diagonal_shift, dtype=accum_dtype)
+    replacement_mag = jnp.asarray(
+        max(replacement_value, pivot_tolerance), dtype=accum_dtype
+    )
+    hermitian_eps = (
+        jnp.asarray(64.0, dtype=accum_real_dtype) * jnp.finfo(accum_real_dtype).eps
+    )
+    do_prune = drop_tolerance > 0.0 or maximum_fill_per_row is not None
+
+    def run_single(single: Array, /) -> tuple[Array, Array, Array, Array, Array, Array]:
+        safe_input = jnp.maximum(input_positions, 0)
+        gathered = single[safe_input]
+        gathered = jnp.where(input_conjugate, jnp.conj(gathered), gathered)
+        values = jnp.where(
+            input_positions >= 0,
+            gathered,
+            jnp.zeros((), dtype=accum_dtype),
+        )
+        values = values.at[diagonal_positions].add(shift_accum)
+        initial = (
+            values,
+            jnp.full((size,), -1, dtype=factor_indices.dtype),
+            jnp.asarray(int(SparseFactorizationStatus.SUCCESS), dtype=jnp.int32),
+            jnp.asarray(0, dtype=jnp.int32),
+            jnp.asarray(0, dtype=jnp.int32),
+            jnp.asarray(0, dtype=jnp.int32),
+            jnp.asarray(jnp.inf, dtype=accum_real_dtype),
+        )
+
+        def step(
+            pivot_index: Array,
+            carry: tuple[Array, Array, Array, Array, Array, Array, Array],
+        ) -> tuple[Array, Array, Array, Array, Array, Array, Array]:
+            current, marker, status, replaced, rejected, dropped, min_piv = carry
+            if do_prune:
+                current, row_dropped = _prune_row_raw(
+                    current,
+                    factor_indptr,
+                    diagonal_positions,
+                    pivot_index,
+                    row_width,
+                    drop_tolerance,
+                    maximum_fill_per_row,
+                )
+                dropped = dropped + row_dropped
+            pivot_position = diagonal_positions[pivot_index]
+            pivot = current[pivot_position]
+            finite = jnp.isfinite(pivot)
+            if is_cholesky:
+                real_pivot = jnp.real(pivot)
+                herm_round = hermitian_eps * jnp.maximum(one_real, jnp.abs(real_pivot))
+                imag_tol = jnp.maximum(pivot_tol_real, herm_round)
+                acceptable = (
+                    finite
+                    & (real_pivot > pivot_tol_real)
+                    & (jnp.abs(jnp.imag(pivot)) <= imag_tol)
+                )
+                failure_status = int(SparseFactorizationStatus.NONPOSITIVE_PIVOT)
+                replacement = replacement_mag
+            else:
+                abs_pivot = jnp.abs(pivot)
+                acceptable = finite & (abs_pivot > pivot_tol_real)
+                failure_status = int(SparseFactorizationStatus.ZERO_PIVOT)
+                safe_abs = jnp.where(abs_pivot > zero_real, abs_pivot, one_real)
+                phase = jnp.where(
+                    abs_pivot > zero_real,
+                    pivot / safe_abs.astype(accum_dtype),
+                    one_accum,
+                )
+                replacement = phase * replacement_mag
+            bad = ~acceptable
+            rejected = rejected + bad.astype(jnp.int32)
+            status = jnp.where(
+                ~finite,
+                int(SparseFactorizationStatus.NONFINITE),
+                jnp.where(
+                    (status == int(SparseFactorizationStatus.SUCCESS)) & bad,
+                    failure_status,
+                    status,
+                ),
+            ).astype(jnp.int32)
+            use_replacement = bad & allow_replacement
+            effective_pivot = jnp.where(
+                acceptable,
+                pivot,
+                jnp.where(use_replacement, replacement, one_accum),
+            )
+            replaced = replaced + use_replacement.astype(jnp.int32)
+            status = jnp.where(
+                use_replacement & (status == failure_status),
+                int(SparseFactorizationStatus.SUCCESS),
+                status,
+            ).astype(jnp.int32)
+            min_piv = jnp.minimum(min_piv, jnp.abs(effective_pivot))
+            if is_cholesky:
+                factor_pivot = jnp.sqrt(jnp.real(effective_pivot)).astype(accum_dtype)
+                current = current.at[pivot_position].set(factor_pivot)
+                denominator = factor_pivot
+            else:
+                current = current.at[pivot_position].set(effective_pivot)
+                denominator = effective_pivot
+            current, marker = _eliminate_pivot_raw(
+                current,
+                marker,
+                factor_indptr,
+                factor_indices,
+                factor_rows,
+                diagonal_positions,
+                column_offsets,
+                column_positions,
+                row_width,
+                column_width,
+                upper_width,
+                is_cholesky,
+                pivot_index,
+                denominator,
+            )
+            return current, marker, status, replaced, rejected, dropped, min_piv
+
+        values_out, _, status, replaced, rejected, dropped, min_piv = jax.lax.fori_loop(
+            0, size, step, initial
+        )
+        return values_out, status, min_piv, replaced, rejected, dropped
+
+    batch_shape = input_accum.shape[:-1]
+    batch_count = prod(batch_shape) if batch_shape else 1
+    flat = input_accum.reshape((batch_count, input_accum.shape[-1]))
+    vals, status, min_piv, replaced, rejected, dropped = jax.vmap(run_single)(flat)
+    return (
+        vals.reshape(batch_shape + (factor_nnz,)),
+        status.reshape(batch_shape),
+        min_piv.reshape(batch_shape),
+        replaced.reshape(batch_shape),
+        rejected.reshape(batch_shape),
+        dropped.reshape(batch_shape),
+    )
+
+
+def _csr_elimination_abstract(
+    _factor_indptr: ShapedArray,
+    _factor_indices: ShapedArray,
+    _factor_rows: ShapedArray,
+    _diagonal_positions: ShapedArray,
+    _input_positions: ShapedArray,
+    _input_conjugate: ShapedArray,
+    _column_offsets: ShapedArray,
+    _column_positions: ShapedArray,
+    input_accum: ShapedArray,
+    /,
+    *,
+    size: int,
+    factor_nnz: int,
+    row_width: int,
+    column_width: int,
+    upper_width: int,
+    is_cholesky: bool,
+    diagonal_shift: float,
+    pivot_tolerance: float,
+    drop_tolerance: float,
+    maximum_fill_per_row: int | None,
+    allow_replacement: bool,
+    replacement_value: float,
+) -> tuple[ShapedArray, ...]:
+    del (
+        size,
+        row_width,
+        column_width,
+        upper_width,
+        is_cholesky,
+        diagonal_shift,
+        pivot_tolerance,
+        drop_tolerance,
+        maximum_fill_per_row,
+        allow_replacement,
+        replacement_value,
+    )
+    batch = input_accum.shape[:-1]
+    dtype = input_accum.dtype
+    rdtype = np.dtype(jnp.finfo(dtype).dtype)
+    return (
+        ShapedArray(batch + (factor_nnz,), dtype),
+        ShapedArray(batch, jnp.int32),
+        ShapedArray(batch, rdtype),
+        ShapedArray(batch, jnp.int32),
+        ShapedArray(batch, jnp.int32),
+        ShapedArray(batch, jnp.int32),
+    )
+
+
+def _csr_elimination_cpu_body(
+    factor_indptr: Array,
+    factor_indices: Array,
+    factor_rows: Array,
+    diagonal_positions: Array,
+    input_positions: Array,
+    input_conjugate: Array,
+    column_offsets: Array,
+    column_positions: Array,
+    input_accum: Array,
+    /,
+    *,
+    size: int,
+    factor_nnz: int,
+    row_width: int,
+    column_width: int,
+    upper_width: int,
+    is_cholesky: bool,
+    diagonal_shift: float,
+    pivot_tolerance: float,
+    drop_tolerance: float,
+    maximum_fill_per_row: int | None,
+    allow_replacement: bool,
+    replacement_value: float,
+) -> tuple[Array, Array, Array, Array, Array, Array]:
+    if (
+        sparse_cpu_ffi_available()
+        and np.dtype(input_accum.dtype) in _NATIVE_SPARSE_DTYPES
+        and _eliminate_pivot is _ORIGINAL_ELIMINATE_PIVOT
+    ):
+        return ffi_sparse_csr_elim(
+            size=size,
+            factor_nnz=factor_nnz,
+            is_cholesky=is_cholesky,
+            factor_indptr=factor_indptr,
+            factor_indices=factor_indices,
+            factor_rows=factor_rows,
+            diagonal_positions=diagonal_positions,
+            input_positions=input_positions,
+            input_conjugate=input_conjugate,
+            column_offsets=column_offsets,
+            column_positions=column_positions,
+            input_values=input_accum,
+            diagonal_shift=diagonal_shift,
+            pivot_tolerance=pivot_tolerance,
+            drop_tolerance=drop_tolerance,
+            maximum_fill_per_row=maximum_fill_per_row,
+            allow_replacement=allow_replacement,
+            replacement_value=replacement_value,
+        )
+    return _csr_elimination_jax_batch(
+        factor_indptr,
+        factor_indices,
+        factor_rows,
+        diagonal_positions,
+        input_positions,
+        input_conjugate,
+        column_offsets,
+        column_positions,
+        input_accum,
+        size=size,
+        factor_nnz=factor_nnz,
+        row_width=row_width,
+        column_width=column_width,
+        upper_width=upper_width,
+        is_cholesky=is_cholesky,
+        diagonal_shift=diagonal_shift,
+        pivot_tolerance=pivot_tolerance,
+        drop_tolerance=drop_tolerance,
+        maximum_fill_per_row=maximum_fill_per_row,
+        allow_replacement=allow_replacement,
+        replacement_value=replacement_value,
+    )
+
+
+def _csr_elimination_cuda_body(
+    factor_indptr: Array,
+    factor_indices: Array,
+    factor_rows: Array,
+    diagonal_positions: Array,
+    input_positions: Array,
+    input_conjugate: Array,
+    column_offsets: Array,
+    column_positions: Array,
+    input_accum: Array,
+    /,
+    *,
+    size: int,
+    factor_nnz: int,
+    row_width: int,
+    column_width: int,
+    upper_width: int,
+    is_cholesky: bool,
+    diagonal_shift: float,
+    pivot_tolerance: float,
+    drop_tolerance: float,
+    maximum_fill_per_row: int | None,
+    allow_replacement: bool,
+    replacement_value: float,
+) -> tuple[Array, Array, Array, Array, Array, Array]:
+    batch_count = input_accum.shape[0]
+    max_i32 = int(np.iinfo(np.int32).max)
+    if (
+        _cusparse_precond_available()
+        and np.dtype(input_accum.dtype) in _NATIVE_SPARSE_DTYPES
+        and _eliminate_pivot is _ORIGINAL_ELIMINATE_PIVOT
+        and size > 0
+        and factor_indptr.dtype == jnp.dtype(jnp.int32)
+        and factor_indices.dtype == jnp.dtype(jnp.int32)
+        and size * batch_count <= max_i32
+        and factor_nnz * batch_count <= max_i32
+        and diagonal_shift == 0.0
+        and pivot_tolerance == 0.0
+        and drop_tolerance == 0.0
+        and maximum_fill_per_row is None
+        and not allow_replacement
+        and factor_nnz == input_accum.shape[1]
+    ):
+        from .._cuda_native import cuda_partition_key
+        from .backends import _cusparse_precond_ffi as cusparse_ffi
+
+        safe_input = jnp.maximum(input_positions, 0)
+        gathered = input_accum[:, safe_input]
+        gathered = jnp.where(input_conjugate[None, :], jnp.conj(gathered), gathered)
+        csr_values = jnp.where(
+            input_positions[None, :] >= 0,
+            gathered,
+            jnp.zeros((), dtype=input_accum.dtype),
+        )
+        mode: cusparse_ffi.CusparsePrecondMode = "ic0" if is_cholesky else "ilu0"
+        val_in = csr_values[0] if batch_count == 1 else csr_values
+        token = cusparse_ffi.analyze(
+            val_in,
+            factor_indptr,
+            factor_indices,
+            partition=cuda_partition_key(f"cusparse_precond_{mode}"),
+            capacity=64,
+            mode=mode,
+            triangle="lower",
+            unit_diagonal=False,
+        )
+        factored = cusparse_ffi.factorize(token, val_in, pivot_tolerance=0.0)
+        factor_vals = (
+            factored.factor_values[None, :]
+            if batch_count == 1
+            else factored.factor_values
+        )
+        real_dtype = np.dtype(jnp.finfo(input_accum.dtype).dtype)
+        diag_vals = factor_vals[:, diagonal_positions]
+        if is_cholesky:
+            min_piv = jnp.min(jnp.real(diag_vals).astype(real_dtype), axis=1)
+        else:
+            min_piv = jnp.min(jnp.abs(diag_vals).astype(real_dtype), axis=1)
+        status_vec = jnp.broadcast_to(factored.status.reshape(-1)[:1], (batch_count,))
+        zero_counts = jnp.zeros((batch_count,), dtype=jnp.int32)
+        rejected = jnp.where(
+            status_vec == jnp.int32(int(SparseFactorizationStatus.SUCCESS)),
+            zero_counts,
+            jnp.ones((batch_count,), dtype=jnp.int32),
+        )
+        return factor_vals, status_vec, min_piv, zero_counts, rejected, zero_counts
+    return _csr_elimination_jax_batch(
+        factor_indptr,
+        factor_indices,
+        factor_rows,
+        diagonal_positions,
+        input_positions,
+        input_conjugate,
+        column_offsets,
+        column_positions,
+        input_accum,
+        size=size,
+        factor_nnz=factor_nnz,
+        row_width=row_width,
+        column_width=column_width,
+        upper_width=upper_width,
+        is_cholesky=is_cholesky,
+        diagonal_shift=diagonal_shift,
+        pivot_tolerance=pivot_tolerance,
+        drop_tolerance=drop_tolerance,
+        maximum_fill_per_row=maximum_fill_per_row,
+        allow_replacement=allow_replacement,
+        replacement_value=replacement_value,
+    )
+
+
+_csr_elimination_p = jex_core.Primitive("phydrax_sparse_csr_elimination")
+_csr_elimination_p.multiple_results = True
+_csr_elimination_p.def_impl(partial(dispatch.apply_primitive, _csr_elimination_p))
+_csr_elimination_p.def_abstract_eval(_csr_elimination_abstract)
+mlir.register_lowering(
+    _csr_elimination_p,
+    mlir.lower_fun(_csr_elimination_jax_batch, multiple_results=True),
+)
+mlir.register_lowering(
+    _csr_elimination_p,
+    mlir.lower_fun(_csr_elimination_cpu_body, multiple_results=True),
+    platform="cpu",
+)
+mlir.register_lowering(
+    _csr_elimination_p,
+    mlir.lower_fun(_csr_elimination_cuda_body, multiple_results=True),
+    platform="cuda",
+)
+
+
+def _csr_elimination_jvp(
+    primals: tuple[Array, ...],
+    tangents: tuple[Array | ad.Zero, ...],
+    **params: Any,
+) -> tuple[tuple[Array, ...], tuple[Array | ad.Zero, ...]]:
+    *static_args, input_accum = primals
+    input_tangent = tangents[-1]
+    if isinstance(input_tangent, ad.Zero):
+        out = tuple(_csr_elimination_p.bind(*primals, **params))
+        return out, tuple(ad.Zero(jax.typeof(o).to_tangent_aval()) for o in out)
+    primals_out, tangents_out = jax.jvp(
+        lambda x: _csr_elimination_jax_batch(*static_args, x, **params),
+        (input_accum,),
+        (input_tangent,),
+    )
+    normalized_tangents = tuple(
+        ad.Zero(jax.typeof(p).to_tangent_aval())
+        if isinstance(t, ad.Zero) or t.dtype == jax.dtypes.float0
+        else t
+        for p, t in zip(primals_out, tangents_out, strict=True)
+    )
+    return tuple(primals_out), normalized_tangents
+
+
+def _csr_elimination_batch(
+    operands: tuple[Array, ...],
+    axes: tuple[int | None, ...],
+    **params: Any,
+) -> tuple[tuple[Array, ...], tuple[int | None, ...]]:
+    if all(axis is None for axis in axes):
+        return tuple(_csr_elimination_p.bind(*operands, **params)), (None,) * 6
+    batch_size = next(
+        operand.shape[axis]
+        for operand, axis in zip(operands, axes, strict=True)
+        if axis is not None
+    )
+    static_args: list[Array] = []
+    for operand, axis in zip(operands[:-1], axes[:-1], strict=True):
+        if axis is None:
+            static_args.append(operand)
+        else:
+            static_args.append(jnp.moveaxis(operand, axis, 0)[0])
+    in_arr = operands[-1]
+    in_axis = axes[-1]
+    if in_axis is None:
+        batched_in = jnp.broadcast_to(in_arr[None], (batch_size, *in_arr.shape))
+    else:
+        batched_in = jnp.moveaxis(in_arr, in_axis, 0)
+    out = tuple(_csr_elimination_p.bind(*static_args, batched_in, **params))
+    return out, (0,) * 6
+
+
+ad.primitive_jvps[_csr_elimination_p] = _csr_elimination_jvp
+batching.primitive_batchers[_csr_elimination_p] = _csr_elimination_batch
+
+
 def refresh_sparse_factorization_values(
     plan: SparseFactorizationPlan,
     values: ArrayLike,
@@ -2089,18 +2815,79 @@ def refresh_sparse_factorization_values(
     constants = _elimination_constants(plan)
     batch_count = prod(plan.batch_shape) if plan.batch_shape else 1
     flattened_input = numeric_values.reshape((batch_count, plan.input_nnz))
-    (
-        values_out,
-        status,
-        minimum_pivot,
-        replaced,
-        rejected,
-        dropped,
-        factor_nonzeros,
-        finite,
-    ) = jax.vmap(
-        lambda single: _factor_elimination_single(single, plan, schedule, constants)
-    )(flattened_input)
+    if (
+        _eliminate_pivot is _ORIGINAL_ELIMINATE_PIVOT
+        and constants.accum_dtype in _NATIVE_SPARSE_DTYPES
+        and (
+            (sparse_cpu_ffi_available() and _is_cpu_target(numeric_values))
+            or (
+                _is_cuda_target(numeric_values)
+                and _cusparse_precond_available()
+                and plan.policy.fill_level == 0
+                and plan.policy.drop_tolerance == 0.0
+                and plan.policy.maximum_fill_per_row is None
+                and not plan.policy.allow_pivot_replacement
+                and plan.policy.pivot_tolerance == 0.0
+                and plan.policy.diagonal_shift == 0.0
+            )
+        )
+    ):
+        vals_acc, status_raw, min_piv_raw, replaced, rejected_raw, dropped = (
+            _csr_elimination_p.bind(
+                schedule.factor_indptr,
+                schedule.factor_indices,
+                schedule.factor_rows,
+                plan.diagonal_positions,
+                schedule.input_positions,
+                schedule.input_conjugate,
+                schedule.column_offsets,
+                schedule.column_positions,
+                flattened_input.astype(constants.accum_dtype),
+                size=plan.shape[0],
+                factor_nnz=plan.factor_size,
+                row_width=schedule.row_width,
+                column_width=schedule.column_width,
+                upper_width=schedule.upper_width,
+                is_cholesky=plan.kind == "cholesky",
+                diagonal_shift=plan.policy.diagonal_shift,
+                pivot_tolerance=plan.policy.pivot_tolerance,
+                drop_tolerance=plan.policy.drop_tolerance,
+                maximum_fill_per_row=plan.policy.maximum_fill_per_row,
+                allow_replacement=plan.policy.allow_pivot_replacement,
+                replacement_value=plan.policy.replacement_value,
+            )
+        )
+        (
+            values_out,
+            status,
+            minimum_pivot,
+            rejected,
+            factor_nonzeros,
+            finite,
+        ) = jax.vmap(
+            lambda v, s, mp, rej: _finalize_elimination_factor(
+                v,
+                s,
+                mp,
+                rej,
+                plan,
+                constants.storage_dtype,
+                constants.accum_dtype,
+            )
+        )(vals_acc, status_raw, min_piv_raw, rejected_raw)
+    else:
+        (
+            values_out,
+            status,
+            minimum_pivot,
+            replaced,
+            rejected,
+            dropped,
+            factor_nonzeros,
+            finite,
+        ) = jax.vmap(
+            lambda single: _factor_elimination_single(single, plan, schedule, constants)
+        )(flattened_input)
     return _prepared(
         plan,
         values_out.reshape(plan.batch_shape + (plan.factor_size,)),
@@ -2329,9 +3116,36 @@ def admit_sparse_factorization_values(
         policy.replacement_value,
     )
     held = jax.lax.stop_gradient(numeric_values)
-    status, minimum_pivot, replaced, rejected, finite = jax.pure_callback(
-        callback, callback.result_shapes(held), held, vmap_method="broadcast_all"
-    )
+    analysis = plan.supernodal
+    if _use_supernodal_cpu_ffi(
+        held.dtype, _ORIGINAL_SUPERNODAL_FACTOR, _supernodal.factor_values, held
+    ):
+        status, minimum_pivot, replaced, rejected, finite = ffi_supernodal_admit(
+            size=analysis.size,
+            factor_size=analysis.factor_size,
+            front_entries=analysis.front_entries,
+            stack_entries=analysis.stack_entries,
+            supernode_columns=analysis.supernode_columns,
+            row_offsets=analysis.row_offsets,
+            value_offsets=analysis.value_offsets,
+            update_offsets=analysis.update_offsets,
+            relative=analysis.relative,
+            contiguous_update=analysis.contiguous_update,
+            child_counts=analysis.child_counts,
+            input_sources=analysis.input_sources,
+            input_targets=analysis.input_targets,
+            input_conjugate=analysis.input_conjugate,
+            diagonal_targets=analysis.diagonal_targets,
+            values=held,
+            diagonal_shift=policy.diagonal_shift,
+            pivot_tolerance=policy.pivot_tolerance,
+            allow_replacement=policy.allow_pivot_replacement,
+            replacement_value=policy.replacement_value,
+        )
+    else:
+        status, minimum_pivot, replaced, rejected, finite = jax.pure_callback(
+            callback, callback.result_shapes(held), held, vmap_method="broadcast_all"
+        )
     return SparseFactorizationAdmission(status, minimum_pivot, replaced, rejected, finite)
 
 
@@ -2369,13 +3183,22 @@ class _SupernodalPanelCallback:
         return result
 
 
-def _panel_abstract(*operands: ShapedArray, analysis: SupernodalAnalysis) -> ShapedArray:
+def _panel_abstract(
+    *operands: ShapedArray, analysis: SupernodalAnalysis, native_ffi: bool = False
+) -> ShapedArray:
+    del native_ffi
     batch = np.broadcast_shapes(*(operand.shape[:-1] for operand in operands))
     dtype = jnp.result_type(operands[0].dtype, operands[-1].dtype)
     return ShapedArray(batch + (analysis.factor_size,), dtype)
 
 
-def _panel_host(*operands: Array, analysis: SupernodalAnalysis, product: bool) -> Array:
+def _panel_host(
+    *operands: Array,
+    analysis: SupernodalAnalysis,
+    product: bool,
+    native_ffi: bool = False,
+) -> Array:
+    del native_ffi
     result = _panel_abstract(*map(jax.typeof, operands), analysis=analysis)
     return jax.pure_callback(
         _SupernodalPanelCallback(analysis, product),
@@ -2391,6 +3214,7 @@ def _panel_batch(
     axes: tuple[int | None, ...],
     *,
     analysis: SupernodalAnalysis,
+    native_ffi: bool,
 ) -> tuple[Array, int]:
     """Lead with the mapped axis; unmapped operands broadcast against it."""
     rank = max(operand.ndim - (axis is not None) for operand, axis in zip(operands, axes))
@@ -2399,15 +3223,16 @@ def _panel_batch(
         leading = operand[None] if axis is None else jnp.moveaxis(operand, axis, 0)
         padding = (1,) * (rank + 1 - leading.ndim)
         aligned.append(leading.reshape(leading.shape[:1] + padding + leading.shape[1:]))
-    return primitive.bind(*aligned, analysis=analysis), 0
+    return primitive.bind(*aligned, analysis=analysis, native_ffi=native_ffi), 0
 
 
 def _refuse_panel_transpose(
     cotangent: Array | ad.Zero,
     *operands: Array | ad.UndefinedPrimal,
     analysis: SupernodalAnalysis,
+    native_ffi: bool,
 ) -> tuple[ad.Zero | None, ...]:
-    del analysis
+    del analysis, native_ffi
     if not isinstance(cotangent, ad.Zero):
         raise SparseFactorDerivativeError(
             "Reverse-mode differentiation of supernodal factor panels or the "
@@ -2422,6 +3247,67 @@ def _refuse_panel_transpose(
     )
 
 
+def _panel_product_cpu(
+    left: Array, right: Array, /, *, analysis: SupernodalAnalysis, native_ffi: bool
+) -> Array:
+    dtype = jnp.result_type(left.dtype, right.dtype)
+    if (
+        native_ffi
+        and np.dtype(dtype) in _NATIVE_SPARSE_DTYPES
+        and sparse_cpu_ffi_available()
+    ):
+        return ffi_supernodal_product(
+            size=analysis.size,
+            factor_size=analysis.factor_size,
+            front_entries=analysis.front_entries,
+            stack_entries=analysis.stack_entries,
+            supernode_columns=analysis.supernode_columns,
+            row_offsets=analysis.row_offsets,
+            value_offsets=analysis.value_offsets,
+            update_offsets=analysis.update_offsets,
+            relative=analysis.relative,
+            contiguous_update=analysis.contiguous_update,
+            child_counts=analysis.child_counts,
+            left=left,
+            right=right,
+        )
+    return _panel_host(left, right, analysis=analysis, product=True)
+
+
+def _panel_tangent_cpu(
+    panels: Array,
+    kinds: Array,
+    seed: Array,
+    /,
+    *,
+    analysis: SupernodalAnalysis,
+    native_ffi: bool,
+) -> Array:
+    dtype = jnp.result_type(panels.dtype, seed.dtype)
+    if (
+        native_ffi
+        and np.dtype(dtype) in _NATIVE_SPARSE_DTYPES
+        and sparse_cpu_ffi_available()
+    ):
+        return ffi_supernodal_tangent(
+            size=analysis.size,
+            factor_size=analysis.factor_size,
+            front_entries=analysis.front_entries,
+            stack_entries=analysis.stack_entries,
+            supernode_columns=analysis.supernode_columns,
+            row_offsets=analysis.row_offsets,
+            value_offsets=analysis.value_offsets,
+            update_offsets=analysis.update_offsets,
+            relative=analysis.relative,
+            contiguous_update=analysis.contiguous_update,
+            child_counts=analysis.child_counts,
+            panels=panels,
+            pivot_kinds=kinds,
+            seed=seed,
+        )
+    return _panel_host(panels, kinds, seed, analysis=analysis, product=False)
+
+
 # ``tril(X Yᴴ + Y Xᴴ)`` of two panel-stored lower factors (bilinear).
 _panel_product_p = jex_core.Primitive("phydrax_supernodal_panel_product")
 _panel_product_p.def_impl(partial(dispatch.apply_primitive, _panel_product_p))
@@ -2429,6 +3315,11 @@ _panel_product_p.def_abstract_eval(_panel_abstract)
 mlir.register_lowering(
     _panel_product_p,
     mlir.lower_fun(partial(_panel_host, product=True), multiple_results=False),
+)
+mlir.register_lowering(
+    _panel_product_p,
+    mlir.lower_fun(_panel_product_cpu, multiple_results=False),
+    platform="cpu",
 )
 
 # Panel tangent ``dL`` solving ``tril(dL Lᴴ + L dLᴴ) = seed`` with stored panels
@@ -2440,6 +3331,11 @@ mlir.register_lowering(
     _panel_tangent_p,
     mlir.lower_fun(partial(_panel_host, product=False), multiple_results=False),
 )
+mlir.register_lowering(
+    _panel_tangent_p,
+    mlir.lower_fun(_panel_tangent_cpu, multiple_results=False),
+    platform="cpu",
+)
 
 
 def _panel_product_jvp(
@@ -2447,14 +3343,23 @@ def _panel_product_jvp(
     tangents: tuple[Array | ad.Zero, Array | ad.Zero],
     *,
     analysis: SupernodalAnalysis,
+    native_ffi: bool,
 ) -> tuple[Array, Array | ad.Zero]:
     (left, right), (left_tangent, right_tangent) = primals, tangents
-    result = _panel_product_p.bind(left, right, analysis=analysis)
+    result = _panel_product_p.bind(left, right, analysis=analysis, native_ffi=native_ffi)
     terms = []
     if not isinstance(left_tangent, ad.Zero):
-        terms.append(_panel_product_p.bind(left_tangent, right, analysis=analysis))
+        terms.append(
+            _panel_product_p.bind(
+                left_tangent, right, analysis=analysis, native_ffi=native_ffi
+            )
+        )
     if not isinstance(right_tangent, ad.Zero):
-        terms.append(_panel_product_p.bind(left, right_tangent, analysis=analysis))
+        terms.append(
+            _panel_product_p.bind(
+                left, right_tangent, analysis=analysis, native_ffi=native_ffi
+            )
+        )
     if not terms:
         return result, ad.Zero(jax.typeof(result))
     return result, terms[0] if len(terms) == 1 else terms[0] + terms[1]
@@ -2465,6 +3370,7 @@ def _panel_tangent_jvp(
     tangents: tuple[Array | ad.Zero, Array | ad.Zero, Array | ad.Zero],
     *,
     analysis: SupernodalAnalysis,
+    native_ffi: bool,
 ) -> tuple[Array, Array | ad.Zero]:
     """Differentiate ``tril(X Lᴴ + L Xᴴ) = seed`` implicitly in ``L`` and seed.
 
@@ -2472,14 +3378,24 @@ def _panel_tangent_jvp(
     every order reuses the stored panels and this primitive.
     """
     (panels, kinds, seed), (panel_tangent, _, seed_tangent) = primals, tangents
-    result = _panel_tangent_p.bind(panels, kinds, seed, analysis=analysis)
+    result = _panel_tangent_p.bind(
+        panels, kinds, seed, analysis=analysis, native_ffi=native_ffi
+    )
     right = seed_tangent
     if not isinstance(panel_tangent, ad.Zero):
-        coupling = _panel_product_p.bind(panel_tangent, result, analysis=analysis)
+        prod_ffi = (
+            _supernodal.symmetric_product is _ORIGINAL_SUPERNODAL_PRODUCT
+            and sparse_cpu_ffi_available()
+        )
+        coupling = _panel_product_p.bind(
+            panel_tangent, result, analysis=analysis, native_ffi=prod_ffi
+        )
         right = -coupling if isinstance(right, ad.Zero) else right - coupling
     if isinstance(right, ad.Zero):
         return result, ad.Zero(jax.typeof(result))
-    return result, _panel_tangent_p.bind(panels, kinds, right, analysis=analysis)
+    return result, _panel_tangent_p.bind(
+        panels, kinds, right, analysis=analysis, native_ffi=native_ffi
+    )
 
 
 ad.primitive_jvps[_panel_product_p] = _panel_product_jvp
@@ -2503,6 +3419,32 @@ def _panel_seed(analysis: SupernodalAnalysis, direction: Array, /) -> Array:
 def _supernodal_refresh(
     callback: _SupernodalFactorCallback, values: Array, /
 ) -> tuple[Array, ...]:
+    if _use_supernodal_cpu_ffi(
+        values.dtype, _ORIGINAL_SUPERNODAL_FACTOR, _supernodal.factor_values, values
+    ):
+        analysis = callback.analysis
+        return ffi_supernodal_factor(
+            size=analysis.size,
+            factor_size=analysis.factor_size,
+            front_entries=analysis.front_entries,
+            stack_entries=analysis.stack_entries,
+            supernode_columns=analysis.supernode_columns,
+            row_offsets=analysis.row_offsets,
+            value_offsets=analysis.value_offsets,
+            update_offsets=analysis.update_offsets,
+            relative=analysis.relative,
+            contiguous_update=analysis.contiguous_update,
+            child_counts=analysis.child_counts,
+            input_sources=analysis.input_sources,
+            input_targets=analysis.input_targets,
+            input_conjugate=analysis.input_conjugate,
+            diagonal_targets=analysis.diagonal_targets,
+            values=values,
+            diagonal_shift=callback.diagonal_shift,
+            pivot_tolerance=callback.pivot_tolerance,
+            allow_replacement=callback.allow_replacement,
+            replacement_value=callback.replacement_value,
+        )
     return jax.pure_callback(
         callback, callback.result_shapes(values), values, vmap_method="broadcast_all"
     )
@@ -2527,8 +3469,16 @@ def _supernodal_refresh_jvp(
     primal = _supernodal_refresh(callback, values)
     panels, _, minimum_pivot, *_, position, kinds = primal
     analysis = callback.analysis
+    tangent_ffi = (
+        _supernodal.tangent_values is _ORIGINAL_SUPERNODAL_TANGENT
+        and sparse_cpu_ffi_available()
+    )
     panel_tangent = _panel_tangent_p.bind(
-        panels, kinds, _panel_seed(analysis, direction), analysis=analysis
+        panels,
+        kinds,
+        _panel_seed(analysis, direction),
+        analysis=analysis,
+        native_ffi=tangent_ffi,
     )
     safe = jnp.maximum(position, 0)[..., None]
     pivot = jnp.take_along_axis(panels, safe, axis=-1)[..., 0]

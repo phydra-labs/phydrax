@@ -31,6 +31,7 @@ from typing import final, Literal, NamedTuple, TypeAlias
 import equinox as eqx
 import numpy as np
 
+from ..._compute import _secondary as _native_secondary
 from ..._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from ..._strict import StrictModule
 from ..._trainable import NonTrainableState
@@ -134,6 +135,26 @@ class _Block(NamedTuple):
 
 def _tokens(text: str, /) -> list[tuple[str, bool]]:
     """Return ``(token, quoted)`` pairs; ``quoted`` values are never keywords."""
+    if text.isascii() and _native_secondary.secondary_compute_available():
+        starts, ends, quoted, err = _native_secondary.cif_tokenize(text.encode("ascii"))
+        if err == 1:
+            raise _refuse(AdapterStatus.MALFORMED_SOURCE, "Unterminated CIF text field.")
+        if err == 2:
+            raise _refuse(
+                AdapterStatus.MALFORMED_SOURCE, "Unterminated quoted CIF value."
+            )
+        native_tokens: list[tuple[str, bool]] = []
+        for start, end, flag in zip(
+            starts.tolist(), ends.tolist(), quoted.tolist(), strict=True
+        ):
+            raw = text[start:end]
+            if flag == 2:
+                native_tokens.append(
+                    (raw.replace("\r\n", "\n").replace("\r", "\n").strip("\n"), True)
+                )
+            else:
+                native_tokens.append((raw, bool(flag)))
+        return native_tokens
     tokens: list[tuple[str, bool]] = []
     lines = text.splitlines()
     index = 0
@@ -971,6 +992,30 @@ def _expand(
         [[float(value) for value in translation] for _, translation in operations],
         dtype=np.float64,
     )
+    if (
+        coordinates.shape[0] > 0
+        and rotations.shape[0] > 0
+        and _native_secondary.secondary_compute_available()
+    ):
+        native_exp = _native_secondary.cif_expand(
+            coordinates,
+            rotations,
+            translations,
+            vectors,
+            tolerance=tolerance,
+        )
+        if native_exp.error_site >= 0:
+            raise _refuse(
+                AdapterStatus.INCONSISTENT_SOURCE,
+                f"Site {labels[native_exp.error_site]} overlaps another site within {tolerance} Å "
+                "(unresolved disorder or duplicated sites).",
+            )
+        return (
+            native_exp.expanded_frac,
+            native_exp.site_indices,
+            native_exp.op_indices,
+            tuple(int(m) for m in native_exp.multiplicities),
+        )
     shifts = np.asarray(
         [(i, j, k) for i in (-1, 0, 1) for j in (-1, 0, 1) for k in (-1, 0, 1)],
         dtype=np.float64,

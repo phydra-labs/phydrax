@@ -9,8 +9,10 @@ from typing import Any, Literal, TypeAlias
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jax import Array
 
+from ..._compute import _ml as _native_ml
 from ..._differentiation import (
     DerivativeRoute,
     DerivativeSurface,
@@ -484,11 +486,33 @@ class AgglomerativeClustering(AbstractRecipe):
         case_count = 1
         for size in batch.case_shape:
             case_count *= size
-        centers, mass, labels, final_count = jax.vmap(
-            lambda values, weights: _agglomerate_one(
-                values, weights, self.cluster_count, self.linkage
+        x_cases = x.reshape((case_count, n, p))
+        w_cases = w.reshape((case_count, n))
+        if (
+            case_count > 0
+            and n > 0
+            and p > 0
+            and _native_ml.ml_compute_available()
+            and _native_ml.is_concrete_cpu(x_cases, w_cases)
+        ):
+            native_out = _native_ml.agglomerative(
+                np.asarray(x_cases),
+                np.asarray(w_cases, dtype=np.float64),
+                cluster_count=self.cluster_count,
+                linkage=self.linkage,
+                weight_is_f32=w.dtype == jnp.float32,
             )
-        )(x.reshape((case_count, n, p)), w.reshape((case_count, n)))
+            center_dtype = jnp.result_type(x, w)
+            centers = jnp.asarray(native_out.centers, dtype=center_dtype)
+            mass = jnp.asarray(native_out.mass, dtype=w.dtype)
+            labels = jnp.asarray(native_out.labels, dtype=jnp.int32)
+            final_count = jnp.asarray(native_out.final_count, dtype=jnp.int32)
+        else:
+            centers, mass, labels, final_count = jax.vmap(
+                lambda values, weights: _agglomerate_one(
+                    values, weights, self.cluster_count, self.linkage
+                )
+            )(x_cases, w_cases)
         centers = centers.reshape(batch.case_shape + (self.cluster_count, p))
         mass = mass.reshape(batch.case_shape + (self.cluster_count,))
         labels = labels.reshape(batch.case_shape + (n,))

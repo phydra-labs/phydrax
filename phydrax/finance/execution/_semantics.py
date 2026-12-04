@@ -16,7 +16,11 @@ import jax.numpy as jnp
 from jax import Array
 from jax.typing import ArrayLike
 
-from ..._strict import StrictModule
+from ..._strict import (
+    reconstruct_strict,
+    register_strict_reconstruction,
+    StrictModule,
+)
 from ...typing import checked
 from ..core import Currency, InstrumentReference
 
@@ -521,6 +525,9 @@ class ExecutionLedger(StrictModule):
         self.quantity_tolerance = tolerance
 
 
+register_strict_reconstruction(ExecutionLedger)
+
+
 class ExecutionAccounting(StrictModule):
     """Independent marked wealth and PnL decomposition for one ledger."""
 
@@ -561,7 +568,7 @@ def _replace_tuple(
 
 
 def _ledger_from_parts(
-    ledger: ExecutionLedger,
+    initial_inventory: ExecutionInventory,
     *,
     inventory: ExecutionInventory,
     orders: tuple[ExecutionOrder, ...],
@@ -570,19 +577,217 @@ def _ledger_from_parts(
     fills: tuple[ExecutionFill, ...],
     fill_statuses: tuple[FillStatus, ...],
     events: tuple[ExecutionEvent, ...],
+    event_order: ExecutionEventOrder,
+    quantity_tolerance: float,
 ) -> ExecutionLedger:
-    rebuilt = ExecutionLedger(
-        ledger.initial_inventory,
-        quantity_tolerance=ledger.quantity_tolerance,
+    return reconstruct_strict(
+        ExecutionLedger,
+        {
+            "initial_inventory": initial_inventory,
+            "inventory": inventory,
+            "orders": orders,
+            "order_statuses": order_statuses,
+            "remaining_quantities": remaining_quantities,
+            "fills": fills,
+            "fill_statuses": fill_statuses,
+            "events": events,
+            "event_order": event_order,
+            "quantity_tolerance": quantity_tolerance,
+        },
     )
-    object.__setattr__(rebuilt, "inventory", inventory)
-    object.__setattr__(rebuilt, "orders", orders)
-    object.__setattr__(rebuilt, "order_statuses", order_statuses)
-    object.__setattr__(rebuilt, "remaining_quantities", remaining_quantities)
-    object.__setattr__(rebuilt, "fills", fills)
-    object.__setattr__(rebuilt, "fill_statuses", fill_statuses)
-    object.__setattr__(rebuilt, "events", events)
-    return rebuilt
+
+
+def _validate_fill_against_order(
+    order: ExecutionOrder,
+    status: OrderStatus,
+    fill: ExecutionFill,
+    available: Array,
+    quantity_tolerance: float,
+    /,
+) -> tuple[Array, OrderStatus]:
+    if status not in (OrderStatus.ACTIVE, OrderStatus.PARTIALLY_FILLED):
+        raise ValueError("A fill requires an active or partially filled order.")
+    if fill.executed_ns < order.submitted_ns:
+        raise ValueError("A fill cannot precede order submission.")
+    if order.expires_ns is not None and fill.executed_ns > order.expires_ns:
+        raise ValueError("A fill cannot follow order expiry.")
+    if order.kind == OrderKind.LIMIT:
+        limit_price = order.limit_price
+        if limit_price is None:
+            raise ValueError("Limit order has no limit price.")
+        if order.side == Side.BUY and bool(fill.price > limit_price + quantity_tolerance):
+            raise ValueError("Buy fill price exceeds the order limit price.")
+        if order.side == Side.SELL and bool(
+            fill.price < limit_price - quantity_tolerance
+        ):
+            raise ValueError("Sell fill price is below the order limit price.")
+    if bool(fill.quantity > available + quantity_tolerance):
+        raise ValueError("Fill quantity exceeds the remaining order quantity.")
+    residual = jnp.maximum(available - fill.quantity, 0.0)
+    next_status = (
+        OrderStatus.FILLED
+        if bool(residual <= quantity_tolerance)
+        else OrderStatus.PARTIALLY_FILLED
+    )
+    return residual, next_status
+
+
+class _LedgerReplayAccumulator:
+    """Linear-time dict-indexed event replay builder allocating final arrays once."""
+
+    def __init__(
+        self,
+        initial_inventory: ExecutionInventory,
+        /,
+        *,
+        event_order: ExecutionEventOrder,
+        quantity_tolerance: float,
+    ) -> None:
+        self._initial_inventory = initial_inventory
+        self._event_order = event_order
+        self._quantity_tolerance = quantity_tolerance
+        self._instrument_id = initial_inventory.instrument.instrument_id
+        self._cash = initial_inventory.cash
+        self._quantity = initial_inventory.quantity
+        self._fees = initial_inventory.fees
+        self._has_fills = False
+        self._orders: list[ExecutionOrder] = []
+        self._order_indices: dict[str, int] = {}
+        self._order_statuses: list[OrderStatus] = []
+        self._remaining_dtype = initial_inventory.quantity.dtype
+        self._remaining_values: list[Array] = []
+        self._fills: list[ExecutionFill] = []
+        self._fill_ids: set[str] = set()
+        self._fill_statuses: list[FillStatus] = []
+        self._events: list[ExecutionEvent] = []
+        self._event_ids: set[str] = set()
+        self._last_ordering_key: tuple[int, int] | None = None
+
+    def _apply_submit(self, event: ExecutionEvent, /) -> None:
+        order = event.order
+        if order is None:
+            raise ValueError("SUBMIT event has no order payload.")
+        if order.order_id in self._order_indices:
+            raise ValueError(f"Duplicate order_id {order.order_id!r}.")
+        if order.instrument.instrument_id != self._instrument_id:
+            raise ValueError("Order instrument does not match the ledger inventory.")
+        self._order_indices[order.order_id] = len(self._orders)
+        self._orders.append(order)
+        self._order_statuses.append(OrderStatus.ACTIVE)
+        next_dtype = jnp.result_type(self._remaining_dtype, order.quantity.dtype)
+        if next_dtype != self._remaining_dtype:
+            self._remaining_values = [
+                value.astype(next_dtype) for value in self._remaining_values
+            ]
+            self._remaining_dtype = next_dtype
+        quantity = (
+            order.quantity
+            if order.quantity.dtype == next_dtype
+            else order.quantity.astype(next_dtype)
+        )
+        self._remaining_values.append(quantity)
+
+    def _apply_fill(self, event: ExecutionEvent, /) -> None:
+        fill = event.fill
+        if fill is None:
+            raise ValueError("FILL event has no fill payload.")
+        if fill.fill_id in self._fill_ids:
+            raise ValueError(f"Duplicate fill_id {fill.fill_id!r}.")
+        index = self._order_indices.get(fill.order_id)
+        if index is None:
+            raise ValueError(f"Unknown order_id {fill.order_id!r}.")
+        order = self._orders[index]
+        residual, next_status = _validate_fill_against_order(
+            order,
+            self._order_statuses[index],
+            fill,
+            self._remaining_values[index],
+            self._quantity_tolerance,
+        )
+        self._remaining_values[index] = (
+            residual
+            if residual.dtype == self._remaining_dtype
+            else residual.astype(self._remaining_dtype)
+        )
+        self._order_statuses[index] = next_status
+        signed_quantity = int(order.side) * fill.quantity
+        self._cash = self._cash - signed_quantity * fill.price - fill.fee
+        self._quantity = self._quantity + signed_quantity
+        self._fees = self._fees + fill.fee
+        self._has_fills = True
+        self._fill_ids.add(fill.fill_id)
+        self._fills.append(fill)
+        self._fill_statuses.append(
+            FillStatus.COMPLETE
+            if next_status == OrderStatus.FILLED
+            else FillStatus.PARTIAL
+        )
+
+    def _apply_cancel(self, event: ExecutionEvent, /) -> None:
+        order_id = event.order_id
+        if order_id is None:
+            raise ValueError("CANCEL event has no order identity.")
+        index = self._order_indices.get(order_id)
+        if index is None:
+            raise ValueError(f"Unknown order_id {order_id!r}.")
+        if self._order_statuses[index] not in (
+            OrderStatus.ACTIVE,
+            OrderStatus.PARTIALLY_FILLED,
+        ):
+            raise ValueError("Only an active or partially filled order may be canceled.")
+        self._order_statuses[index] = OrderStatus.CANCELED
+
+    def apply(self, event: ExecutionEvent, /) -> None:
+        if not isinstance(event, ExecutionEvent):
+            raise TypeError("event must be an ExecutionEvent.")
+        if event.event_id in self._event_ids:
+            raise ValueError(f"Duplicate event_id {event.event_id!r}.")
+        if (
+            self._last_ordering_key is not None
+            and event.ordering_key <= self._last_ordering_key
+        ):
+            raise ValueError(
+                "Execution events must be strictly ordered by event_time_ns then sequence."
+            )
+        if event.kind == ExecutionEventKind.SUBMIT:
+            self._apply_submit(event)
+        elif event.kind == ExecutionEventKind.FILL:
+            self._apply_fill(event)
+        else:
+            self._apply_cancel(event)
+        self._event_ids.add(event.event_id)
+        self._last_ordering_key = event.ordering_key
+        self._events.append(event)
+
+    def build(self) -> ExecutionLedger:
+        inventory = (
+            ExecutionInventory(
+                self._initial_inventory.instrument,
+                self._initial_inventory.currency,
+                cash=self._cash,
+                quantity=self._quantity,
+                fees=self._fees,
+            )
+            if self._has_fills
+            else self._initial_inventory
+        )
+        remaining_quantities = (
+            jnp.stack(self._remaining_values)
+            if self._remaining_values
+            else jnp.zeros((0,), dtype=self._remaining_dtype)
+        )
+        return _ledger_from_parts(
+            self._initial_inventory,
+            inventory=inventory,
+            orders=tuple(self._orders),
+            order_statuses=tuple(self._order_statuses),
+            remaining_quantities=remaining_quantities,
+            fills=tuple(self._fills),
+            fill_statuses=tuple(self._fill_statuses),
+            events=tuple(self._events),
+            event_order=self._event_order,
+            quantity_tolerance=self._quantity_tolerance,
+        )
 
 
 def apply_execution_event(
@@ -625,36 +830,15 @@ def apply_execution_event(
         if any(existing.fill_id == fill.fill_id for existing in fills):
             raise ValueError(f"Duplicate fill_id {fill.fill_id!r}.")
         index = _order_index(ledger, fill.order_id)
-        status = statuses[index]
-        if status not in (OrderStatus.ACTIVE, OrderStatus.PARTIALLY_FILLED):
-            raise ValueError("A fill requires an active or partially filled order.")
         order = orders[index]
-        if fill.executed_ns < order.submitted_ns:
-            raise ValueError("A fill cannot precede order submission.")
-        if order.expires_ns is not None and fill.executed_ns > order.expires_ns:
-            raise ValueError("A fill cannot follow order expiry.")
-        if order.kind == OrderKind.LIMIT:
-            limit_price = order.limit_price
-            if limit_price is None:
-                raise ValueError("Limit order has no limit price.")
-            if order.side == Side.BUY and bool(
-                fill.price > limit_price + ledger.quantity_tolerance
-            ):
-                raise ValueError("Buy fill price exceeds the order limit price.")
-            if order.side == Side.SELL and bool(
-                fill.price < limit_price - ledger.quantity_tolerance
-            ):
-                raise ValueError("Sell fill price is below the order limit price.")
-        available = remaining[index]
-        if bool(fill.quantity > available + ledger.quantity_tolerance):
-            raise ValueError("Fill quantity exceeds the remaining order quantity.")
-        residual = jnp.maximum(available - fill.quantity, 0.0)
-        remaining = remaining.at[index].set(residual)
-        next_status = (
-            OrderStatus.FILLED
-            if bool(residual <= ledger.quantity_tolerance)
-            else OrderStatus.PARTIALLY_FILLED
+        residual, next_status = _validate_fill_against_order(
+            order,
+            statuses[index],
+            fill,
+            remaining[index],
+            ledger.quantity_tolerance,
         )
+        remaining = remaining.at[index].set(residual)
         statuses = _replace_tuple(statuses, index, next_status)
         signed_quantity = int(order.side) * fill.quantity
         inventory = ExecutionInventory(
@@ -680,7 +864,7 @@ def apply_execution_event(
         statuses = _replace_tuple(statuses, index, OrderStatus.CANCELED)
 
     return _ledger_from_parts(
-        ledger,
+        ledger.initial_inventory,
         inventory=inventory,
         orders=orders,
         order_statuses=statuses,
@@ -688,6 +872,8 @@ def apply_execution_event(
         fills=fills,
         fill_statuses=fill_statuses,
         events=ledger.events + (event,),
+        event_order=ledger.event_order,
+        quantity_tolerance=ledger.quantity_tolerance,
     )
 
 
@@ -739,12 +925,14 @@ def replay_execution_ledger(
     threshold = float(tolerance)
     if not isfinite(threshold) or threshold < 0.0:
         raise ValueError("tolerance must be finite and nonnegative.")
-    replayed = ExecutionLedger(
+    accumulator = _LedgerReplayAccumulator(
         ledger.initial_inventory,
+        event_order=ledger.event_order,
         quantity_tolerance=ledger.quantity_tolerance,
     )
     for event in ledger.events:
-        replayed = apply_execution_event(replayed, event)
+        accumulator.apply(event)
+    replayed = accumulator.build()
     reported = execution_cash_inventory_pnl(
         ledger,
         initial_mark_price=initial_mark_price,

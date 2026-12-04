@@ -46,6 +46,7 @@ from .._fingerprint import (
     canonical_json,
     plain_json_fingerprint,
 )
+from .._geometry_predicates import orient3d, PredicateMode
 from .._meshcore import (
     angle_arccosine,
     angle_cosine,
@@ -1688,6 +1689,7 @@ def _periodic_sectors(
     groups: dict[int, list[int]] = {}
     for edge, corners in enumerate(wall.edges):
         groups.setdefault(int(orbit[edge_rows[tuple(corners.tolist())]]), []).append(edge)
+    feature_cosine = angle_cosine(np.asarray([feature_angle], dtype=np.float64))[0]
     for edges in groups.values():
         if np.any(split[edges]):
             continue
@@ -1704,10 +1706,7 @@ def _periodic_sectors(
                     )
         for incidences in members.values():
             normals = np.asarray([normal for _, normal in incidences])
-            if np.any(
-                binary64_matmul(normals, normals.T)
-                < angle_cosine(np.asarray([feature_angle], dtype=np.float64))[0]
-            ):
+            if np.any(binary64_matmul(normals, normals.T) < feature_cosine):
                 continue
             old = np.asarray([root(sector) for sector, _ in incidences], dtype=np.int64)
             roots[old] = np.min(old)
@@ -3554,8 +3553,6 @@ def _certify_obstacle_cell_containment(
             # The generic inverse owner cannot enclose the rational pyramid
             # chart at its apex. A planar base has an exact two-tetrahedron
             # image; do not apply this decomposition to a warped base.
-            from ._hex_cut_generation import _point_in_tetrahedron
-
             candidates = corners[cell_rows]
             sign, known = _orient3d(
                 candidates[:, 0], candidates[:, 1], candidates[:, 2], candidates[:, 3]
@@ -3564,14 +3561,43 @@ def _certify_obstacle_cell_containment(
                 raise ValueError(
                     "Obstacle containment in a warped pyramid is unresolved."
                 )
-            for cell_row, vertex_row in zip(cell_rows, vertex_rows, strict=True):
-                cell = corners[cell_row]
-                point = vertices[vertex_row]
-                if _point_in_tetrahedron(
-                    point, cell[[0, 1, 2, 4]]
-                ) or _point_in_tetrahedron(point, cell[[0, 2, 3, 4]]):
-                    bad[block.cell_kind][cell_row] = True
-                    hit_count += 1
+            pair_count = cell_rows.shape[0]
+            tets = np.concatenate(
+                (candidates[:, [0, 1, 2, 4]], candidates[:, [0, 2, 3, 4]]), axis=0
+            )
+            query_points = vertices[vertex_rows]
+            pts = np.concatenate((query_points, query_points), axis=0)
+            a, b, c, d = tets[:, 0], tets[:, 1], tets[:, 2], tets[:, 3]
+            orientation = orient3d(
+                np.stack((a, pts, a, a, a), axis=0),
+                np.stack((b, b, pts, b, b), axis=0),
+                np.stack((c, c, c, pts, c), axis=0),
+                np.stack((d, d, d, d, pts), axis=0),
+                mode=PredicateMode.EXACT,
+            )
+            if not bool(np.all(np.asarray(orientation.certain))):
+                raise ArithmeticError(
+                    "Exact PLC grid classification returned an uncertain orientation."
+                )
+            signs = np.asarray(orientation.signs, dtype=np.int8)
+            orient_first = signs[0, :pair_count]
+            faces_first = signs[1:, :pair_count]
+            orient_second = signs[0, pair_count:]
+            faces_second = signs[1:, pair_count:]
+            in_first = (orient_first != 0) & np.all(
+                (faces_first == 0) | (faces_first == orient_first[None, :]), axis=0
+            )
+            if np.any(orient_first == 0) or np.any(~in_first & (orient_second == 0)):
+                raise ValueError(
+                    "Tetrahedral source classification encountered a degenerate cell."
+                )
+            in_second = np.all(
+                (faces_second == 0) | (faces_second == orient_second[None, :]), axis=0
+            )
+            contained = in_first | in_second
+            if np.any(contained):
+                bad[block.cell_kind][cell_rows[contained]] = True
+                hit_count += int(np.count_nonzero(contained))
             continue
         mask = np.zeros((block.cell_count,), dtype=np.bool_)
         mask[cell_rows] = True
@@ -3647,59 +3673,83 @@ def _certify_cells(
     triangles = np.concatenate((new_triangles, *old, fixed))
     new_count = new_triangles.shape[0]
     fixed_start = triangles.shape[0] - fixed.shape[0]
-    corners = combined_points[triangles]
-    lower, upper = np.min(corners, axis=1), np.max(corners, axis=1)
     side = np.zeros((triangles.shape[0],), dtype=np.bool_)
     side[fixed_start : fixed_start + environment.side.size] = environment.side
     count = 0
-    # Only pairs with a new triangle are tested, so fixed and accepted fans
-    # (e.g. pole fans) never pair among themselves; pairs stream in bounded
-    # blocks instead of being materialized at once.
-    for first, second in bvh_overlap_pair_blocks(
-        prepare_bvh(lower[:new_count], upper[:new_count], dtype=jnp.float64),
-        prepare_bvh(lower, upper, dtype=jnp.float64),
-        include_touching=True,
-    ):
-        keep = first < second
-        first, second = first[keep], second[keep]
-        if not first.size:
-            continue
-        hit, certain = _triangle_pairs_intersect(
-            combined_points, triangles[first], triangles[second]
+    from .._meshcore._wave2_meshing import prism_certify_tri_collisions
+
+    native_cert = (
+        prism_certify_tri_collisions(
+            combined_points,
+            new_count,
+            fixed_start,
+            triangles.astype(np.int32),
+            warped_mask.astype(np.uint8),
+            side.astype(np.uint8),
         )
-        sheet = side[second]
-        if np.any(sheet & hit):
-            rows = np.flatnonzero(sheet & hit)
-            plane = triangles[second[rows]]
-            above = np.zeros((rows.size,), dtype=np.bool_)
-            below = np.zeros((rows.size,), dtype=np.bool_)
-            known_all = np.ones((rows.size,), dtype=np.bool_)
-            for corner in range(3):
-                sign, known = _orient3d(
-                    combined_points[plane[:, 0]],
-                    combined_points[plane[:, 1]],
-                    combined_points[plane[:, 2]],
-                    combined_points[triangles[first[rows], corner]],
-                )
-                above |= sign > 0
-                below |= sign < 0
-                known_all &= known
-            # Rim sheets slide on the adjacent surface: an intersection that does
-            # not strictly straddle the surface plane is contact on it, not
-            # penetration.
-            hit[rows[known_all & ~(above & below)]] = False
-        # The exact wall-plane and obstacle-chart owners decide these pairs;
-        # the corner-diagonal proxy is not the image of a warped face.
-        warped_fixed = warped_mask[first] & (second >= fixed_start)
-        hit[warped_fixed] = False
-        certain[warped_fixed] = True
-        colliding = hit | ~certain
-        count += int(np.count_nonzero(hit & certain))
-        for index in (first[colliding], second[colliding]):
-            index = index[index < new_count]
+        if new_count > 0
+        else (np.zeros((0,), dtype=np.bool_), 0)
+    )
+    if native_cert is not None:
+        tri_bad, count = native_cert
+        colliding_indices = np.flatnonzero(tri_bad)
+        if colliding_indices.size:
             for kind_index, name in enumerate(_VOLUME_KINDS):
-                selected = new_owners[index[new_kinds[index] == kind_index]]
+                selected = new_owners[
+                    colliding_indices[new_kinds[colliding_indices] == kind_index]
+                ]
                 bad[name][selected] = True
+    else:
+        corners = combined_points[triangles]
+        lower, upper = np.min(corners, axis=1), np.max(corners, axis=1)
+        # Only pairs with a new triangle are tested, so fixed and accepted fans
+        # (e.g. pole fans) never pair among themselves; pairs stream in bounded
+        # blocks instead of being materialized at once.
+        for first, second in bvh_overlap_pair_blocks(
+            prepare_bvh(lower[:new_count], upper[:new_count], dtype=jnp.float64),
+            prepare_bvh(lower, upper, dtype=jnp.float64),
+            include_touching=True,
+        ):
+            keep = first < second
+            first, second = first[keep], second[keep]
+            if not first.size:
+                continue
+            hit, certain = _triangle_pairs_intersect(
+                combined_points, triangles[first], triangles[second]
+            )
+            sheet = side[second]
+            if np.any(sheet & hit):
+                rows = np.flatnonzero(sheet & hit)
+                plane = triangles[second[rows]]
+                above = np.zeros((rows.size,), dtype=np.bool_)
+                below = np.zeros((rows.size,), dtype=np.bool_)
+                known_all = np.ones((rows.size,), dtype=np.bool_)
+                for corner in range(3):
+                    sign, known = _orient3d(
+                        combined_points[plane[:, 0]],
+                        combined_points[plane[:, 1]],
+                        combined_points[plane[:, 2]],
+                        combined_points[triangles[first[rows], corner]],
+                    )
+                    above |= sign > 0
+                    below |= sign < 0
+                    known_all &= known
+                # Rim sheets slide on the adjacent surface: an intersection that does
+                # not strictly straddle the surface plane is contact on it, not
+                # penetration.
+                hit[rows[known_all & ~(above & below)]] = False
+            # The exact wall-plane and obstacle-chart owners decide these pairs;
+            # the corner-diagonal proxy is not the image of a warped face.
+            warped_fixed = warped_mask[first] & (second >= fixed_start)
+            hit[warped_fixed] = False
+            certain[warped_fixed] = True
+            colliding = hit | ~certain
+            count += int(np.count_nonzero(hit & certain))
+            for index in (first[colliding], second[colliding]):
+                index = index[index < new_count]
+                for kind_index, name in enumerate(_VOLUME_KINDS):
+                    selected = new_owners[index[new_kinds[index] == kind_index]]
+                    bad[name][selected] = True
     count += _certify_obstacle_cell_containment(points, cells, mesh, environment, bad)
     return bad, count, certificate
 

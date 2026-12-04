@@ -7,6 +7,9 @@ from jax._src.core import JaxprEqn
 from ._common import (
     _atom_shape,
     _index_sets,
+    _native_get_id,
+    _native_set_id,
+    _native_store,
     _propagate_const_unary,
     _transform_indices,
     StateBounds,
@@ -42,7 +45,6 @@ def _prop_slice(
 
     https://docs.jax.dev/en/latest/_autosummary/jax.lax.slice.html
     """
-    in_indices = _index_sets(state_indices, eqn.invars[0])
     start = eqn.params["start_indices"]
     limit = eqn.params["limit_indices"]
     slice_strides = eqn.params.get("strides") or tuple(1 for _ in start)
@@ -50,8 +52,24 @@ def _prop_slice(
     in_shape = _atom_shape(eqn.invars[0])
     slices = tuple(slice(start[d], limit[d], slice_strides[d]) for d in range(len(start)))
 
-    state_indices[eqn.outvars[0]] = _transform_indices(
-        in_indices, in_shape, lambda p: p[slices]
-    )
+    store = _native_store(state_indices)
+    if store is not None:
+        in_id = _native_get_id(state_indices, eqn.invars[0])
+        _native_set_id(
+            state_indices,
+            eqn.outvars[0],
+            store.slice(
+                in_id,
+                in_shape,
+                tuple(start),
+                tuple(limit),
+                tuple(slice_strides),
+            ),
+        )
+    else:
+        in_indices = _index_sets(state_indices, eqn.invars[0])
+        state_indices[eqn.outvars[0]] = _transform_indices(
+            in_indices, in_shape, lambda p: p[slices]
+        )
 
     _propagate_const_unary(eqn, state_consts, itemgetter(slices), state_bounds)

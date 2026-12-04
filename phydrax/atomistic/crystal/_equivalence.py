@@ -50,6 +50,7 @@ import numpy as np
 from jax.typing import ArrayLike
 
 from ..._assignment_core import hungarian_assignment_one
+from ..._compute import _crystal as _native_crystal
 from ..._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from ..._strict import StrictModule
 from ..._trainable import NonTrainableState
@@ -419,6 +420,19 @@ def _match(
     /,
 ) -> _Match | None:
     """Return a species-preserving bijection with residuals at most ``threshold``."""
+    if _native_crystal.crystal_compute_available():
+        native = _native_crystal.match_threshold(
+            vectors,
+            left,
+            left_species,
+            right,
+            right_species,
+            shift,
+            threshold=threshold,
+        )
+        if not native.feasible:
+            return None
+        return _Match(native.mapping, native.displacement, native.unique)
     difference = right[None, :, :] - (left[:, None, :] + shift)
     difference = difference - np.round(difference)
     cartesian = difference @ vectors
@@ -737,6 +751,29 @@ def _bases(
 ) -> tuple[list[tuple[np.ndarray, float]], bool]:
     """Return integer bases ``N`` of the left lattice matching the right metric."""
     policy = budget.policy
+    if _native_crystal.crystal_compute_available():
+        native = _native_crystal.enumerate_bases(
+            left.vectors,
+            right.vectors,
+            lattice_tolerance=policy.lattice_tolerance,
+            max_lattice_vectors=policy.maximum_lattice_vectors,
+            max_basis_checks=policy.maximum_basis_checks,
+            max_bases=policy.maximum_bases,
+        )
+        budget.lattice_vectors += native.lattice_vectors
+        budget.basis_checks += native.basis_checks
+        found_count = native.matrices.shape[0]
+        budget.bases += found_count
+        if native.exhausted_mask & 1:
+            budget.exhaust("lattice-vectors")
+        if native.exhausted_mask & 2:
+            budget.exhaust("basis-checks")
+        if native.exhausted_mask & 4:
+            budget.exhaust("bases")
+        found_list = [
+            (native.matrices[i], float(native.residuals[i])) for i in range(found_count)
+        ]
+        return found_list, native.exhausted_mask == 0
     tolerance = policy.lattice_tolerance
     target = right.vectors @ right.vectors.T
     lengths = np.sqrt(np.diag(target))
@@ -939,8 +976,12 @@ def _result(
     )
 
 
-def certify_equivalence(
-    left: CrystalStructure, right: CrystalStructure, policy: EquivalencePolicy, /
+def _certify_equivalence_impl(
+    left: CrystalStructure,
+    right: CrystalStructure,
+    policy: EquivalencePolicy,
+    reduced_cache: dict[str, _Compared | str] | None,
+    /,
 ) -> EquivalenceResult:
     """Decide equivalence of two periodic structures within declared bounds."""
     if not isinstance(left, CrystalStructure) or not isinstance(right, CrystalStructure):
@@ -991,7 +1032,12 @@ def certify_equivalence(
         )
     compared = []
     for structure in (left, right):
-        reduced = _reduced(structure)
+        if reduced_cache is not None and structure.content_id in reduced_cache:
+            reduced = reduced_cache[structure.content_id]
+        else:
+            reduced = _reduced(structure)
+            if reduced_cache is not None:
+                reduced_cache[structure.content_id] = reduced
         if isinstance(reduced, str):
             return _result(statuses.UNDETERMINED, reduced, left, right, policy, budget)
         if policy.supercell == "primitive-reduction":
@@ -1104,6 +1150,13 @@ def certify_equivalence(
         budget,
         enantiomorphic=enantiomorphic,
     )
+
+
+def certify_equivalence(
+    left: CrystalStructure, right: CrystalStructure, policy: EquivalencePolicy, /
+) -> EquivalenceResult:
+    """Decide equivalence of two periodic structures within declared bounds."""
+    return _certify_equivalence_impl(left, right, policy, None)
 
 
 def _copy_molecules(

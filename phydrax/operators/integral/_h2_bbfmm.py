@@ -22,6 +22,12 @@ from jax.typing import ArrayLike
 
 import phydrax.ein as ein
 
+from ..._compute._integral import (
+    h2_block_partition,
+    h2_chebyshev_pack,
+    H2AdmissibilityKind,
+    integral_compute_available,
+)
 from ..._fingerprint import (
     array_bytes_digest,
     array_tree_fingerprint,
@@ -385,6 +391,27 @@ def _is_admissible(
     return distance > 0.0 and max(target.diameter, source.diameter) <= eta * distance
 
 
+def _pack_spatial_cluster_tree_arrays(
+    clusters: list[_SpatialCluster],
+    /,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    lower = np.stack([cluster.lower for cluster in clusters], axis=0).astype(
+        np.float64, copy=False
+    )
+    upper = np.stack([cluster.upper for cluster in clusters], axis=0).astype(
+        np.float64, copy=False
+    )
+    diameters = np.asarray([cluster.diameter for cluster in clusters], dtype=np.float64)
+    child_offsets = np.empty((len(clusters) + 1,), dtype=np.int64)
+    child_offsets[0] = 0
+    children_list: list[int] = []
+    for idx, cluster in enumerate(clusters):
+        children_list.extend(cluster.children)
+        child_offsets[idx + 1] = len(children_list)
+    children = np.asarray(children_list, dtype=np.int32)
+    return lower, upper, diameters, child_offsets, children
+
+
 def _partition_block_tree(
     target_clusters: list[_SpatialCluster],
     source_clusters: list[_SpatialCluster],
@@ -392,6 +419,43 @@ def _partition_block_tree(
     maximum_blocks: int,
     /,
 ) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
+    if integral_compute_available():
+        t_lo, t_hi, t_diam, t_off, t_ch = _pack_spatial_cluster_tree_arrays(
+            target_clusters
+        )
+        if target_clusters is source_clusters:
+            s_lo, s_hi, s_diam, s_off, s_ch = t_lo, t_hi, t_diam, t_off, t_ch
+        else:
+            s_lo, s_hi, s_diam, s_off, s_ch = _pack_spatial_cluster_tree_arrays(
+                source_clusters
+            )
+        far_t, far_s, near_t, near_s = h2_block_partition(
+            dim=t_lo.shape[1],
+            admissibility_kind=H2AdmissibilityKind.BOX,
+            admissibility=eta,
+            maximum_blocks=maximum_blocks,
+            target_root=0,
+            target_centers=None,
+            target_lower=t_lo,
+            target_upper=t_hi,
+            target_diameters=t_diam,
+            target_child_offsets=t_off,
+            target_children=t_ch,
+            source_root=0,
+            source_centers=None,
+            source_lower=s_lo,
+            source_upper=s_hi,
+            source_diameters=s_diam,
+            source_child_offsets=s_off,
+            source_children=s_ch,
+            capacity_error_message=(
+                "Chebyshev BBFMM block partition exceeded maximum_blocks."
+            ),
+        )
+        far_pairs = list(zip(far_t.tolist(), far_s.tolist(), strict=True))
+        near_pairs = list(zip(near_t.tolist(), near_s.tolist(), strict=True))
+        return far_pairs, near_pairs
+
     far_pairs: list[tuple[int, int]] = []
     near_pairs: list[tuple[int, int]] = []
 
@@ -446,43 +510,94 @@ def _pack_cluster_tree(
         cluster = clusters[leaf_id]
         m = cluster.indices.size
         leaf_point_indices[pos, :m] = cluster.indices
-        local = _normalize_to_box(points[cluster.indices], cluster.lower, cluster.upper)
-        leaf_bases[pos, :m, :] = _tensor_lagrange_matrix(local, order)
         leaf_sizes.append(m)
         leaf_point_lists.append(tuple(cluster.indices.tolist()))
 
-    edges_by_depth: dict[int, list[tuple[int, int, np.ndarray]]] = {}
-    for parent_id, parent in enumerate(clusters):
-        for child_id in parent.children:
-            child = clusters[child_id]
-            transfer = _child_to_parent_transfer(
-                child.lower,
-                child.upper,
-                parent.lower,
-                parent.upper,
-                nodes_1d,
-                order,
-            )
-            edges_by_depth.setdefault(child.depth, []).append(
-                (child_id, parent_id, transfer)
-            )
-
     transfer_levels: list[ChebyshevTransferLevel] = []
-    for depth in sorted(edges_by_depth):
-        edges = edges_by_depth[depth]
-        child_ids = tuple(edge[0] for edge in edges)
-        parent_ids = tuple(edge[1] for edge in edges)
-        matrices = np.stack([edge[2] for edge in edges], axis=0)
-        transfer_levels.append(
-            ChebyshevTransferLevel(
-                child_clusters=jnp.asarray(child_ids, dtype=jnp.int32),
-                parent_clusters=jnp.asarray(parent_ids, dtype=jnp.int32),
-                transfer_matrices=jnp.asarray(matrices, dtype=jnp.float64),
-                child_ids_static=child_ids,
-                parent_ids_static=parent_ids,
-                depth=depth,
-            )
+    if integral_compute_available():
+        edge_depths: list[int] = []
+        edge_children_list: list[int] = []
+        edge_parents_list: list[int] = []
+        for parent_id, parent in enumerate(clusters):
+            for child_id in parent.children:
+                edge_depths.append(clusters[child_id].depth)
+                edge_children_list.append(child_id)
+                edge_parents_list.append(parent_id)
+        cluster_lower = np.stack([c.lower for c in clusters], axis=0).astype(
+            np.float64, copy=False
         )
+        cluster_upper = np.stack([c.upper for c in clusters], axis=0).astype(
+            np.float64, copy=False
+        )
+        leaf_bases, edge_transfers = h2_chebyshev_pack(
+            order=order,
+            points=points,
+            cluster_lower=cluster_lower,
+            cluster_upper=cluster_upper,
+            leaf_cluster_ids=np.asarray(leaf_ids, dtype=np.int32),
+            leaf_sizes=np.asarray(leaf_sizes, dtype=np.int32),
+            leaf_point_indices=leaf_point_indices,
+            edge_children=np.asarray(edge_children_list, dtype=np.int32),
+            edge_parents=np.asarray(edge_parents_list, dtype=np.int32),
+        )
+        grouped_positions: dict[int, list[int]] = {}
+        for edge_pos, depth in enumerate(edge_depths):
+            grouped_positions.setdefault(depth, []).append(edge_pos)
+        for depth in sorted(grouped_positions):
+            positions = grouped_positions[depth]
+            child_ids = tuple(edge_children_list[pos] for pos in positions)
+            parent_ids = tuple(edge_parents_list[pos] for pos in positions)
+            matrices = edge_transfers[positions]
+            transfer_levels.append(
+                ChebyshevTransferLevel(
+                    child_clusters=jnp.asarray(child_ids, dtype=jnp.int32),
+                    parent_clusters=jnp.asarray(parent_ids, dtype=jnp.int32),
+                    transfer_matrices=jnp.asarray(matrices, dtype=jnp.float64),
+                    child_ids_static=child_ids,
+                    parent_ids_static=parent_ids,
+                    depth=depth,
+                )
+            )
+    else:
+        for pos, leaf_id in enumerate(leaf_ids):
+            cluster = clusters[leaf_id]
+            m = cluster.indices.size
+            local = _normalize_to_box(
+                points[cluster.indices], cluster.lower, cluster.upper
+            )
+            leaf_bases[pos, :m, :] = _tensor_lagrange_matrix(local, order)
+
+        edges_by_depth: dict[int, list[tuple[int, int, np.ndarray]]] = {}
+        for parent_id, parent in enumerate(clusters):
+            for child_id in parent.children:
+                child = clusters[child_id]
+                transfer = _child_to_parent_transfer(
+                    child.lower,
+                    child.upper,
+                    parent.lower,
+                    parent.upper,
+                    nodes_1d,
+                    order,
+                )
+                edges_by_depth.setdefault(child.depth, []).append(
+                    (child_id, parent_id, transfer)
+                )
+
+        for depth in sorted(edges_by_depth):
+            edges = edges_by_depth[depth]
+            child_ids = tuple(edge[0] for edge in edges)
+            parent_ids = tuple(edge[1] for edge in edges)
+            matrices = np.stack([edge[2] for edge in edges], axis=0)
+            transfer_levels.append(
+                ChebyshevTransferLevel(
+                    child_clusters=jnp.asarray(child_ids, dtype=jnp.int32),
+                    parent_clusters=jnp.asarray(parent_ids, dtype=jnp.int32),
+                    transfer_matrices=jnp.asarray(matrices, dtype=jnp.float64),
+                    child_ids_static=child_ids,
+                    parent_ids_static=parent_ids,
+                    depth=depth,
+                )
+            )
 
     cheb_nodes = np.stack([cluster.cheb_nodes for cluster in clusters], axis=0)
     tree_depth = max(cluster.depth for cluster in clusters)

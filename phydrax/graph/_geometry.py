@@ -7,6 +7,7 @@ import equinox as eqx
 import jax.numpy as jnp
 import numpy as np
 
+from phydrax._compute._csr import csr_compute_available, spatial_query_pairs
 from phydrax._strict import StrictModule
 
 from ._ir import GraphIR
@@ -564,6 +565,21 @@ def _host_query_pairs(
         raise ValueError("k must be non-negative.")
     if radius is None and (k is None or k == 0):
         return np.zeros((0,), dtype=np.int32), np.zeros((0,), dtype=np.int32)
+    if (
+        csr_compute_available()
+        and (radius is None or bool(np.isfinite(float(radius))))
+        and bool(np.all(np.isfinite(source)))
+        and bool(np.all(np.isfinite(target)))
+    ):
+        return spatial_query_pairs(
+            source,
+            target,
+            periodic_box=periodic_box,
+            radius=None if radius is None else float(radius),
+            k=None if k is None else int(k),
+            same_points=same_points,
+            include_self=include_self,
+        )
     source_parts: list[int] = []
     target_parts: list[int] = []
     for target_index, point in enumerate(target):

@@ -22,6 +22,7 @@ from ._policy import (
     ClarabelInteriorPoint,
     ConvexSolvePolicy,
     DensePrimalDualQP,
+    HiGHSConvex,
     MPAXr2HPDHG,
     MPAXraPDHG,
     NativeHomogeneousConic,
@@ -185,6 +186,18 @@ class ConvexProgramPlan(StrictModule):
                 ):
                     raise ValueError(
                         "MPAXr2HPDHG does not support quadratic conic programs."
+                    )
+            if isinstance(policy.method, HiGHSConvex):
+                blocks = (
+                    program.cone.cones
+                    if isinstance(program.cone, ProductCone)
+                    else (program.cone,)
+                )
+                if any(
+                    not isinstance(block, (ZeroCone, NonnegativeCone)) for block in blocks
+                ):
+                    raise ValueError(
+                        "HiGHSConvex supports only assembled zero/nonnegative cone rows."
                     )
         _validate_program_resources(program, policy)
         signature = _program_signature(program)
@@ -376,6 +389,13 @@ def prepare_convex_template(
         from ._clarabel import prepare_clarabel_policy
 
         symbolic_state = prepare_clarabel_policy(
+            _conic_program(program),
+            plan.policy,
+        )
+    elif isinstance(plan.policy.method, HiGHSConvex):
+        from ._highs import prepare_highs_policy
+
+        symbolic_state = prepare_highs_policy(
             _conic_program(program),
             plan.policy,
         )
@@ -611,6 +631,18 @@ def solve_prepared_convex_program(
         from ._clarabel import solve_clarabel_program
 
         result = solve_clarabel_program(
+            _conic_program(program),
+            policy,
+            prepared_backend=prepared.template.symbolic_state,
+        )
+        if isinstance(program, (LinearProgram, QuadraticProgram)):
+            result = _restore_linear_constraint_fields(result, program)
+    elif isinstance(method, HiGHSConvex):
+        if warm_start is not None:
+            raise ValueError("HiGHSConvex does not accept warm starts.")
+        from ._highs import solve_highs_program
+
+        result = solve_highs_program(
             _conic_program(program),
             policy,
             prepared_backend=prepared.template.symbolic_state,

@@ -94,26 +94,35 @@ class AbelianContractionPlan(StrictModule):
             if output_legs
             else None
         )
-        routes = []
-        for left_index, left_sector in enumerate(left_layout.sectors):
+        routes: list[tuple[int, int, int]] = []
+        if result_layout is not None or total_charge == group.zero:
+            right_by_key: dict[tuple[int, ...], list[tuple[int, tuple[int, ...]]]] = {}
             for right_index, right_sector in enumerate(right_layout.sectors):
-                if any(
-                    left_sector[left_axis] != right_sector[right_axis]
-                    for left_axis, right_axis in zip(left_axes_, right_axes_, strict=True)
-                ):
-                    continue
-                output_sector = tuple(left_sector[axis] for axis in left_free) + tuple(
-                    right_sector[axis] for axis in right_free
+                right_key = tuple(right_sector[axis] for axis in right_axes_)
+                right_free_sector = tuple(right_sector[axis] for axis in right_free)
+                right_by_key.setdefault(right_key, []).append(
+                    (right_index, right_free_sector)
                 )
-                if result_layout is None:
-                    if total_charge != group.zero:
-                        continue
-                    result_index = 0
-                else:
-                    if output_sector not in result_layout.sectors:
-                        continue
-                    result_index = result_layout.sectors.index(output_sector)
-                routes.append((left_index, right_index, result_index))
+            result_sector_index = (
+                None
+                if result_layout is None
+                else {sector: index for index, sector in enumerate(result_layout.sectors)}
+            )
+            for left_index, left_sector in enumerate(left_layout.sectors):
+                left_key = tuple(left_sector[axis] for axis in left_axes_)
+                matching_right = right_by_key.get(left_key)
+                if not matching_right:
+                    continue
+                left_free_sector = tuple(left_sector[axis] for axis in left_free)
+                for right_index, right_free_sector in matching_right:
+                    if result_sector_index is None:
+                        routes.append((left_index, right_index, 0))
+                    else:
+                        result_index = result_sector_index.get(
+                            left_free_sector + right_free_sector
+                        )
+                        if result_index is not None:
+                            routes.append((left_index, right_index, result_index))
         self.left_layout_id = left_layout.layout_id
         self.right_layout_id = right_layout.layout_id
         self.left_axes = left_axes_

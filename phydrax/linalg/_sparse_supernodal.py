@@ -32,6 +32,27 @@ from typing import Literal
 import numpy as np
 from scipy.linalg import blas, lapack
 
+from .._compute._sparse import (
+    NativeSupernodalCounts,
+    sparse_cpu_available,
+    sparse_supernodal_analyze,
+    sparse_supernodal_counts,
+    supernodal_factor,
+    supernodal_product,
+    supernodal_solve,
+    supernodal_tangent,
+)
+
+
+_NATIVE_DTYPES = frozenset(
+    (
+        np.dtype(np.float32),
+        np.dtype(np.float64),
+        np.dtype(np.complex64),
+        np.dtype(np.complex128),
+    )
+)
+
 
 # CHOLMOD relaxed-amalgamation defaults: always merge up to ``_RELAX[0]``
 # columns; otherwise merge while the zero fraction of the merged panel stays
@@ -271,10 +292,46 @@ def _column_counts(
     return counts
 
 
+def symbolic_counts_and_supernodes(
+    size: int, indices: np.ndarray, indptr: np.ndarray, inverse: np.ndarray, /
+) -> tuple[SymbolicCounts, np.ndarray, np.ndarray]:
+    """Compute elimination tree, column counts, and relaxed supernodes in one pass."""
+    if sparse_cpu_available():
+        native = sparse_supernodal_counts(size, indptr, indices, inverse)
+        counts = SymbolicCounts(
+            parent=native.post_parent,
+            postorder=native.postorder,
+            column_counts=native.column_counts,
+            lower_indptr=native.lower_indptr,
+            lower_indices=native.lower_indices,
+            source_rows=native.source_rows,
+            source_columns=native.source_columns,
+            source_positions=native.source_positions,
+            source_conjugate=native.source_conjugate,
+        )
+        return counts, native.supernode_columns, native.row_counts
+    counts = symbolic_counts(size, indices, indptr, inverse)
+    boundaries, heights = relaxed_supernodes(counts.parent, counts.column_counts)
+    return counts, boundaries, heights
+
+
 def symbolic_counts(
     size: int, indices: np.ndarray, indptr: np.ndarray, inverse: np.ndarray, /
 ) -> SymbolicCounts:
     """Elimination tree, postorder and column counts of ``P A Pᵀ`` in O(nnz α)."""
+    if sparse_cpu_available():
+        native = sparse_supernodal_counts(size, indptr, indices, inverse)
+        return SymbolicCounts(
+            parent=native.post_parent,
+            postorder=native.postorder,
+            column_counts=native.column_counts,
+            lower_indptr=native.lower_indptr,
+            lower_indices=native.lower_indices,
+            source_rows=native.source_rows,
+            source_columns=native.source_columns,
+            source_positions=native.source_positions,
+            source_conjugate=native.source_conjugate,
+        )
     high, low, positions, conjugate = symmetric_entries(size, indices, indptr, inverse)
     off = high != low
     # Strictly lower rows (for the tree), then relabel by the tree postorder.
@@ -441,6 +498,52 @@ def analyze_supernodal(
     /,
 ) -> SupernodalAnalysis:
     """Assemble the immutable supernodal analysis from counted structure."""
+    if sparse_cpu_available():
+        native_counts = NativeSupernodalCounts(
+            post_parent=counts.parent,
+            postorder=counts.postorder,
+            column_counts=counts.column_counts,
+            lower_indptr=counts.lower_indptr,
+            lower_indices=counts.lower_indices,
+            source_rows=counts.source_rows,
+            source_columns=counts.source_columns,
+            source_positions=counts.source_positions,
+            source_conjugate=counts.source_conjugate,
+            supernode_columns=boundaries,
+            row_counts=row_counts,
+        )
+        native = sparse_supernodal_analyze(size, permutation, native_counts)
+        payload = b"|".join(
+            (
+                native.elimination.tobytes(),
+                boundaries.tobytes(),
+                native.row_offsets.tobytes(),
+                native.rows.tobytes(),
+            )
+        )
+        return SupernodalAnalysis(
+            size=size,
+            elimination=native.elimination,
+            supernode_columns=boundaries,
+            row_offsets=native.row_offsets,
+            rows=native.rows,
+            value_offsets=native.value_offsets,
+            update_offsets=native.update_offsets,
+            relative=native.relative,
+            contiguous_update=native.contiguous_update,
+            child_counts=native.child_counts,
+            input_sources=counts.source_positions.astype(np.int64),
+            input_targets=native.input_targets,
+            input_conjugate=counts.source_conjugate.astype(np.bool_),
+            diagonal_targets=native.diagonal_targets,
+            structural_nnz=int(counts.column_counts.sum()),
+            factor_size=native.factor_size,
+            factor_flops=native.factor_flops,
+            solve_flops=native.solve_flops,
+            front_entries=native.front_entries,
+            stack_entries=native.stack_entries,
+            analysis_id=sha256(payload).hexdigest(),
+        )
     rows, row_offsets, super_parent, child_counts = supernodal_structure(
         counts, boundaries, row_counts
     )
@@ -748,6 +851,48 @@ def factor_values(
 ) -> FactorResult:
     """Multifrontal numeric factorization of one value vector."""
     dtype = values.dtype
+    if sparse_cpu_available() and dtype in _NATIVE_DTYPES:
+        (
+            panels,
+            status,
+            min_pivot,
+            replaced,
+            rejected,
+            _nonzeros,
+            _finite,
+            min_pos,
+            kinds,
+        ) = supernodal_factor(
+            size=analysis.size,
+            factor_size=analysis.factor_size,
+            front_entries=analysis.front_entries,
+            stack_entries=analysis.stack_entries,
+            supernode_columns=analysis.supernode_columns,
+            row_offsets=analysis.row_offsets,
+            value_offsets=analysis.value_offsets,
+            update_offsets=analysis.update_offsets,
+            relative=analysis.relative,
+            contiguous_update=analysis.contiguous_update,
+            child_counts=analysis.child_counts,
+            input_sources=analysis.input_sources,
+            input_targets=analysis.input_targets,
+            input_conjugate=analysis.input_conjugate,
+            diagonal_targets=analysis.diagonal_targets,
+            values=values,
+            diagonal_shift=diagonal_shift,
+            pivot_tolerance=pivot_tolerance,
+            allow_replacement=allow_replacement,
+            replacement_value=replacement_value,
+        )
+        return FactorResult(
+            panels=panels,
+            status=int(status.item()),
+            minimum_pivot=float(min_pivot.item()),
+            minimum_position=int(min_pos.item()),
+            replaced=int(replaced.item()),
+            rejected=int(rejected.item()),
+            pivot_kinds=kinds,
+        )
     complex_, potrf, trsm, _, rank_update = _kernels(dtype)
     panels = _scatter_input(analysis, values, complex_)
     if diagonal_shift:
@@ -871,6 +1016,28 @@ def tangent_values(
     fill-pattern entries, which is how higher derivatives recurse.
     """
     dtype = np.result_type(panels.dtype, seed.dtype)
+    if (
+        sparse_cpu_available()
+        and dtype in _NATIVE_DTYPES
+        and panels.dtype in _NATIVE_DTYPES
+        and seed.dtype in _NATIVE_DTYPES
+    ):
+        return supernodal_tangent(
+            size=analysis.size,
+            factor_size=analysis.factor_size,
+            front_entries=analysis.front_entries,
+            stack_entries=analysis.stack_entries,
+            supernode_columns=analysis.supernode_columns,
+            row_offsets=analysis.row_offsets,
+            value_offsets=analysis.value_offsets,
+            update_offsets=analysis.update_offsets,
+            relative=analysis.relative,
+            contiguous_update=analysis.contiguous_update,
+            child_counts=analysis.child_counts,
+            panels=panels,
+            pivot_kinds=pivot_kinds,
+            seed=seed,
+        )
     complex_, _, trsm, _, _ = _kernels(dtype)
     panels = panels.astype(dtype, copy=False)
     tangents = np.zeros(analysis.factor_size, dtype=dtype)
@@ -962,6 +1129,27 @@ def symmetric_product(
     matrices, in its ancestors' panels.
     """
     dtype = np.result_type(left.dtype, right.dtype)
+    if (
+        sparse_cpu_available()
+        and dtype in _NATIVE_DTYPES
+        and left.dtype in _NATIVE_DTYPES
+        and right.dtype in _NATIVE_DTYPES
+    ):
+        return supernodal_product(
+            size=analysis.size,
+            factor_size=analysis.factor_size,
+            front_entries=analysis.front_entries,
+            stack_entries=analysis.stack_entries,
+            supernode_columns=analysis.supernode_columns,
+            row_offsets=analysis.row_offsets,
+            value_offsets=analysis.value_offsets,
+            update_offsets=analysis.update_offsets,
+            relative=analysis.relative,
+            contiguous_update=analysis.contiguous_update,
+            child_counts=analysis.child_counts,
+            left=left,
+            right=right,
+        )
     product_panels = np.zeros(analysis.factor_size, dtype=dtype)
     boundaries = analysis.supernode_columns.tolist()
     value_offsets = analysis.value_offsets.tolist()
@@ -1007,6 +1195,24 @@ def solve_values(
     Returns the solution and the forward and backward sweep statuses.
     """
     dtype = np.result_type(panels.dtype, right_hand_side.dtype)
+    if (
+        sparse_cpu_available()
+        and dtype in _NATIVE_DTYPES
+        and panels.dtype in _NATIVE_DTYPES
+        and right_hand_side.dtype in _NATIVE_DTYPES
+    ):
+        solution, forward, backward = supernodal_solve(
+            size=analysis.size,
+            factor_size=analysis.factor_size,
+            elimination=analysis.elimination,
+            supernode_columns=analysis.supernode_columns,
+            row_offsets=analysis.row_offsets,
+            rows=analysis.rows,
+            value_offsets=analysis.value_offsets,
+            panels=panels,
+            rhs=right_hand_side,
+        )
+        return solution, int(forward.item()), int(backward.item())
     complex_, _, trsm, gemm, _ = _kernels(dtype)
     panels = panels.astype(dtype, copy=False)
     work = np.asfortranarray(right_hand_side[analysis.elimination].astype(dtype))
@@ -1058,6 +1264,7 @@ __all__ = [
     "relaxed_supernodes",
     "solve_values",
     "symbolic_counts",
+    "symbolic_counts_and_supernodes",
     "symmetric_entries",
     "symmetric_product",
     "tangent_values",

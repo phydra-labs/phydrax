@@ -5,9 +5,13 @@ from jax._src.core import JaxprEqn
 
 from ._common import (
     _atom_const_val,
+    _atom_numel,
     _atom_shape,
     _atom_value_bounds,
     _index_sets,
+    _native_get_id,
+    _native_set_id,
+    _native_store,
     IndexSet,
     StateBounds,
     StateConsts,
@@ -41,21 +45,43 @@ def _prop_concatenate(
     """
     dim = eqn.params["dimension"]
 
-    # Pool every input's flat state_indices into one list.
-    # For each input, build a shaped array whose values are positions in that pool.
-    # np.concatenate on these index arrays mirrors the real op's element shuffling,
-    # giving a flat mapping from each output element to the pool position it came from.
-    all_indices: list[IndexSet] = []
-    index_arrays = []
-    for invar in eqn.invars:
-        in_indices = _index_sets(state_indices, invar)
-        offset = len(all_indices)
-        all_indices.extend(in_indices)
-        shape = _atom_shape(invar)
-        index_arrays.append(np.arange(offset, offset + len(in_indices)).reshape(shape))
+    store = _native_store(state_indices)
+    if store is not None:
+        in_ids: list[int] = []
+        index_arrays: list[np.ndarray] = []
+        offset = 0
+        for invar in eqn.invars:
+            in_ids.append(_native_get_id(state_indices, invar))
+            shape = _atom_shape(invar)
+            numel = _atom_numel(invar)
+            index_arrays.append(
+                np.arange(offset, offset + numel, dtype=np.int64).reshape(shape)
+            )
+            offset += numel
+        permutation_map = np.concatenate(index_arrays, axis=dim).ravel()
+        _native_set_id(
+            state_indices,
+            eqn.outvars[0],
+            store.concat_pool(in_ids, permutation_map),
+        )
+    else:
+        # Pool every input's flat state_indices into one list.
+        # For each input, build a shaped array whose values are positions in that pool.
+        # np.concatenate on these index arrays mirrors the real op's element shuffling,
+        # giving a flat mapping from each output element to the pool position it came from.
+        all_indices: list[IndexSet] = []
+        index_arrays = []
+        for invar in eqn.invars:
+            in_indices = _index_sets(state_indices, invar)
+            offset = len(all_indices)
+            all_indices.extend(in_indices)
+            shape = _atom_shape(invar)
+            index_arrays.append(
+                np.arange(offset, offset + len(in_indices)).reshape(shape)
+            )
 
-    permutation_map = np.concatenate(index_arrays, axis=dim).ravel()
-    state_indices[eqn.outvars[0]] = [all_indices[i] for i in permutation_map]
+        permutation_map = np.concatenate(index_arrays, axis=dim).ravel()
+        state_indices[eqn.outvars[0]] = [all_indices[i] for i in permutation_map]
 
     # Propagate state_consts so downstream gather/scatter can resolve indices.
     vals = [_atom_const_val(v, state_consts) for v in eqn.invars]

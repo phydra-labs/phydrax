@@ -29,6 +29,8 @@ TransferGuard: TypeAlias = Literal[
 ]
 LibrarySetting: TypeAlias = Literal[
     "meshcore",
+    "compute",
+    "libcint",
     "cuda_cudss",
     "cuda_amgx",
     "cuda_quda",
@@ -40,6 +42,7 @@ LibrarySetting: TypeAlias = Literal[
     "cuda_cudss_mgmn",
     "cuda_graph_pipeline",
     "cuda_ray_trace",
+    "cuda_cusparse_precond",
 ]
 EnvironmentMerge: TypeAlias = Literal["override", "defaults"]
 

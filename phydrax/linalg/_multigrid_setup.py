@@ -16,6 +16,16 @@ from jax.typing import DTypeLike
 
 from phydrax.typing import PyTree
 
+from .._compute._sparse import (
+    amg_arnoldi_radius,
+    amg_galerkin_rap,
+    amg_pairwise_match,
+    amg_strength_graph,
+    amg_tentative_prolongator,
+    amg_vanek_aggregates,
+    AmgStrengthMode,
+    sparse_cpu_available,
+)
 from .._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from .._strict import StrictModule
 from .._trainable import fixed_field
@@ -2508,6 +2518,16 @@ def _level_block_offsets(
     )
 
 
+_NATIVE_AMG_DTYPES = frozenset(
+    (
+        np.dtype(np.float32),
+        np.dtype(np.float64),
+        np.dtype(np.complex64),
+        np.dtype(np.complex128),
+    )
+)
+
+
 def _amalgamate_block_strength_graph(
     matrix: sp.csr_matrix,
     block_offsets: np.ndarray,
@@ -2520,6 +2540,21 @@ def _amalgamate_block_strength_graph(
     canonical.sort_indices()
     block_sizes = np.diff(block_offsets)
     num_blocks = block_sizes.size
+    if sparse_cpu_available() and canonical.dtype in _NATIVE_AMG_DTYPES:
+        out_indptr, out_indices, out_weights, _ = amg_strength_graph(
+            AmgStrengthMode.VANEK_BLOCK,
+            canonical.shape[0],
+            canonical.indptr,
+            canonical.indices,
+            canonical.data,
+            num_blocks=num_blocks,
+            block_offsets=block_offsets,
+            threshold=threshold,
+        )
+        return sp.csr_matrix(
+            (out_weights, out_indices, out_indptr),
+            shape=(num_blocks, num_blocks),
+        )
     dof_to_block = np.repeat(np.arange(num_blocks, dtype=np.int64), block_sizes)
     coo = canonical.tocoo()
     mags = np.abs(coo.data).astype(np.float64, copy=False)
@@ -2604,6 +2639,19 @@ def _strength_graph(matrix: sp.csr_matrix, threshold: float, /) -> sp.csr_matrix
     canonical = matrix.tocsr(copy=True)
     canonical.sum_duplicates()
     canonical.sort_indices()
+    if sparse_cpu_available() and canonical.dtype in _NATIVE_AMG_DTYPES:
+        out_indptr, out_indices, out_weights, _ = amg_strength_graph(
+            AmgStrengthMode.VANEK_SCALAR,
+            canonical.shape[0],
+            canonical.indptr,
+            canonical.indices,
+            canonical.data,
+            threshold=threshold,
+        )
+        return sp.csr_matrix(
+            (out_weights, out_indices, out_indptr),
+            shape=canonical.shape,
+        )
     diagonal = np.abs(canonical.diagonal())
     coo = canonical.tocoo()
     off_diagonal = coo.row != coo.col
@@ -2634,6 +2682,11 @@ def _vanek_aggregates(strength: sp.csr_matrix, /) -> np.ndarray:
     strong connection.
     """
     dimension = strength.shape[0]
+    if sparse_cpu_available():
+        aggregate_arr, _ = amg_vanek_aggregates(
+            dimension, strength.indptr, strength.indices, strength.data
+        )
+        return aggregate_arr
     indptr = strength.indptr.tolist()
     indices = strength.indices.tolist()
     weights = strength.data.tolist()
@@ -2690,7 +2743,41 @@ def _tentative_prolongator(
 ) -> tuple[sp.csr_matrix, np.ndarray, tuple[int, ...]]:
     if candidates.ndim != 2 or candidates.shape[0] != aggregate.size:
         raise ValueError("Candidate coordinates must align with aggregate nodes.")
-    number_aggregates = int(aggregate.max()) + 1
+    number_aggregates = int(aggregate.max()) + 1 if aggregate.size > 0 else 0
+    if sparse_cpu_available():
+        if number_aggregates <= 0:
+            raise LinearCapabilityError(
+                "Rank-revealing aggregation eliminated every candidate."
+            )
+        if np.issubdtype(candidates.dtype, np.complexfloating):
+            work_dtype = np.complex64 if candidates.dtype.itemsize <= 8 else np.complex128
+        elif np.issubdtype(candidates.dtype, np.floating):
+            work_dtype = np.float32 if candidates.dtype.itemsize <= 4 else np.float64
+        else:
+            work_dtype = np.float64
+        local_candidates = np.asarray(candidates, dtype=work_dtype)
+        indptr, indices, values, coarse, ranks_arr = amg_tentative_prolongator(
+            aggregate.size,
+            number_aggregates,
+            aggregate,
+            local_candidates,
+            rank_tolerance=rank_tolerance,
+            parallelism=4 if number_aggregates >= 256 else 1,
+        )
+        if coarse.shape[0] <= 0:
+            raise LinearCapabilityError(
+                "Rank-revealing aggregation eliminated every candidate."
+            )
+        tentative = sp.csr_matrix(
+            (values, indices, indptr), shape=(aggregate.size, coarse.shape[0])
+        )
+        tentative.sum_duplicates()
+        tentative.sort_indices()
+        return (
+            tentative,
+            coarse.astype(candidates.dtype, copy=False),
+            tuple(ranks_arr.tolist()),
+        )
     local_data: list[tuple[np.ndarray, np.ndarray, int]] = []
     ranks: list[int] = []
     coarse_size = 0
@@ -2771,6 +2858,23 @@ def _smoothing_spectral_radius(matrix: sp.csr_matrix, /) -> float:
     The caller guarantees a finite nonzero diagonal.
     """
     dimension = matrix.shape[0]
+    if sparse_cpu_available() and matrix.dtype in _NATIVE_AMG_DTYPES:
+        canonical = matrix.tocsr(copy=False)
+        canonical.sum_duplicates()
+        canonical.sort_indices()
+        radius = amg_arnoldi_radius(
+            dimension,
+            canonical.indptr,
+            canonical.indices,
+            canonical.data,
+            max_steps=_SPECTRAL_RADIUS_STEPS,
+        )
+        if not np.isfinite(radius) or radius <= 0.0:
+            raise LinearCapabilityError(
+                "Smoothed aggregation requires a finite positive spectral-radius "
+                "estimate of the Jacobi-scaled operator."
+            )
+        return radius
     inverse_diagonal = 1.0 / matrix.diagonal()
     dtype = np.result_type(inverse_diagonal.dtype, np.float64)
     steps = min(_SPECTRAL_RADIUS_STEPS, dimension)
@@ -2813,6 +2917,42 @@ def _smooth_prolongator(
     if steps == 0:
         return prolongator
     inverse_diagonal = sp.diags(1.0 / matrix.diagonal(), format="csr")
+    use_native = (
+        sparse_cpu_available()
+        and matrix.dtype in _NATIVE_AMG_DTYPES
+        and prolongator.dtype in _NATIVE_AMG_DTYPES
+    )
+    if use_native:
+        canonical = matrix.tocsr(copy=False)
+        canonical.sum_duplicates()
+        canonical.sort_indices()
+        for _ in range(steps):
+            ap_indptr, ap_indices, ap_values = amg_galerkin_rap(
+                r_rows=0,
+                a_rows=canonical.shape[0],
+                a_cols=canonical.shape[1],
+                p_cols=prolongator.shape[1],
+                r_indptr=None,
+                r_indices=None,
+                r_values=None,
+                a_indptr=canonical.indptr,
+                a_indices=canonical.indices,
+                a_values=canonical.data,
+                p_indptr=prolongator.indptr,
+                p_indices=prolongator.indices,
+                p_values=prolongator.data,
+                drop_zeros=True,
+                parallelism=4 if canonical.shape[0] >= 512 else 1,
+            )
+            ap = sp.csr_matrix(
+                (ap_values, ap_indices, ap_indptr),
+                shape=(canonical.shape[0], prolongator.shape[1]),
+            )
+            prolongator = (prolongator - weight * (inverse_diagonal @ ap)).tocsr()
+            prolongator.sum_duplicates()
+            prolongator.eliminate_zeros()
+            prolongator.sort_indices()
+        return prolongator
     for _ in range(steps):
         prolongator = (
             prolongator - weight * (inverse_diagonal @ (matrix @ prolongator))
@@ -3241,6 +3381,29 @@ def _filter_strength_matrix(
     canonical.sum_duplicates()
     canonical.sort_indices()
     dimension = canonical.shape[0]
+    if sparse_cpu_available() and canonical.dtype in _NATIVE_AMG_DTYPES:
+        mode = (
+            AmgStrengthMode.PAIRWISE_HEAVY_EDGE
+            if strategy == "heavy-edge"
+            else AmgStrengthMode.PAIRWISE_NOTAY_DOUBLE
+        )
+        out_indptr, out_indices, out_weights, in_degree = amg_strength_graph(
+            mode,
+            dimension,
+            canonical.indptr,
+            canonical.indices,
+            canonical.data,
+            threshold=threshold,
+        )
+        if out_indices.size == 0 and (in_degree is None or not np.any(in_degree)):
+            return sp.csr_matrix((dimension, dimension), dtype=np.float64), None
+        return (
+            sp.csr_matrix(
+                (out_weights, out_indices, out_indptr),
+                shape=(dimension, dimension),
+            ),
+            in_degree,
+        )
     coo = canonical.tocoo()
     off_diagonal = coo.row != coo.col
     rows = coo.row[off_diagonal]
@@ -3349,6 +3512,15 @@ def _pairwise_match_pass(
     dimension = strength.shape[0]
     if dimension == 0:
         return np.empty((0,), dtype=np.int64), 0
+    if sparse_cpu_available():
+        return amg_pairwise_match(
+            dimension,
+            strength.indptr,
+            strength.indices,
+            strength.data,
+            drop_isolated=drop_isolated,
+            node_priority=node_priority,
+        )
     indptr = strength.indptr.tolist()
     indices = strength.indices.tolist()
     weights = strength.data.tolist()
@@ -3396,7 +3568,36 @@ def _contract_strength_graph(
         (np.ones((rows.size,), dtype=np.float64), (rows, columns)),
         shape=(n_coarse, strength_csr.shape[0]),
     )
-    contracted = (restrict @ strength_csr @ restrict.T).tocsr()
+    if sparse_cpu_available() and strength_csr.dtype in _NATIVE_AMG_DTYPES:
+        restrict.sort_indices()
+        prolong = restrict.transpose().tocsr()
+        prolong.sort_indices()
+        canonical = strength_csr.tocsr(copy=False)
+        canonical.sum_duplicates()
+        canonical.sort_indices()
+        out_indptr, out_indices, out_values = amg_galerkin_rap(
+            r_rows=n_coarse,
+            a_rows=canonical.shape[0],
+            a_cols=canonical.shape[1],
+            p_cols=n_coarse,
+            r_indptr=restrict.indptr,
+            r_indices=restrict.indices,
+            r_values=restrict.data,
+            a_indptr=canonical.indptr,
+            a_indices=canonical.indices,
+            a_values=canonical.data,
+            p_indptr=prolong.indptr,
+            p_indices=prolong.indices,
+            p_values=prolong.data,
+            drop_zeros=True,
+            parallelism=4 if n_coarse >= 512 else 1,
+        )
+        contracted = sp.csr_matrix(
+            (out_values, out_indices, out_indptr),
+            shape=(n_coarse, n_coarse),
+        )
+    else:
+        contracted = (restrict @ strength_csr @ restrict.T).tocsr()
     contracted.setdiag(0.0)
     contracted.eliminate_zeros()
     contracted.sum_duplicates()

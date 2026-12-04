@@ -42,6 +42,7 @@ import numpy as np
 from typing_extensions import evaluate_forward_ref, get_annotations, is_protocol
 
 from ._dtype_names import dtype_matches, DTypeRule
+from ._jax_config import numerics, x64_enabled
 from ._typing_forms import (
     AnyDim,
     AnyShape,
@@ -104,20 +105,55 @@ class TensorContract:
     label: str
 
 
+@lru_cache(maxsize=None)
+def _jax_effective_dtypes(exact: np.dtype, /) -> tuple[np.dtype, np.dtype]:
+    with numerics(
+        enable_x64=False,
+        matmul_precision=None,
+        dtype_promotion=None,
+        rank_promotion=None,
+        transfer_guard_device_to_host=None,
+        disable_jit=None,
+    ):
+        exact_x32 = jax.dtypes.canonicalize_dtype(exact)
+    with numerics(
+        enable_x64=True,
+        matmul_precision=None,
+        dtype_promotion=None,
+        rank_promotion=None,
+        transfer_guard_device_to_host=None,
+        disable_jit=None,
+    ):
+        exact_x64 = jax.dtypes.canonicalize_dtype(exact)
+    return (exact_x64, exact_x64) if exact_x32 == exact_x64 else (exact_x32, exact_x64)
+
+
 @dataclass(frozen=True, slots=True)
 class ArrayContract:
     backend: Backend
     tensor: TensorContract
+    exact_x32: np.dtype | None = dataclasses.field(init=False, repr=False, compare=False)
+    exact_x64: np.dtype | None = dataclasses.field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        rule = self.tensor.dtype
+        if rule is None or rule.exact is None:
+            exact_x32: np.dtype | None = None
+            exact_x64: np.dtype | None = None
+        elif self.backend == "jax":
+            exact_x32, exact_x64 = _jax_effective_dtypes(rule.exact)
+        else:
+            exact_x32 = rule.exact
+            exact_x64 = rule.exact
+        object.__setattr__(self, "exact_x32", exact_x32)
+        object.__setattr__(self, "exact_x64", exact_x64)
 
 
 def effective_dtype(contract: ArrayContract, /) -> np.dtype | None:
     """Resolve declared exact dtype intent against the current backend policy."""
-    rule = contract.tensor.dtype
-    if rule is None or rule.exact is None:
-        return None
-    if contract.backend == "jax":
-        return jax.dtypes.canonicalize_dtype(rule.exact)
-    return rule.exact
+    if contract.exact_x32 is contract.exact_x64:
+        return contract.exact_x64
+    return contract.exact_x64 if x64_enabled() else contract.exact_x32
 
 
 @dataclass(frozen=True, slots=True)

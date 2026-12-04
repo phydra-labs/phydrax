@@ -15,6 +15,10 @@ from jax import Array
 from jax.sharding import Mesh, NamedSharding, PartitionSpec
 from jax.typing import ArrayLike
 
+from .._compute._coloring import (
+    color_directed_pairs,
+    coloring_compute_available,
+)
 from .._execution_runtime import ExecutionGroup
 from .._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from .._owned_programs import run_owned_program
@@ -31,6 +35,30 @@ def _color_directed_pairs(
     include_empty_phase: bool = False,
 ) -> tuple[tuple[tuple[int, int], ...], ...]:
     """Deterministically color peer routes for one-source/one-target phases."""
+
+    if coloring_compute_available():
+        pair_list = list(pairs)
+        if not pair_list:
+            return ((),) if include_empty_phase else ()
+        src_arr = np.asarray([pair[0] for pair in pair_list], dtype=np.int64)
+        dst_arr = np.asarray([pair[1] for pair in pair_list], dtype=np.int64)
+        out_src, out_dst, phase_offsets = color_directed_pairs(src_arr, dst_arr)
+        src_list = out_src.tolist()
+        dst_list = out_dst.tolist()
+        off_list = phase_offsets.tolist()
+        phases_native = tuple(
+            tuple(
+                zip(
+                    src_list[off_list[idx] : off_list[idx + 1]],
+                    dst_list[off_list[idx] : off_list[idx + 1]],
+                    strict=True,
+                )
+            )
+            for idx in range(len(off_list) - 1)
+        )
+        if not phases_native and include_empty_phase:
+            return ((),)
+        return phases_native
 
     remaining = set(pairs)
     phases: list[tuple[tuple[int, int], ...]] = []

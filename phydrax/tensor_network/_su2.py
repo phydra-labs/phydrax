@@ -11,6 +11,7 @@ from numbers import Integral
 from typing import NamedTuple
 
 import equinox as eqx
+import jax
 import jax.numpy as jnp
 import jax.scipy as jsp
 import numpy as np
@@ -244,37 +245,34 @@ def su2_wigner_6j(
     return prefactor * math.fsum(terms)
 
 
+@host_table_cache(max_entries=512, max_bytes=1048576)
+def _su2_recoupling_matrix_host(
+    a: int, b: int, c: int, target: int, /
+) -> tuple[tuple[int, ...], tuple[int, ...], np.ndarray]:
+    left_channels = tuple(e for e in su2_fusion(a, b) if _triangle(e, c, target))
+    right_channels = tuple(f for f in su2_fusion(b, c) if _triangle(a, f, target))
+    matrix = np.zeros((len(left_channels), len(right_channels)), dtype=np.float64)
+    if not matrix.size:
+        return left_channels, right_channels, matrix
+    phase = -1.0 if ((a + b + c + target) // 2) % 2 else 1.0
+    for ie, e in enumerate(left_channels):
+        for jf, f in enumerate(right_channels):
+            matrix[ie, jf] = (
+                phase
+                * math.sqrt((e + 1) * (f + 1))
+                * su2_wigner_6j(a, b, e, c, target, f)
+            )
+    return left_channels, right_channels, matrix
+
+
 def su2_recoupling_matrix(
     first: int, second: int, third: int, total: int, /
 ) -> tuple[tuple[int, ...], tuple[int, ...], Array]:
-    """F move from ((a b)e c)J to (a (b c)f)J via CG overlaps."""
+    """F move from ((a b)e c)J to (a (b c)f)J via Racah 6j recoupling."""
 
     a, b, c, target = map(_spin, (first, second, third, total))
-    left_channels = tuple(e for e in su2_fusion(a, b) if target in su2_fusion(e, c))
-    right_channels = tuple(f for f in su2_fusion(b, c) if target in su2_fusion(a, f))
-    matrix = jnp.zeros((len(left_channels), len(right_channels)), dtype=jnp.float64)
-    for ie, e in enumerate(left_channels):
-        cg_ab = su2_clebsch_gordan(a, b, e)
-        cg_ec = su2_clebsch_gordan(e, c, target)
-        for jf, f in enumerate(right_channels):
-            cg_bc = su2_clebsch_gordan(b, c, f)
-            cg_af = su2_clebsch_gordan(a, f, target)
-            overlap = jnp.asarray(0.0, dtype=jnp.float64)
-            for ia, ma in enumerate(range(-a, a + 1, 2)):
-                for ib, mb in enumerate(range(-b, b + 1, 2)):
-                    for ic, mc in enumerate(range(-c, c + 1, 2)):
-                        mt = ma + mb + mc
-                        if abs(mt) > target or (mt + target) % 2:
-                            continue
-                        me, mf = ma + mb, mb + mc
-                        overlap = overlap + (
-                            cg_ab[ia, ib, (me + e) // 2]
-                            * cg_ec[(me + e) // 2, ic, (mt + target) // 2]
-                            * cg_bc[ib, ic, (mf + f) // 2]
-                            * cg_af[ia, (mf + f) // 2, (mt + target) // 2]
-                        )
-            matrix = matrix.at[ie, jf].set(overlap / (target + 1))
-    return left_channels, right_channels, matrix
+    left_channels, right_channels, matrix = _su2_recoupling_matrix_host(a, b, c, target)
+    return left_channels, right_channels, jnp.asarray(matrix, dtype=jnp.float64)
 
 
 def su2_f_symbol(
@@ -288,10 +286,29 @@ def su2_f_symbol(
 ) -> Array:
     """Return one unitary F-move coefficient in the deterministic CG gauge."""
 
-    left, right, matrix = su2_recoupling_matrix(first, second, third, total)
+    a, b, c, target = map(_spin, (first, second, third, total))
+    left, right, matrix = _su2_recoupling_matrix_host(a, b, c, target)
     if left_channel not in left or right_channel not in right:
         raise ValueError("Requested SU2 F-symbol channel is forbidden.")
-    return matrix[left.index(left_channel), right.index(right_channel)]
+    return jnp.asarray(
+        matrix[left.index(left_channel), right.index(right_channel)],
+        dtype=jnp.float64,
+    )
+
+
+def _su2_f_scalar(
+    first: int,
+    second: int,
+    third: int,
+    total: int,
+    left_channel: int,
+    right_channel: int,
+    /,
+) -> float:
+    left, right, matrix = _su2_recoupling_matrix_host(first, second, third, total)
+    if left_channel not in left or right_channel not in right:
+        return 0.0
+    return float(matrix[left.index(left_channel), right.index(right_channel)])
 
 
 def _su2_f_value(
@@ -303,10 +320,11 @@ def _su2_f_value(
     right_channel: int,
     /,
 ) -> Array:
-    left, right, _ = su2_recoupling_matrix(first, second, third, total)
-    if left_channel not in left or right_channel not in right:
-        return jnp.asarray(0.0, dtype=jnp.float64)
-    return su2_f_symbol(first, second, third, total, left_channel, right_channel)
+    a, b, c, target = map(_spin, (first, second, third, total))
+    return jnp.asarray(
+        _su2_f_scalar(a, b, c, target, left_channel, right_channel),
+        dtype=jnp.float64,
+    )
 
 
 def su2_pentagon_residual(
@@ -319,79 +337,61 @@ def su2_pentagon_residual(
         (e, f)
         for e in su2_fusion(a, b)
         for f in su2_fusion(e, c)
-        if target in su2_fusion(f, d)
+        if _triangle(f, d, target)
     )
     tree_one = tuple(
         (g, f)
         for g in su2_fusion(b, c)
         for f in su2_fusion(a, g)
-        if target in su2_fusion(f, d)
+        if _triangle(f, d, target)
     )
     tree_two = tuple(
         (g, h)
         for g in su2_fusion(b, c)
         for h in su2_fusion(g, d)
-        if target in su2_fusion(a, h)
+        if _triangle(a, h, target)
     )
     tree_three = tuple(
         (i, h)
         for i in su2_fusion(c, d)
         for h in su2_fusion(b, i)
-        if target in su2_fusion(a, h)
+        if _triangle(a, h, target)
     )
     tree_four = tuple(
         (e, i)
         for e in su2_fusion(a, b)
         for i in su2_fusion(c, d)
-        if target in su2_fusion(e, i)
+        if _triangle(e, i, target)
     )
-    zero_to_one = jnp.asarray(
-        tuple(
-            tuple(
-                _su2_f_value(a, b, c, f, e, g) if f == source_f else 0.0
-                for e, source_f in tree_zero
-            )
-            for g, f in tree_one
-        )
+    zero_to_one = np.zeros((len(tree_one), len(tree_zero)), dtype=np.float64)
+    for row, (g, f) in enumerate(tree_one):
+        for col, (e, source_f) in enumerate(tree_zero):
+            if f == source_f:
+                zero_to_one[row, col] = _su2_f_scalar(a, b, c, f, e, g)
+    one_to_two = np.zeros((len(tree_two), len(tree_one)), dtype=np.float64)
+    for row, (g, h) in enumerate(tree_two):
+        for col, (source_g, f) in enumerate(tree_one):
+            if g == source_g:
+                one_to_two[row, col] = _su2_f_scalar(a, g, d, target, f, h)
+    two_to_three = np.zeros((len(tree_three), len(tree_two)), dtype=np.float64)
+    for row, (i, h) in enumerate(tree_three):
+        for col, (g, source_h) in enumerate(tree_two):
+            if h == source_h:
+                two_to_three[row, col] = _su2_f_scalar(b, c, d, h, g, i)
+    zero_to_four = np.zeros((len(tree_four), len(tree_zero)), dtype=np.float64)
+    for row, (e, i) in enumerate(tree_four):
+        for col, (source_e, f) in enumerate(tree_zero):
+            if e == source_e:
+                zero_to_four[row, col] = _su2_f_scalar(e, c, d, target, f, i)
+    four_to_three = np.zeros((len(tree_three), len(tree_four)), dtype=np.float64)
+    for row, (i, h) in enumerate(tree_three):
+        for col, (e, source_i) in enumerate(tree_four):
+            if i == source_i:
+                four_to_three[row, col] = _su2_f_scalar(a, b, i, target, e, h)
+    first_path = (
+        jnp.asarray(two_to_three) @ jnp.asarray(one_to_two) @ jnp.asarray(zero_to_one)
     )
-    one_to_two = jnp.asarray(
-        tuple(
-            tuple(
-                _su2_f_value(a, g, d, target, f, h) if g == source_g else 0.0
-                for source_g, f in tree_one
-            )
-            for g, h in tree_two
-        )
-    )
-    two_to_three = jnp.asarray(
-        tuple(
-            tuple(
-                _su2_f_value(b, c, d, h, g, i) if h == source_h else 0.0
-                for g, source_h in tree_two
-            )
-            for i, h in tree_three
-        )
-    )
-    zero_to_four = jnp.asarray(
-        tuple(
-            tuple(
-                _su2_f_value(e, c, d, target, f, i) if e == source_e else 0.0
-                for source_e, f in tree_zero
-            )
-            for e, i in tree_four
-        )
-    )
-    four_to_three = jnp.asarray(
-        tuple(
-            tuple(
-                _su2_f_value(a, b, i, target, e, h) if i == source_i else 0.0
-                for e, source_i in tree_four
-            )
-            for i, h in tree_three
-        )
-    )
-    first_path = two_to_three @ one_to_two @ zero_to_one
-    second_path = four_to_three @ zero_to_four
+    second_path = jnp.asarray(four_to_three) @ jnp.asarray(zero_to_four)
     return jnp.linalg.norm(first_path - second_path)
 
 
@@ -546,32 +546,43 @@ def contract_su2_reduced(
     )
     output_sectors: list[tuple[int, ...]] = []
     output_blocks: list[Array] = []
-    scalar = jnp.asarray(0.0, dtype=jnp.result_type(left.blocks[0], right.blocks[0]))
+    output_sector_index: dict[tuple[int, ...], int] = {}
+    scalar_dtype = (
+        jnp.result_type(left.blocks[0], right.blocks[0])
+        if left.blocks and right.blocks
+        else jnp.float64
+    )
+    scalar = jnp.asarray(0.0, dtype=scalar_dtype)
+    left_labels = list(range(left_rank))
+    right_labels = [la if axis == ra else left_rank + axis for axis in range(right_rank)]
+    output_labels = list(left_free) + [left_rank + axis for axis in right_free]
+    right_by_ordinal: dict[int, list[tuple[tuple[int, ...], Array]]] = {}
+    for rs, rb in zip(right.sectors, right.blocks, strict=True):
+        right_free_sector = tuple(rs[index] for index in right_free)
+        right_by_ordinal.setdefault(rs[ra], []).append((right_free_sector, rb))
+    contracted_spins = left.legs[la].twice_spins
     for ls, lb in zip(left.sectors, left.blocks, strict=True):
-        for rs, rb in zip(right.sectors, right.blocks, strict=True):
-            if ls[la] != rs[ra]:
-                continue
-            spin = left.legs[la].twice_spins[ls[la]]
-            left_labels = list(range(lb.ndim))
-            right_labels = [
-                la if axis == ra else lb.ndim + axis for axis in range(rb.ndim)
-            ]
-            output_labels = [axis for axis in left_labels if axis != la] + [
-                lb.ndim + axis for axis in range(rb.ndim) if axis != ra
-            ]
-            contribution = (spin + 1) * ein.contract(
+        ordinal = ls[la]
+        matching_right = right_by_ordinal.get(ordinal)
+        if not matching_right:
+            continue
+        spin_weight = contracted_spins[ordinal] + 1
+        left_free_sector = tuple(ls[index] for index in left_free)
+        for right_free_sector, rb in matching_right:
+            contribution = spin_weight * ein.contract(
                 lb, left_labels, rb, right_labels, output_labels
             )
             if not output_legs:
                 scalar = scalar + contribution
                 continue
-            sector = tuple(ls[index] for index in left_free) + tuple(
-                rs[index] for index in right_free
-            )
-            if sector in output_sectors:
-                index = output_sectors.index(sector)
-                output_blocks[index] = output_blocks[index] + contribution
+            sector = left_free_sector + right_free_sector
+            existing_index = output_sector_index.get(sector)
+            if existing_index is not None:
+                output_blocks[existing_index] = (
+                    output_blocks[existing_index] + contribution
+                )
             else:
+                output_sector_index[sector] = len(output_sectors)
                 output_sectors.append(sector)
                 output_blocks.append(contribution)
     if not output_legs:
@@ -615,20 +626,34 @@ def truncate_su2_multiplets(
             for spin, value in zip(spins, spectra, strict=True)
         )
     )
+    protected_set = set(protected)
     selected = jnp.zeros(flat.shape, dtype=jnp.bool_)
     used = jnp.asarray(0, dtype=jnp.int32)
     cursor = 0
     for spin, values in zip(spins, spectra, strict=True):
-        if spin in protected and values.shape[0] > 0:
+        if spin in protected_set and values.shape[0] > 0:
             index = cursor + jnp.argmax(jnp.abs(values))
             selected = selected.at[index].set(True)
             used = used + spin + 1
         cursor += values.shape[0]
     order = jnp.argsort(-jnp.abs(flat), stable=True)
-    for index in order:
-        take = (~selected[index]) & (used + costs[index] <= maximum)
-        selected = selected.at[index].set(selected[index] | take)
-        used = jnp.where(take, used + costs[index], used)
+    ordered_preselected = selected[order]
+    ordered_costs = costs[order]
+
+    def _greedy_step(
+        current_used: Array, item: tuple[Array, Array]
+    ) -> tuple[Array, Array]:
+        already_selected, cost = item
+        take = (~already_selected) & (current_used + cost <= maximum)
+        next_used = jnp.where(take, current_used + cost, current_used)
+        return next_used, already_selected | take
+
+    used, ordered_selected = jax.lax.scan(
+        _greedy_step,
+        used,
+        (ordered_preselected, ordered_costs),
+    )
+    selected = jnp.zeros(flat.shape, dtype=jnp.bool_).at[order].set(ordered_selected)
     masks, counts = [], []
     cursor = 0
     for values in spectra:
@@ -636,8 +661,11 @@ def truncate_su2_multiplets(
         masks.append(mask)
         counts.append(jnp.sum(mask.astype(jnp.int32)))
         cursor += values.shape[0]
+    spin_to_idx: dict[int, int] = {}
+    for idx, spin in enumerate(spins):
+        spin_to_idx.setdefault(spin, idx)
     checks = tuple(
-        jnp.any(masks[spins.index(spin)]) if spin in spins else jnp.asarray(False)
+        jnp.any(masks[spin_to_idx[spin]]) if spin in spin_to_idx else jnp.asarray(False)
         for spin in protected
     )
     protected_ok = (

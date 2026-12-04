@@ -658,8 +658,14 @@ def _pullback_metrics(
                 jacobians[singular_positions] = (
                     2.0 * radial_speeds[:, None, None] * base_frame[None, :, :]
                 )
-        value = np.swapaxes(jacobians, 1, 2) @ physical[rows] @ jacobians
-        result[rows] = 0.5 * (value + np.swapaxes(value, 1, 2))
+        from .._meshcore._wave2_meshing import metric2d_pullback
+
+        native = metric2d_pullback(jacobians, physical[rows])
+        if native is not None:
+            result[rows] = native[0]
+        else:
+            value = np.swapaxes(jacobians, 1, 2) @ physical[rows] @ jacobians
+            result[rows] = 0.5 * (value + np.swapaxes(value, 1, 2))
     return result
 
 

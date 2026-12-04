@@ -1143,12 +1143,95 @@ def _complete_mixed_identity_domains(
     return None
 
 
+def _try_native_close_templates(
+    cells: list[_Cell],
+    domains: list[list[_Template]],
+    interfaces: list[tuple[int, int, int, int, dict[int, int] | None]],
+    cache: dict[tuple[int, int], tuple[_FaceSignature, ...]],
+    /,
+) -> tuple[bool, list[_Template], int] | None:
+    from .._meshcore._wave2_meshing import mixed_close_templates
+
+    cell_count = len(cells)
+    if cell_count == 0:
+        return None
+    cell_ids = np.asarray([cell.identifier for cell in cells], dtype=np.int64)
+    domain_offsets = np.empty((cell_count + 1,), dtype=np.int64)
+    domain_offsets[0] = 0
+    ident_list: list[int] = []
+    for idx, values in enumerate(domains):
+        domain_offsets[idx + 1] = domain_offsets[idx] + len(values)
+        ident_list.extend(1 if value.index == 0 else 0 for value in values)
+    domain_is_identity = np.asarray(ident_list, dtype=np.int32)
+
+    iface_count = len(interfaces)
+    iface_left = np.empty((iface_count,), dtype=np.int64)
+    iface_right = np.empty((iface_count,), dtype=np.int64)
+    left_sig_offsets = np.empty((iface_count + 1,), dtype=np.int64)
+    right_sig_offsets = np.empty((iface_count + 1,), dtype=np.int64)
+    left_sig_offsets[0] = 0
+    right_sig_offsets[0] = 0
+    left_sig_list: list[int] = []
+    right_sig_list: list[int] = []
+    for idx, (left, left_facet, right, right_facet, vertex_map) in enumerate(interfaces):
+        iface_left[idx] = left
+        iface_right[idx] = right
+        sig_table: dict[_FaceSignature, int] = {}
+        for value in domains[left]:
+            trace = _face_signature(cells[left], value, left_facet, cache, left)
+            code = sig_table.get(trace)
+            if code is None:
+                code = len(sig_table)
+                sig_table[trace] = code
+            left_sig_list.append(code)
+        left_sig_offsets[idx + 1] = len(left_sig_list)
+        for value in domains[right]:
+            trace = _face_signature(cells[right], value, right_facet, cache, right)
+            trace = _transport_mixed_face_signature(trace, vertex_map)
+            code = sig_table.get(trace)
+            if code is None:
+                code = len(sig_table)
+                sig_table[trace] = code
+            right_sig_list.append(code)
+        right_sig_offsets[idx + 1] = len(right_sig_list)
+
+    native = mixed_close_templates(
+        cell_ids,
+        domain_offsets,
+        domain_is_identity,
+        iface_left,
+        iface_right,
+        left_sig_offsets,
+        np.asarray(left_sig_list, dtype=np.int64),
+        right_sig_offsets,
+        np.asarray(right_sig_list, dtype=np.int64),
+    )
+    if native is None:
+        return None
+    solved, chosen_slots, steps = native
+    if not solved:
+        return False, [], steps
+    return (
+        True,
+        [domains[idx][int(chosen_slots[idx])] for idx in range(cell_count)],
+        steps,
+    )
+
+
 def _close_templates(
     cells: list[_Cell],
     domains: list[list[_Template]],
     interfaces: list[tuple[int, int, int, int, dict[int, int] | None]],
 ) -> tuple[list[_Template], int]:
     cache: dict[tuple[int, int], tuple[_FaceSignature, ...]] = {}
+    native = _try_native_close_templates(cells, domains, interfaces, cache)
+    if native is not None:
+        solved, result, steps = native
+        if solved:
+            return result, steps
+        raise MixedTemplateClosureError(
+            "No family-preserving reference templates close the marked shared-face signatures."
+        )
     incident: list[list[int]] = [[] for _ in cells]
     for index, (left, _, right, _, _) in enumerate(interfaces):
         incident[left].append(index)

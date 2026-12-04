@@ -87,6 +87,11 @@ def _segments_intersect(
 def _classify_polygon(
     vertices: np.ndarray, points: np.ndarray, tolerance: float
 ) -> np.ndarray:
+    from ..._meshcore._wave2_meshing import iga_uv_classify_polygon
+
+    native = iga_uv_classify_polygon(vertices, points, tolerance)
+    if native is not None:
+        return native
     result = np.full(points.shape[0], _OUTSIDE, dtype=np.int8)
     for point_index, point in enumerate(points):
         winding = 0
@@ -128,22 +133,28 @@ class UVTrimLoop(StrictModule, NonTrainableState):
         tolerance = float(64.0 * np.finfo(np.float64).eps * scale)
         if np.any(np.linalg.norm(edges, axis=1) <= tolerance):
             raise ValueError("UV trim loops cannot contain zero-length edges.")
-        count = vertices_.shape[0]
-        for first in range(count):
-            for second in range(first + 1, count):
-                if (
-                    second in (first, (first + 1) % count)
-                    or first == (second + 1) % count
-                ):
-                    continue
-                if _segments_intersect(
-                    vertices_[first],
-                    vertices_[(first + 1) % count],
-                    vertices_[second],
-                    vertices_[(second + 1) % count],
-                    tolerance,
-                ):
-                    raise ValueError("UV trim loops must be simple.")
+        from ..._meshcore._wave2_meshing import iga_uv_loops_intersect
+
+        self_hit = iga_uv_loops_intersect(vertices_, None, tolerance)
+        if self_hit is True:
+            raise ValueError("UV trim loops must be simple.")
+        if self_hit is None:
+            count = vertices_.shape[0]
+            for first in range(count):
+                for second in range(first + 1, count):
+                    if (
+                        second in (first, (first + 1) % count)
+                        or first == (second + 1) % count
+                    ):
+                        continue
+                    if _segments_intersect(
+                        vertices_[first],
+                        vertices_[(first + 1) % count],
+                        vertices_[second],
+                        vertices_[(second + 1) % count],
+                        tolerance,
+                    ):
+                        raise ValueError("UV trim loops must be simple.")
         twice_area = float(
             np.sum(
                 vertices_[:, 0] * np.roll(vertices_[:, 1], -1)
@@ -249,14 +260,24 @@ class UVTrimmedSurface(StrictModule, NonTrainableState):
                 _classify_polygon(outer_vertices, hole_vertices, tolerance) != _INSIDE
             ):
                 raise ValueError("Every hole must lie strictly inside the outer loop.")
+            from ..._meshcore._wave2_meshing import iga_uv_loops_intersect
+
             for other in holes[:hole_index]:
                 other_vertices = np.asarray(other.vertices)
-                for edge_index, a in enumerate(hole_vertices):
-                    b = hole_vertices[(edge_index + 1) % hole_vertices.shape[0]]
-                    for other_index, c in enumerate(other_vertices):
-                        d = other_vertices[(other_index + 1) % other_vertices.shape[0]]
-                        if _segments_intersect(a, b, c, d, tolerance):
-                            raise ValueError("Trim holes must be pairwise disjoint.")
+                pair_hit = iga_uv_loops_intersect(
+                    hole_vertices, other_vertices, tolerance
+                )
+                if pair_hit is True:
+                    raise ValueError("Trim holes must be pairwise disjoint.")
+                if pair_hit is None:
+                    for edge_index, a in enumerate(hole_vertices):
+                        b = hole_vertices[(edge_index + 1) % hole_vertices.shape[0]]
+                        for other_index, c in enumerate(other_vertices):
+                            d = other_vertices[
+                                (other_index + 1) % other_vertices.shape[0]
+                            ]
+                            if _segments_intersect(a, b, c, d, tolerance):
+                                raise ValueError("Trim holes must be pairwise disjoint.")
                 if (
                     _classify_polygon(other_vertices, hole_vertices[:1], tolerance)[0]
                     != _OUTSIDE
@@ -486,6 +507,16 @@ def _clip_polygon_axis(
 
 
 def _clip_polygon_box(polygon: np.ndarray, bounds: np.ndarray) -> np.ndarray:
+    from ..._meshcore._wave2_meshing import iga_uv_clip_polygons_box
+
+    if polygon.shape[0] > 0:
+        native = iga_uv_clip_polygons_box(
+            np.asarray([0, polygon.shape[0]], dtype=np.int64),
+            polygon,
+            bounds.reshape((1, 4)),
+        )
+        if native is not None:
+            return native[1]
     result = polygon
     result = _clip_polygon_axis(result, 0, bounds[0, 0], True)
     result = _clip_polygon_axis(result, 0, bounds[0, 1], False)
@@ -959,9 +990,26 @@ def build_trimmed_surface_quadrature(
     triangle_leaves = 0
     parametric_measure = 0.0
     loops = (surface.outer,) + surface.holes
+    from ..._meshcore._wave2_meshing import iga_uv_clip_polygons_box
+
+    loop_arrays = [np.asarray(loop.vertices, dtype=np.float64) for loop in loops]
+    loop_offsets = np.zeros((len(loops) + 1,), dtype=np.int64)
+    for loop_idx, loop_verts in enumerate(loop_arrays):
+        loop_offsets[loop_idx + 1] = loop_offsets[loop_idx] + loop_verts.shape[0]
+    batched_clip = iga_uv_clip_polygons_box(
+        loop_offsets,
+        np.concatenate(loop_arrays, axis=0),
+        bounds.reshape((-1, 4)),
+    )
     for cell_id, cell in enumerate(bounds):
-        for loop in loops:
-            polygon = _clip_polygon_box(np.asarray(loop.vertices), cell)
+        for loop_idx in range(len(loops)):
+            if batched_clip is not None:
+                pair_idx = cell_id * len(loops) + loop_idx
+                poly_start = batched_clip[0][pair_idx]
+                poly_stop = batched_clip[0][pair_idx + 1]
+                polygon = batched_clip[1][poly_start:poly_stop]
+            else:
+                polygon = _clip_polygon_box(loop_arrays[loop_idx], cell)
             if polygon.shape[0] < 3:
                 continue
             polygon_area = 0.5 * float(

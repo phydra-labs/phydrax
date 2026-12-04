@@ -13,6 +13,9 @@ from ._common import (
     _atom_shape,
     _empty_index_sets,
     _index_sets,
+    _native_get_id,
+    _native_set_id,
+    _native_store,
     _numel,
     _union_all,
     IndexSet,
@@ -47,9 +50,19 @@ def _prop_reduce(eqn: JaxprEqn, state_indices: StateIndices) -> None:
     https://docs.jax.dev/en/latest/_autosummary/jax.lax.reduce_min.html
     https://docs.jax.dev/en/latest/_autosummary/jax.lax.reduce_prod.html
     """
-    in_indices = _index_sets(state_indices, eqn.invars[0])
     axes = eqn.params.get("axes", ())
     in_shape = _atom_shape(eqn.invars[0])
+    store = _native_store(state_indices)
+    if store is not None:
+        in_id = _native_get_id(state_indices, eqn.invars[0])
+        _native_set_id(
+            state_indices,
+            eqn.outvars[0],
+            store.reduce(in_id, in_shape, tuple(axes)),
+        )
+        return
+
+    in_indices = _index_sets(state_indices, eqn.invars[0])
 
     # Full reduction: single output depends on all inputs
     if len(axes) == len(in_shape):
@@ -91,7 +104,13 @@ def _prop_bitwise_reduce(
     that validity predicates built from static index arrays (e.g. Equinox bounds
     checks) keep their branch selection resolvable downstream.
     """
-    state_indices[eqn.outvars[0]] = _empty_index_sets(_atom_numel(eqn.outvars[0]))
+    store = _native_store(state_indices)
+    if store is not None:
+        _native_set_id(
+            state_indices, eqn.outvars[0], store.empty(_atom_numel(eqn.outvars[0]))
+        )
+    else:
+        state_indices[eqn.outvars[0]] = _empty_index_sets(_atom_numel(eqn.outvars[0]))
     value = _atom_const_val(eqn.invars[0], state_consts)
     if value is not None:
         state_consts[eqn.outvars[0]] = np.asarray(

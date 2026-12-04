@@ -29,6 +29,10 @@ from jax.typing import ArrayLike, DTypeLike
 
 from phydrax.typing import PyTree
 
+from ..._compute._coloring import (
+    color_hypergraph_degree,
+    coloring_compute_available,
+)
 from ..._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from ..._strict import StrictModule
 from ..._trainable import NonTrainableState
@@ -823,8 +827,28 @@ def _greedy_color_blocks(
     body_degree: dict[int, int],
     /,
 ) -> tuple[np.ndarray, list[int]]:
+    num_items = len(block_bodies)
+    if num_items == 0:
+        return np.empty((0,), dtype=np.int32), [0]
+    if coloring_compute_available():
+        body_to_res = {bid: idx for idx, bid in enumerate(body_degree)}
+        offsets = np.empty((num_items + 1,), dtype=np.int64)
+        offsets[0] = 0
+        flat_res: list[int] = []
+        for idx, incident in enumerate(block_bodies):
+            for bid in incident:
+                flat_res.append(body_to_res[bid])
+            offsets[idx + 1] = len(flat_res)
+        _, order, color_offsets, _ = color_hypergraph_degree(
+            num_items,
+            len(body_to_res),
+            offsets,
+            np.asarray(flat_res, dtype=np.int32),
+        )
+        return order, color_offsets.tolist()
+
     priority = sorted(
-        range(len(block_bodies)),
+        range(num_items),
         key=lambda i: (
             -max((body_degree[b] for b in block_bodies[i]), default=0),
             i,

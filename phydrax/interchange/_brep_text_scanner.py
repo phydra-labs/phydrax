@@ -13,6 +13,7 @@ from typing import Any, Literal, TypeAlias
 
 import numpy as np
 
+from .._meshcore import _codecs as _native_codecs
 from ..geometry.brep._patches import (
     AbstractCurve,
     AbstractSurfacePatch,
@@ -776,6 +777,8 @@ class _Decoded:
     shapes: dict[int, _TShape]
     root: _Reference
     derived: dict[str, int]
+    native_reachable: np.ndarray | None = None
+    native_free_shape: np.ndarray | None = None
 
 
 def _read_locations(scanner: _Scanner, factor: float) -> list[RigidPlacement]:
@@ -1006,7 +1009,637 @@ def _read_reference(scanner: _Scanner, count: int, owner: int | None) -> _Refere
     return _Reference(orientation, number, location)
 
 
+_NATIVE_VERSIONS: dict[int, BRepTextVersion] = {1: "V1", 2: "V2", 3: "V3"}
+_NATIVE_ORIENTATIONS: tuple[str, ...] = ("+", "-", "i", "e")
+
+
+def _native_direction(vec: np.ndarray, label: str) -> np.ndarray:
+    norm = float(np.linalg.norm(vec))
+    if not norm > 0.0:
+        raise refuse(
+            "malformed",
+            label,
+            f"{label}.direction must have positive norm; got norm={norm!r}",
+        )
+    return vec if _unit_speed(vec) == 1.0 else vec / norm
+
+
+def _native_spline_axis(
+    values: np.ndarray,
+    multiplicities: list[int],
+    degree: int,
+    poles: int,
+    periodic: bool,
+    label: str,
+    payload_len: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    if np.any(np.diff(values) <= 0.0):
+        raise refuse(
+            "malformed", label, f"{label}.knots must strictly increase; got {values!r}"
+        )
+    if not periodic:
+        if sum(multiplicities) != poles + degree + 1:
+            raise refuse(
+                "malformed",
+                label,
+                f"{label}.multiplicities must sum to poles + degree + 1; got sum={sum(multiplicities)}, poles={poles}, degree={degree}",
+            )
+        return _expanded_knots(values, multiplicities), np.arange(poles)
+    seam = multiplicities[0]
+    if (
+        seam != multiplicities[-1]
+        or max(multiplicities) > degree
+        or sum(multiplicities[:-1]) != poles
+    ):
+        raise refuse(
+            "malformed",
+            label,
+            f"{label}.periodic_multiplicities must match at the seam, not exceed degree and sum without the final seam to poles; got multiplicities={multiplicities!r}, degree={degree}, poles={poles}",
+        )
+    padding = degree + 1 - seam
+    total_knots = sum(multiplicities) + 2 * padding
+    expanded_poles = total_knots - degree - 1
+    if total_knots + expanded_poles > payload_len:
+        raise refuse(
+            "malformed",
+            label,
+            f"{label}.declared_payload_count exceeds source payload bytes",
+        )
+    base = _expanded_knots(values, multiplicities)
+    period = float(values[-1] - values[0])
+    before = base[:-seam][-padding:] - period
+    after = base[seam:][:padding] + period
+    expanded = np.concatenate((before, base, after))
+    if not np.all(np.isfinite(expanded)):
+        raise refuse(
+            "malformed",
+            label,
+            f"{label}.expanded_knots must remain finite; got first={expanded[0]!r}, last={expanded[-1]!r}, period={period!r}",
+        )
+    return expanded, np.arange(expanded_poles) % poles
+
+
+def _hydrate_native_curve(
+    row: np.void,
+    native: _native_codecs.NativeBrepTextParsed,
+    factor: float,
+    label: str,
+    payload_len: int,
+) -> _Carrier:
+    kind = int(row["kind"])
+    dim = int(row["dimension"])
+    r_off = int(row["real_offset"])
+    r_cnt = int(row["real_count"])
+    i_off = int(row["int_offset"])
+    i_cnt = int(row["int_count"])
+    reals = native.real_arena[r_off : r_off + r_cnt]
+    ints = native.int_arena[i_off : i_off + i_cnt]
+
+    match kind:
+        case 1:
+            pt = reals[:dim] * factor
+            direction = _native_direction(reals[dim : 2 * dim], label)
+            result = _Carrier(label, LineCurve(pt, direction), parameter_factor=factor)
+        case 2 | 3 | 4 | 5:
+            center = reals[:dim] * factor
+            if dim == 3:
+                normal = _native_direction(reals[3:6], label)
+                first = _native_direction(reals[6:9], label)
+                second = _native_direction(reals[9:12], label)
+                p_start = 12
+                if np.max(np.abs(np.cross(first, second) - normal)) > 1.0e-9:
+                    raise refuse(
+                        "malformed",
+                        label,
+                        f"{label}.frame must have cross(first_axis, second_axis) equal normal within 1e-9",
+                    )
+            else:
+                first = _native_direction(reals[2:4], label)
+                second = _native_direction(reals[4:6], label)
+                p_start = 6
+            if kind == 2:
+                result = _Carrier(
+                    label,
+                    CircleCurve(center, first, second, float(reals[p_start]) * factor),
+                )
+            elif kind == 4:
+                result = _Carrier(
+                    label,
+                    ParabolaCurve(center, first, second, float(reals[p_start]) * factor),
+                    parameter_factor=factor,
+                )
+            else:
+                major = float(reals[p_start]) * factor
+                minor = float(reals[p_start + 1]) * factor
+                conic = (
+                    EllipseCurve(center, first, second, major, minor)
+                    if kind == 3
+                    else HyperbolaCurve(center, first, second, major, minor)
+                )
+                result = _Carrier(label, conic)
+        case 6:
+            rational = bool(row["rational"])
+            degree = int(row["degree"])
+            poles = int(row["pole_count"])
+            stride = dim + (1 if rational else 0)
+            packed = reals[: poles * stride].reshape((poles, stride))
+            points = packed[:, :dim] * factor
+            weights = (
+                packed[:, dim].copy() if rational else np.ones((poles,), dtype=np.float64)
+            )
+            knots = np.concatenate(
+                (
+                    np.zeros(degree + 1, dtype=np.float64),
+                    np.ones(degree + 1, dtype=np.float64),
+                )
+            )
+            result = _Carrier(label, BSplineCurve(points, weights, knots, degree))
+        case 7:
+            rational = bool(row["rational"])
+            periodic = bool(row["periodic"])
+            degree = int(row["degree"])
+            poles = int(row["pole_count"])
+            knots_n = int(row["knot_count"])
+            stride = dim + (1 if rational else 0)
+            pole_reals = poles * stride
+            packed = reals[:pole_reals].reshape((poles, stride))
+            points = packed[:, :dim] * factor
+            weights = (
+                packed[:, dim].copy() if rational else np.ones((poles,), dtype=np.float64)
+            )
+            knot_vals = reals[pole_reals : pole_reals + knots_n]
+            mults = [int(v) for v in ints.tolist()]
+            expanded, indices = _native_spline_axis(
+                knot_vals, mults, degree, poles, periodic, label, payload_len
+            )
+            result = _Carrier(
+                label, BSplineCurve(points[indices], weights[indices], expanded, degree)
+            )
+        case _:
+            raise refuse(
+                "malformed",
+                label,
+                f"{label}.curve_kind must be between 1 and 9; got {kind}",
+            )
+
+    w_off = int(row["wrapper_offset"])
+    w_cnt = int(row["wrapper_count"])
+    for wi in range(w_off + w_cnt - 1, w_off - 1, -1):
+        wrow = native.curve_wrappers[wi]
+        wkind = int(wrow["kind"])
+        if wkind == 8:
+            bounds = (
+                float(wrow["param0"]) * result.parameter_factor,
+                float(wrow["param1"]) * result.parameter_factor,
+            )
+            if not bounds[1] > bounds[0]:
+                raise refuse(
+                    "malformed",
+                    label,
+                    f"{label}.trim must have increasing endpoints; got {bounds!r}",
+                )
+            if result.trim is not None:
+                bounds = (
+                    max(bounds[0], result.trim[0]),
+                    min(bounds[1], result.trim[1]),
+                )
+                if not bounds[1] > bounds[0]:
+                    raise refuse(
+                        "malformed",
+                        label,
+                        f"{label}.trim must overlap its basis trim; got intersection={bounds!r}",
+                    )
+            result = _Carrier(
+                label,
+                result.value,
+                result.refusal,
+                bounds,
+                parameter_factor=result.parameter_factor,
+            )
+        else:
+            dist = float(wrow["param0"]) * factor
+            wdir = (
+                _native_direction(np.asarray(wrow["direction"], dtype=np.float64), label)
+                if int(wrow["has_direction"]) != 0
+                else None
+            )
+            if result.refusal is not None:
+                result = _Carrier(
+                    label,
+                    None,
+                    result.refusal,
+                    result.trim,
+                    parameter_factor=result.parameter_factor,
+                )
+            elif not isinstance(result.value, AbstractCurve):
+                raise refuse(
+                    "malformed",
+                    label,
+                    f"{label}.offset_basis must be a curve; got {type(result.value).__name__}",
+                )
+            else:
+                result = _Carrier(
+                    label,
+                    OffsetCurve(result.value, dist, wdir),
+                    trim=result.trim,
+                    parameter_factor=result.parameter_factor,
+                )
+    return result
+
+
+def _hydrate_native_surface(
+    row: np.void,
+    native: _native_codecs.NativeBrepTextParsed,
+    factor: float,
+    label: str,
+    payload_len: int,
+) -> _Carrier:
+    kind = int(row["kind"])
+    r_off = int(row["real_offset"])
+    r_cnt = int(row["real_count"])
+    i_off = int(row["int_offset"])
+    i_cnt = int(row["int_count"])
+    reals = native.real_arena[r_off : r_off + r_cnt]
+    ints = native.int_arena[i_off : i_off + i_cnt]
+
+    match kind:
+        case 1 | 2 | 3 | 4 | 5:
+            origin = reals[0:3] * factor
+            axis = _native_direction(reals[3:6], label)
+            first = _native_direction(reals[6:9], label)
+            second = _native_direction(reals[9:12], label)
+            cross = np.cross(first, second)
+            if min(np.max(np.abs(cross - axis)), np.max(np.abs(cross + axis))) > 1.0e-9:
+                raise refuse(
+                    "malformed",
+                    label,
+                    f"{label}.frame must have cross(first_axis, second_axis) equal axis or its negative within 1e-9",
+                )
+            match kind:
+                case 1:
+                    result = _Carrier(
+                        label,
+                        PlanePatch(origin, first, second),
+                        u_factor=factor,
+                        v_factor=factor,
+                    )
+                case 2:
+                    result = _Carrier(
+                        label,
+                        CylinderPatch(
+                            origin, first, second, axis, float(reals[12]) * factor
+                        ),
+                        v_factor=factor,
+                    )
+                case 3:
+                    radius = float(reals[12]) * factor
+                    angle = float(reals[13])
+                    result = _Carrier(
+                        label,
+                        ConePatch(origin, first, second, axis, radius, angle),
+                        v_factor=factor * cos(angle),
+                    )
+                case 4:
+                    result = _Carrier(
+                        label,
+                        SpherePatch(
+                            origin, first, second, axis, float(reals[12]) * factor
+                        ),
+                    )
+                case 5:
+                    result = _Carrier(
+                        label,
+                        TorusPatch(
+                            origin,
+                            first,
+                            second,
+                            axis,
+                            float(reals[12]) * factor,
+                            float(reals[13]) * factor,
+                        ),
+                    )
+                case _:
+                    raise refuse(
+                        "malformed", label, f"Invalid analytic surface kind {kind}"
+                    )
+        case 6:
+            direction = _native_direction(reals[0:3], label)
+            basis = _hydrate_native_curve(
+                native.swept_curves[int(row["swept_curve_index"])],
+                native,
+                factor,
+                label,
+                payload_len,
+            )
+            if basis.value is None:
+                result = _unsupported(
+                    label,
+                    f"{label}.extrusion_basis must decode to a supported curve; got {basis.refusal!r}",
+                )
+            elif not isinstance(basis.value, AbstractCurve):
+                raise refuse(
+                    "malformed", label, f"{label}.extrusion_basis must be a curve"
+                )
+            else:
+                result = _Carrier(
+                    label,
+                    ExtrusionSurface(basis.value, direction),
+                    u_factor=basis.parameter_factor,
+                    v_factor=factor,
+                    surface_trim=None
+                    if basis.trim is None
+                    else (basis.trim[0], basis.trim[1], -np.inf, np.inf),
+                )
+        case 7:
+            origin = reals[0:3] * factor
+            direction = _native_direction(reals[3:6], label)
+            basis = _hydrate_native_curve(
+                native.swept_curves[int(row["swept_curve_index"])],
+                native,
+                factor,
+                label,
+                payload_len,
+            )
+            if basis.value is None:
+                result = _unsupported(
+                    label,
+                    f"{label}.revolution_basis must decode to a supported curve; got {basis.refusal!r}",
+                )
+            elif not isinstance(basis.value, AbstractCurve):
+                raise refuse(
+                    "malformed", label, f"{label}.revolution_basis must be a curve"
+                )
+            else:
+                result = _Carrier(
+                    label,
+                    RevolutionSurface(basis.value, origin, direction),
+                    v_factor=basis.parameter_factor,
+                    surface_trim=None
+                    if basis.trim is None
+                    else (-np.inf, np.inf, basis.trim[0], basis.trim[1]),
+                )
+        case 8:
+            rational = bool(row["u_rational"]) or bool(row["v_rational"])
+            u_deg = int(row["u_degree"])
+            v_deg = int(row["v_degree"])
+            count = (u_deg + 1) * (v_deg + 1)
+            stride = 4 if rational else 3
+            packed = reals[: count * stride].reshape((count, stride))
+            points = packed[:, :3] * factor
+            weights = (
+                packed[:, 3].copy() if rational else np.ones((count,), dtype=np.float64)
+            )
+            u_knots = np.repeat(np.asarray((0.0, 1.0), dtype=np.float64), u_deg + 1)
+            v_knots = np.repeat(np.asarray((0.0, 1.0), dtype=np.float64), v_deg + 1)
+            result = _Carrier(
+                label,
+                BSplineSurfacePatch(
+                    points.reshape(u_deg + 1, v_deg + 1, 3),
+                    weights.reshape(u_deg + 1, v_deg + 1),
+                    u_knots,
+                    v_knots,
+                    u_deg,
+                    v_deg,
+                    control_point_ids=np.arange(count).reshape(u_deg + 1, v_deg + 1),
+                ),
+            )
+        case 9:
+            rational = bool(row["u_rational"]) or bool(row["v_rational"])
+            u_per = bool(row["u_periodic"])
+            v_per = bool(row["v_periodic"])
+            u_deg = int(row["u_degree"])
+            v_deg = int(row["v_degree"])
+            u_poles = int(row["u_poles"])
+            v_poles = int(row["v_poles"])
+            u_cnt = int(row["u_knots"])
+            v_cnt = int(row["v_knots"])
+            p_total = u_poles * v_poles
+            stride = 4 if rational else 3
+            p_reals = p_total * stride
+            packed = reals[:p_reals].reshape((p_total, stride))
+            points = packed[:, :3] * factor
+            weights = (
+                packed[:, 3].copy() if rational else np.ones((p_total,), dtype=np.float64)
+            )
+            u_vals = reals[p_reals : p_reals + u_cnt]
+            v_vals = reals[p_reals + u_cnt : p_reals + u_cnt + v_cnt]
+            u_mults = [int(v) for v in ints[:u_cnt].tolist()]
+            v_mults = [int(v) for v in ints[u_cnt : u_cnt + v_cnt].tolist()]
+            u_exp, u_idx = _native_spline_axis(
+                u_vals, u_mults, u_deg, u_poles, u_per, label, payload_len
+            )
+            v_exp, v_idx = _native_spline_axis(
+                v_vals, v_mults, v_deg, v_poles, v_per, label, payload_len
+            )
+            if u_idx.size * v_idx.size * 4 + u_exp.size + v_exp.size > payload_len:
+                raise refuse(
+                    "malformed",
+                    label,
+                    f"{label}.declared_payload_count exceeds source payload bytes",
+                )
+            grid = points.reshape(u_poles, v_poles, 3)
+            wgrid = weights.reshape(u_poles, v_poles)
+            result = _Carrier(
+                label,
+                BSplineSurfacePatch(
+                    grid[u_idx[:, None], v_idx[None, :]],
+                    wgrid[u_idx[:, None], v_idx[None, :]],
+                    u_exp,
+                    v_exp,
+                    u_deg,
+                    v_deg,
+                    control_point_ids=np.arange(u_idx.size * v_idx.size).reshape(
+                        u_idx.size, v_idx.size
+                    ),
+                ),
+            )
+        case _:
+            raise refuse(
+                "malformed",
+                label,
+                f"{label}.surface_kind must be between 1 and 11; got {kind}",
+            )
+
+    w_off = int(row["wrapper_offset"])
+    w_cnt = int(row["wrapper_count"])
+    for wi in range(w_off + w_cnt - 1, w_off - 1, -1):
+        wrow = native.surface_wrappers[wi]
+        wkind = int(wrow["kind"])
+        if wkind == 10:
+            p = wrow["params"]
+            bounds = (
+                float(p[0]) * result.u_factor,
+                float(p[1]) * result.u_factor,
+                float(p[2]) * result.v_factor,
+                float(p[3]) * result.v_factor,
+            )
+            if result.surface_trim is not None:
+                inner = result.surface_trim
+                bounds = (
+                    max(bounds[0], inner[0]),
+                    min(bounds[1], inner[1]),
+                    max(bounds[2], inner[2]),
+                    min(bounds[3], inner[3]),
+                )
+            if not bounds[1] > bounds[0] or not bounds[3] > bounds[2]:
+                raise refuse(
+                    "malformed",
+                    label,
+                    f"{label}.surface_trim must have increasing bounds on both axes after basis intersection; got {bounds!r}",
+                )
+            result = _Carrier(
+                label,
+                result.value,
+                result.refusal,
+                u_factor=result.u_factor,
+                v_factor=result.v_factor,
+                surface_trim=bounds,
+            )
+        else:
+            dist = float(wrow["params"][0]) * factor
+            if result.value is None:
+                result = _unsupported(
+                    label,
+                    f"{label}.offset_basis must decode to a supported surface; got {result.refusal!r}",
+                )
+            elif not isinstance(result.value, AbstractSurfacePatch):
+                raise refuse(
+                    "malformed", label, f"{label}.offset_basis must be a surface"
+                )
+            else:
+                result = _Carrier(
+                    label,
+                    OffsetSurface(result.value, dist),
+                    u_factor=result.u_factor,
+                    v_factor=result.v_factor,
+                    surface_trim=result.surface_trim,
+                )
+    return result
+
+
+def _decode_native(data: bytes, factor: float) -> _Decoded | None:
+    native = _native_codecs.brep_text_parse(data)
+    if native is None:
+        return None
+    if native.error_kind is not _native_codecs.MeshIoErrorKind.NONE:
+        reason = (
+            "dangling-reference"
+            if native.error_kind is _native_codecs.MeshIoErrorKind.DANGLING_REF
+            else "cyclic-reference"
+            if native.error_kind is _native_codecs.MeshIoErrorKind.CYCLIC_REF
+            else "malformed"
+        )
+        raise refuse(reason, native.error_entity or "header", native.error_message)
+
+    payload_len = len(data)
+    version = _NATIVE_VERSIONS[native.version]
+    locations = [RigidPlacement.identity()]
+    for idx, lrow in enumerate(native.locations, start=1):
+        lbl = f"Locations#{idx}"
+        if int(lrow["kind"]) == 1:
+            mat = np.asarray(lrow["matrix"], dtype=np.float64).reshape((3, 4)).copy()
+            mat[:, 3] *= factor
+            locations.append(RigidPlacement.from_matrix(mat, lbl))
+        else:
+            placement = RigidPlacement.identity()
+            f_off = int(lrow["factor_offset"])
+            f_cnt = int(lrow["factor_count"])
+            for j in range(f_off, f_off + f_cnt):
+                frow = native.location_factors[j]
+                placement = (
+                    locations[int(frow["factor_index"])]
+                    .power(int(frow["power"]))
+                    .compose(placement)
+                )
+            locations.append(placement)
+
+    curves2d = [
+        _hydrate_native_curve(row, native, 1.0, f"Curve2ds#{i + 1}", payload_len)
+        for i, row in enumerate(native.curves2d)
+    ]
+    curves = [
+        _hydrate_native_curve(row, native, factor, f"Curves#{i + 1}", payload_len)
+        for i, row in enumerate(native.curves3d)
+    ]
+    surfaces = [
+        _hydrate_native_surface(row, native, factor, f"Surfaces#{i + 1}", payload_len)
+        for i, row in enumerate(native.surfaces)
+    ]
+    derived = {
+        "Polygon3D": native.derived_polygon3d,
+        "PolygonOnTriangulations": native.derived_polygon_on_tri,
+        "Triangulations": native.derived_triangulations,
+    }
+    shapes: dict[int, _TShape] = {}
+    for trow in native.tshapes:
+        number = int(trow["number"])
+        kind = _KINDS[int(trow["kind"])]
+        r_off = int(trow["rep_offset"])
+        r_cnt = int(trow["rep_count"])
+        reps = [
+            _CurveRepresentation(
+                int(native.reps[j]["kind"]),
+                int(native.reps[j]["curve"]),
+                int(native.reps[j]["second"]),
+                int(native.reps[j]["surface"]),
+                int(native.reps[j]["location"]),
+                float(native.reps[j]["first"]),
+                float(native.reps[j]["last"]),
+            )
+            for j in range(r_off, r_off + r_cnt)
+        ]
+        c_off = int(trow["child_offset"])
+        c_cnt = int(trow["child_count"])
+        children = tuple(
+            _Reference(
+                _NATIVE_ORIENTATIONS[int(native.children[j]["orientation"])],
+                int(native.children[j]["number"]),
+                int(native.children[j]["location"]),
+            )
+            for j in range(c_off, c_off + c_cnt)
+        )
+        shapes[number] = _TShape(
+            kind=kind,
+            number=number,
+            tolerance=float(trow["tolerance"])
+            if int(trow["has_tolerance"]) != 0
+            else None,
+            point=(
+                np.asarray(trow["point"], dtype=np.float64) * factor
+                if int(trow["has_point"]) != 0
+                else None
+            ),
+            same_parameter=bool(trow["same_parameter"]),
+            same_range=bool(trow["same_range"]),
+            degenerated=bool(trow["degenerated"]),
+            representations=reps,
+            surface=int(trow["surface"]),
+            surface_location=int(trow["surface_location"]),
+            children=children,
+        )
+    root = _Reference(
+        _NATIVE_ORIENTATIONS[native.root_orientation],
+        native.root_number,
+        native.root_location,
+    )
+    return _Decoded(
+        version,
+        locations,
+        curves2d,
+        curves,
+        surfaces,
+        shapes,
+        root,
+        derived,
+        native_reachable=native.reachable,
+        native_free_shape=native.free_shape,
+    )
+
+
 def _decode(data: bytes, factor: float) -> _Decoded:
+    native_decoded = _decode_native(data, factor)
+    if native_decoded is not None:
+        return native_decoded
     scanner = _Scanner(data)
     header = scanner.line()
     while not header and scanner.position < len(data):

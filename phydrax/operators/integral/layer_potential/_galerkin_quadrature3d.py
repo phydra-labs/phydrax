@@ -5,10 +5,18 @@
 from __future__ import annotations
 
 import equinox as eqx
+import jax.core as jax_core
 import jax.numpy as jnp
 import numpy as np
 from jax import Array
 
+from ...._compute._integral import (
+    bem_duffy_rule,
+    bem_prepare_surface_pairs_3d,
+    BemDuffyAdjacency,
+    BemKernelKind,
+    integral_compute_available,
+)
 from ...._strict import StrictModule
 from ...._trainable import NonTrainableState
 from ....integration import GaussLegendreRule, reference_rule_data, ReferenceTriangleRule
@@ -44,12 +52,24 @@ def _gauss01(order: int) -> tuple[np.ndarray, np.ndarray]:
     return 0.5 * (nodes + 1.0), 0.5 * weights
 
 
+_DUFFY_ADJACENCY_MAP: dict[str, BemDuffyAdjacency] = {
+    "coincident": BemDuffyAdjacency.COINCIDENT,
+    "shared-edge": BemDuffyAdjacency.SHARED_EDGE,
+    "shared-vertex": BemDuffyAdjacency.SHARED_VERTEX,
+}
+
+
 def _duffy_rule(order: int, adjacency: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Return standard-triangle product rules adapted from Bempp-cl.
 
     See ``LICENSES/BEMPP-CL-MIT.txt``. The transformations implement the
     Sauter--Schwab/Duffy coincident, edge-adjacent, and vertex-adjacent regions.
     """
+    adj_code = _DUFFY_ADJACENCY_MAP.get(adjacency)
+    if adj_code is None:
+        raise ValueError("Unknown singular pair adjacency.")
+    if integral_compute_available():
+        return bem_duffy_rule(order, adj_code)
     nodes, weights_1d = _gauss01(order)
     tensor_points = np.asarray([(x, y) for y in nodes for x in nodes], dtype=np.float64)
     tensor_weights = np.asarray(
@@ -546,6 +566,62 @@ def _prepare_surface_pairs_3d(
         max_preparation_workspace_bytes,
         max_resident_bytes,
     )
+
+    if (
+        not isinstance(vertices, jax_core.Tracer)
+        and not isinstance(faces, jax_core.Tracer)
+        and integral_compute_available()
+    ):
+        native = bem_prepare_surface_pairs_3d(
+            vertices_host,
+            faces_host,
+            kernel_kind=BemKernelKind.LAPLACE_SINGLE,
+            kernel_parameter=0.0,
+            regular_order=regular_order,
+            singular_order=singular_order,
+            near_order=near_order,
+            near_ratio=near_ratio,
+            near_max_depth=near_max_depth,
+            absolute_tolerance=absolute_tolerance,
+            relative_tolerance=relative_tolerance,
+            max_exception_pairs=max_exception_pairs,
+            max_preparation_workspace_bytes=max_preparation_workspace_bytes,
+            max_resident_bytes=max_resident_bytes,
+            verify_regular_pairs=True,
+        )
+        class_counts = np.asarray(native.counts, dtype=np.int64)
+        supported = np.isfinite(native.maximum_errors) & np.isfinite(
+            native.maximum_tolerances
+        )
+        supported &= (class_counts == 0) | (
+            native.maximum_errors <= native.maximum_tolerances
+        )
+        exception_entry_bytes = _resident_byte_estimate(0, 1, 0)
+        class_resident_bytes = (
+            native.counts[0] * exception_entry_bytes,
+            native.counts[1] * exception_entry_bytes,
+            native.counts[2] * exception_entry_bytes,
+            native.counts[3] * exception_entry_bytes,
+            _resident_byte_estimate(face_count, 0, regular_point_count),
+        )
+        return _SurfacePairData3D(
+            exception_keys=jnp.asarray(native.exception_keys, dtype=jnp.int64),
+            targets=jnp.asarray(native.targets, dtype=jnp.int32),
+            sources=jnp.asarray(native.sources, dtype=jnp.int32),
+            classes=jnp.asarray(native.classes, dtype=jnp.int32),
+            values=jnp.asarray(native.values),
+            regular_points=jnp.asarray(native.regular_points),
+            regular_weights=jnp.asarray(native.regular_weights),
+            counts=native.counts,
+            maximum_errors=jnp.asarray(native.maximum_errors),
+            maximum_tolerances=jnp.asarray(native.maximum_tolerances),
+            supported=jnp.asarray(supported),
+            evaluations=jnp.asarray(native.evaluations, dtype=jnp.int64),
+            class_workspace_bytes=class_workspace_bytes,
+            class_resident_bytes=class_resident_bytes,
+            preparation_workspace_bytes=native.preparation_workspace_bytes,
+            resident_bytes=native.resident_bytes,
+        )
 
     triangles = vertices_host[faces_host]
     bounds_min = np.min(triangles, axis=1)

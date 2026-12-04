@@ -13,6 +13,7 @@ import equinox as eqx
 import numpy as np
 from jax.typing import ArrayLike
 
+from .._compute import _secondary as _native_secondary
 from .._fingerprint import canonical_fingerprint
 from .._strict import StrictModule
 from .._trainable import NonTrainableState
@@ -438,86 +439,199 @@ def pack_host_events(
     statuses: list[EventPackingStatus] = []
     attribute_loss_count = 0
     admitted_source_records = records_[:event_capacity]
-    for event_slot, record in enumerate(admitted_source_records):
-        event_ids[event_slot] = record.event_id
-        subevent_ids[event_slot] = record.subevent_id
-        event_active[event_slot] = True
-        if record.provider_status_namespace != prepared.plan.provider_status_namespace:
-            raise ValueError("Host and device provider status namespaces differ.")
-        particles = tuple(sorted(record.particles, key=lambda value: value.particle_id))
-        vertices_ = tuple(sorted(record.vertices, key=lambda value: value.vertex_id))
-        particle_overflow = len(particles) > particle_capacity
-        vertex_overflow = len(vertices_) > vertex_capacity
-        particle_slots = {
-            value.particle_id: index
-            for index, value in enumerate(particles[:particle_capacity])
-        }
-        vertex_slots = {
-            value.vertex_id: index
-            for index, value in enumerate(vertices_[:vertex_capacity])
-        }
-        relation_overflow = False
-        for vertex in vertices_[:vertex_capacity]:
-            if len(vertex.incoming_particle_ids) > 2:
-                relation_overflow = True
-        for particle_slot, particle in enumerate(particles[:particle_capacity]):
-            particle_ids[event_slot, particle_slot] = particle.particle_id
-            pdg_ids[event_slot, particle_slot] = particle.pdg_id
-            roles[event_slot, particle_slot] = int(particle.role)
-            provider_status[event_slot, particle_slot] = particle.provider_status
-            momenta[event_slot, particle_slot] = particle.momentum
-            rest_energies[event_slot, particle_slot] = particle.rest_energy
-            particle_active[event_slot, particle_slot] = True
-            color_flow[event_slot, particle_slot] = particle.color_flow
-            if particle.production_vertex_id is not None:
-                vertex_slot = vertex_slots.get(particle.production_vertex_id)
-                if vertex_slot is None:
+    if admitted_source_records and _native_secondary.secondary_compute_available():
+        ep_offsets = [0]
+        ev_offsets = [0]
+        in_p_ids: list[int] = []
+        in_pdg: list[int] = []
+        in_roles: list[int] = []
+        in_pstat: list[int] = []
+        in_mom: list[tuple[float, float, float, float]] = []
+        in_rest: list[float] = []
+        in_cf: list[tuple[int, int]] = []
+        in_pv: list[int] = []
+        in_ev: list[int] = []
+        in_v_ids: list[int] = []
+        in_v_pos: list[tuple[float, float, float, float]] = []
+        in_v_inc_offsets = [0]
+        in_v_inc_ids: list[int] = []
+        for event_slot, record in enumerate(admitted_source_records):
+            event_ids[event_slot] = record.event_id
+            subevent_ids[event_slot] = record.subevent_id
+            event_active[event_slot] = True
+            if (
+                record.provider_status_namespace
+                != prepared.plan.provider_status_namespace
+            ):
+                raise ValueError("Host and device provider status namespaces differ.")
+            weight_values[event_slot] = np.asarray(
+                [value.value for value in record.weights]
+            )
+            attribute_loss_count += len(record.attributes)
+            if any(p.attributes for p in record.particles):
+                sorted_p = sorted(record.particles, key=lambda value: value.particle_id)
+                attribute_loss_count += sum(
+                    len(p.attributes) for p in sorted_p[:particle_capacity]
+                )
+            if any(v.attributes for v in record.vertices):
+                sorted_v = sorted(record.vertices, key=lambda value: value.vertex_id)
+                attribute_loss_count += sum(
+                    len(v.attributes) for v in sorted_v[:vertex_capacity]
+                )
+            for particle in record.particles:
+                in_p_ids.append(particle.particle_id)
+                in_pdg.append(particle.pdg_id)
+                in_roles.append(int(particle.role))
+                in_pstat.append(particle.provider_status)
+                in_mom.append(particle.momentum)
+                in_rest.append(particle.rest_energy)
+                in_cf.append(particle.color_flow)
+                in_pv.append(
+                    -1
+                    if particle.production_vertex_id is None
+                    else particle.production_vertex_id
+                )
+                in_ev.append(
+                    -1 if particle.end_vertex_id is None else particle.end_vertex_id
+                )
+            ep_offsets.append(len(in_p_ids))
+            for vertex in record.vertices:
+                in_v_ids.append(vertex.vertex_id)
+                in_v_pos.append(vertex.position)
+                in_v_inc_ids.extend(vertex.incoming_particle_ids)
+                in_v_inc_offsets.append(len(in_v_inc_ids))
+            ev_offsets.append(len(in_v_ids))
+
+        packed = _native_secondary.hep_pack_events(
+            n_admitted_events=len(admitted_source_records),
+            event_capacity=event_capacity,
+            particle_capacity=particle_capacity,
+            vertex_capacity=vertex_capacity,
+            event_particle_offsets=np.asarray(ep_offsets, dtype=np.int64),
+            event_vertex_offsets=np.asarray(ev_offsets, dtype=np.int64),
+            in_particle_ids=np.asarray(in_p_ids, dtype=np.int64),
+            in_pdg_ids=np.asarray(in_pdg, dtype=np.int32),
+            in_roles=np.asarray(in_roles, dtype=np.int32),
+            in_provider_status=np.asarray(in_pstat, dtype=np.int32),
+            in_momenta=np.asarray(in_mom, dtype=np.float64).reshape((-1, 4)),
+            in_rest_energies=np.asarray(in_rest, dtype=np.float64),
+            in_color_flow=np.asarray(in_cf, dtype=np.int32).reshape((-1, 2)),
+            in_prod_vtx_id=np.asarray(in_pv, dtype=np.int64),
+            in_end_vtx_id=np.asarray(in_ev, dtype=np.int64),
+            in_vertex_ids=np.asarray(in_v_ids, dtype=np.int64),
+            in_vertex_pos=np.asarray(in_v_pos, dtype=np.float64).reshape((-1, 4)),
+            in_vtx_incoming_offsets=np.asarray(in_v_inc_offsets, dtype=np.int64),
+            in_vtx_incoming_ids=np.asarray(in_v_inc_ids, dtype=np.int64),
+        )
+        particle_ids = packed.particle_ids
+        pdg_ids = packed.pdg_ids
+        roles = packed.roles
+        provider_status = packed.provider_status
+        momenta = packed.momenta
+        rest_energies = packed.rest_energies
+        particle_active = packed.particle_active
+        mother_indices = packed.mother_indices
+        production_vertex_indices = packed.prod_vtx_indices
+        end_vertex_indices = packed.end_vtx_indices
+        color_flow = packed.color_flow
+        vertices = packed.vertices
+        vertex_ids = packed.vertex_ids
+        vertex_active = packed.vertex_active
+        overflow = packed.overflow
+        status_lookup = (
+            EventPackingStatus.ADMITTED,
+            EventPackingStatus.PARTICLE_OVERFLOW,
+            EventPackingStatus.VERTEX_OVERFLOW,
+            EventPackingStatus.RELATION_OVERFLOW,
+        )
+        statuses.extend(
+            status_lookup[int(packed.event_statuses[i])]
+            for i in range(len(admitted_source_records))
+        )
+    else:
+        for event_slot, record in enumerate(admitted_source_records):
+            event_ids[event_slot] = record.event_id
+            subevent_ids[event_slot] = record.subevent_id
+            event_active[event_slot] = True
+            if (
+                record.provider_status_namespace
+                != prepared.plan.provider_status_namespace
+            ):
+                raise ValueError("Host and device provider status namespaces differ.")
+            particles = tuple(
+                sorted(record.particles, key=lambda value: value.particle_id)
+            )
+            vertices_ = tuple(sorted(record.vertices, key=lambda value: value.vertex_id))
+            particle_overflow = len(particles) > particle_capacity
+            vertex_overflow = len(vertices_) > vertex_capacity
+            particle_slots = {
+                value.particle_id: index
+                for index, value in enumerate(particles[:particle_capacity])
+            }
+            vertex_slots = {
+                value.vertex_id: index
+                for index, value in enumerate(vertices_[:vertex_capacity])
+            }
+            relation_overflow = False
+            for vertex in vertices_[:vertex_capacity]:
+                if len(vertex.incoming_particle_ids) > 2:
                     relation_overflow = True
-                else:
-                    production_vertex_indices[event_slot, particle_slot] = vertex_slot
-                    incoming_ids = next(
-                        value.incoming_particle_ids
-                        for value in vertices_
-                        if value.vertex_id == particle.production_vertex_id
-                    )
-                    incoming_slots = tuple(
-                        particle_slots[value]
-                        for value in incoming_ids
-                        if value in particle_slots
-                    )
-                    if (
-                        len(incoming_slots) != len(incoming_ids)
-                        or len(incoming_slots) > 2
-                    ):
+            for particle_slot, particle in enumerate(particles[:particle_capacity]):
+                particle_ids[event_slot, particle_slot] = particle.particle_id
+                pdg_ids[event_slot, particle_slot] = particle.pdg_id
+                roles[event_slot, particle_slot] = int(particle.role)
+                provider_status[event_slot, particle_slot] = particle.provider_status
+                momenta[event_slot, particle_slot] = particle.momentum
+                rest_energies[event_slot, particle_slot] = particle.rest_energy
+                particle_active[event_slot, particle_slot] = True
+                color_flow[event_slot, particle_slot] = particle.color_flow
+                if particle.production_vertex_id is not None:
+                    vertex_slot = vertex_slots.get(particle.production_vertex_id)
+                    if vertex_slot is None:
                         relation_overflow = True
                     else:
-                        mother_indices[
-                            event_slot, particle_slot, : len(incoming_slots)
-                        ] = incoming_slots
-            if particle.end_vertex_id is not None:
-                vertex_slot = vertex_slots.get(particle.end_vertex_id)
-                if vertex_slot is None:
-                    relation_overflow = True
-                else:
-                    end_vertex_indices[event_slot, particle_slot] = vertex_slot
-            attribute_loss_count += len(particle.attributes)
-        for vertex_slot, vertex in enumerate(vertices_[:vertex_capacity]):
-            vertex_ids[event_slot, vertex_slot] = vertex.vertex_id
-            vertices[event_slot, vertex_slot] = vertex.position
-            vertex_active[event_slot, vertex_slot] = True
-            attribute_loss_count += len(vertex.attributes)
-        attribute_loss_count += len(record.attributes)
-        weight_values[event_slot] = np.asarray([value.value for value in record.weights])
-        event_overflow = particle_overflow or vertex_overflow or relation_overflow
-        overflow[event_slot] = event_overflow
-        if particle_overflow:
-            statuses.append(EventPackingStatus.PARTICLE_OVERFLOW)
-        elif vertex_overflow:
-            statuses.append(EventPackingStatus.VERTEX_OVERFLOW)
-        elif relation_overflow:
-            statuses.append(EventPackingStatus.RELATION_OVERFLOW)
-        else:
-            statuses.append(EventPackingStatus.ADMITTED)
+                        production_vertex_indices[event_slot, particle_slot] = vertex_slot
+                        incoming_ids = vertices_[vertex_slot].incoming_particle_ids
+                        incoming_slots = tuple(
+                            particle_slots[value]
+                            for value in incoming_ids
+                            if value in particle_slots
+                        )
+                        if (
+                            len(incoming_slots) != len(incoming_ids)
+                            or len(incoming_slots) > 2
+                        ):
+                            relation_overflow = True
+                        else:
+                            mother_indices[
+                                event_slot, particle_slot, : len(incoming_slots)
+                            ] = incoming_slots
+                if particle.end_vertex_id is not None:
+                    vertex_slot = vertex_slots.get(particle.end_vertex_id)
+                    if vertex_slot is None:
+                        relation_overflow = True
+                    else:
+                        end_vertex_indices[event_slot, particle_slot] = vertex_slot
+                attribute_loss_count += len(particle.attributes)
+            for vertex_slot, vertex in enumerate(vertices_[:vertex_capacity]):
+                vertex_ids[event_slot, vertex_slot] = vertex.vertex_id
+                vertices[event_slot, vertex_slot] = vertex.position
+                vertex_active[event_slot, vertex_slot] = True
+                attribute_loss_count += len(vertex.attributes)
+            attribute_loss_count += len(record.attributes)
+            weight_values[event_slot] = np.asarray(
+                [value.value for value in record.weights]
+            )
+            event_overflow = particle_overflow or vertex_overflow or relation_overflow
+            overflow[event_slot] = event_overflow
+            if particle_overflow:
+                statuses.append(EventPackingStatus.PARTICLE_OVERFLOW)
+            elif vertex_overflow:
+                statuses.append(EventPackingStatus.VERTEX_OVERFLOW)
+            elif relation_overflow:
+                statuses.append(EventPackingStatus.RELATION_OVERFLOW)
+            else:
+                statuses.append(EventPackingStatus.ADMITTED)
     extra_events = max(len(records_) - event_capacity, 0)
     statuses.extend(EventPackingStatus.SOURCE_EVENT_OVERFLOW for _ in range(extra_events))
     weights = EventWeightSet(

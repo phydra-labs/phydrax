@@ -13,8 +13,12 @@ from fractions import Fraction
 import numpy as np
 
 from .._bvh import BVHBuildPolicy, host_tree_arrays, prepare_bvh
-from .._bvh_native import triangle_nearest
-from .._meshcore import point_triangle_distances
+from .._bvh_native import (
+    bvh_exact_triangle_distance_bounds,
+    EXACT_DIST_TRIANGLE_CENTROIDS,
+    triangle_nearest,
+)
+from .._meshcore import meshcore_available, MeshcoreStatus, point_triangle_distances
 from ._rational import (
     binary64_norm_lower,
     fraction_down,
@@ -258,18 +262,78 @@ def directed_distance_bounds(
         improved = np.flatnonzero(approx_lower > lower)
         if improved.size:
             order = improved[np.argsort(approx_lower[improved])[::-1]]
-            for row in order.tolist():
-                if approx_lower[row] <= lower:
-                    break
-                certified = _certified_centroid_surface_lower(
-                    pieces[row],
-                    int(nearest.faces[row, 0]),
-                    surface,
+            if (
+                meshcore_available()
+                and np.all(np.isfinite(points))
+                and np.all(np.isfinite(pieces))
+            ):
+                first_row = int(order[0])
+                first_bounds = bvh_exact_triangle_distance_bounds(
                     tree,
-                    lower,
+                    points,
+                    rows,
+                    pieces[first_row : first_row + 1],
+                    query_mode=EXACT_DIST_TRIANGLE_CENTROIDS,
+                    hint_faces=nearest.faces[first_row : first_row + 1, 0],
+                    cutoff_lower=np.asarray((lower,), dtype=np.float64),
                 )
+                if int(first_bounds.item_status[0]) == int(MeshcoreStatus.OK):
+                    certified = float(first_bounds.lower[0])
+                else:
+                    certified = _certified_centroid_surface_lower(
+                        pieces[first_row],
+                        int(nearest.faces[first_row, 0]),
+                        surface,
+                        tree,
+                        lower,
+                    )
                 if certified > lower:
                     lower = certified
+                if order.size > 1:
+                    rem = order[1:]
+                    rem = rem[approx_lower[rem] > lower]
+                    if rem.size:
+                        cutoff = np.full((rem.size,), lower, dtype=np.float64)
+                        batch = bvh_exact_triangle_distance_bounds(
+                            tree,
+                            points,
+                            rows,
+                            pieces[rem],
+                            query_mode=EXACT_DIST_TRIANGLE_CENTROIDS,
+                            hint_faces=nearest.faces[rem, 0],
+                            cutoff_lower=cutoff,
+                        )
+                        ok = batch.item_status == int(MeshcoreStatus.OK)
+                        if np.any(ok):
+                            best_ok = float(np.max(batch.lower[ok]))
+                            if best_ok > lower:
+                                lower = best_ok
+                        for idx in np.flatnonzero(~ok).tolist():
+                            row = int(rem[idx])
+                            if approx_lower[row] <= lower:
+                                continue
+                            certified = _certified_centroid_surface_lower(
+                                pieces[row],
+                                int(nearest.faces[row, 0]),
+                                surface,
+                                tree,
+                                lower,
+                            )
+                            if certified > lower:
+                                lower = certified
+            else:
+                for row in order.tolist():
+                    if approx_lower[row] <= lower:
+                        break
+                    certified = _certified_centroid_surface_lower(
+                        pieces[row],
+                        int(nearest.faces[row, 0]),
+                        surface,
+                        tree,
+                        lower,
+                    )
+                    if certified > lower:
+                        lower = certified
         corners = point_triangle_distances(
             pieces.reshape((-1, 3)), np.repeat(surface[nearest.faces[:, 0]], 3, axis=0)
         )

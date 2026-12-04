@@ -17,6 +17,11 @@ import numpy as np
 from jax import Array
 from jax.typing import ArrayLike
 
+from .._compute._csr import (
+    csr_compute_available,
+    wolff_cluster_step as _native_wolff_cluster_step,
+)
+from .._jax_config import x64_enabled
 from .._sampling import derive_key, SampleAddress
 from .._strict import StrictModule
 from ..typing import PRNGKey
@@ -648,6 +653,31 @@ def wolff_cluster_step(
                 adjacency[right].append((left, weight))
         else:
             raise ValueError("Wolff updates support unary and pairwise Ising factors.")
+    if csr_compute_available() and jr.key_impl(key) == "threefry2x32":
+        num_vars = graph.num_variables
+        adj_offsets = np.empty((num_vars + 1,), dtype=np.int64)
+        adj_offsets[0] = 0
+        flat_neighbors: list[int] = []
+        flat_couplings: list[float] = []
+        for idx, edges in enumerate(adjacency):
+            for neighbor, coupling in edges:
+                flat_neighbors.append(neighbor)
+                flat_couplings.append(coupling)
+            adj_offsets[idx + 1] = len(flat_neighbors)
+        raw_bits = np.asarray(jr.key_data(key), dtype=np.uint32).reshape((-1,))
+        updated = _native_wolff_cluster_step(
+            adj_offsets,
+            np.asarray(flat_neighbors, dtype=np.int32),
+            np.asarray(flat_couplings, dtype=np.float64),
+            state,
+            beta=beta,
+            key_k0=raw_bits[0].item(),
+            key_k1=raw_bits[1].item(),
+            address_token=_RANDOM_SCAN_ADDRESS.token,
+            use_x64=x64_enabled(),
+        )
+        return jnp.asarray(updated, dtype=jnp.int32)
+
     seed = int(jr.randint(key, (), 0, graph.num_variables))
     cluster = {seed}
     pending = deque([seed])

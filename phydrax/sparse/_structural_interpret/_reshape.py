@@ -4,8 +4,12 @@ import numpy as np
 from jax._src.core import JaxprEqn
 
 from ._common import (
+    _atom_numel,
     _atom_shape,
     _index_sets,
+    _native_get_id,
+    _native_set_id,
+    _native_store,
     _numel,
     _propagate_const_unary,
     _transform_indices,
@@ -46,27 +50,48 @@ def _prop_reshape(
 
     https://docs.jax.dev/en/latest/_autosummary/jax.lax.reshape.html
     """
-    in_indices = _index_sets(state_indices, eqn.invars[0])
     out_size = _numel(_atom_shape(eqn.outvars[0]))
-    if len(in_indices) != out_size:
-        msg = (
-            f"Reshape size mismatch: input has {len(in_indices)} elements "
-            f"but output expects {out_size}. "
-            "Report this unsupported reshape to Phydrax."
-        )
-        raise ValueError(msg)
-
     dimensions = eqn.params.get("dimensions")
-    if dimensions is not None:
-        # dimensions is a permutation applied before the reshape.
-        # Build the flat index mapping: position map transposed then raveled
-        # tells us which original flat index each output position reads.
-        in_shape = _atom_shape(eqn.invars[0])
-        state_indices[eqn.outvars[0]] = _transform_indices(
-            in_indices, in_shape, lambda p: p.transpose(dimensions)
-        )
+    store = _native_store(state_indices)
+    if store is not None:
+        in_size = _atom_numel(eqn.invars[0])
+        if in_size != out_size:
+            msg = (
+                f"Reshape size mismatch: input has {in_size} elements "
+                f"but output expects {out_size}. "
+                "Report this unsupported reshape to Phydrax."
+            )
+            raise ValueError(msg)
+        in_id = _native_get_id(state_indices, eqn.invars[0])
+        if dimensions is not None:
+            in_shape = _atom_shape(eqn.invars[0])
+            _native_set_id(
+                state_indices,
+                eqn.outvars[0],
+                store.transpose(in_id, in_shape, tuple(dimensions)),
+            )
+        else:
+            _native_set_id(state_indices, eqn.outvars[0], in_id)
     else:
-        state_indices[eqn.outvars[0]] = in_indices
+        in_indices = _index_sets(state_indices, eqn.invars[0])
+        if len(in_indices) != out_size:
+            msg = (
+                f"Reshape size mismatch: input has {len(in_indices)} elements "
+                f"but output expects {out_size}. "
+                "Report this unsupported reshape to Phydrax."
+            )
+            raise ValueError(msg)
+
+        if dimensions is not None:
+            # dimensions is a permutation applied before the reshape.
+            # Build the flat index mapping: position map transposed then raveled
+            # tells us which original flat index each output position reads.
+            in_shape = _atom_shape(eqn.invars[0])
+            state_indices[eqn.outvars[0]] = _transform_indices(
+                in_indices, in_shape, lambda p: p.transpose(dimensions)
+            )
+        else:
+            state_indices[eqn.outvars[0]] = in_indices
 
     new_sizes = eqn.params["new_sizes"]
 

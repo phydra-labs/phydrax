@@ -673,6 +673,48 @@ def _aggregate_clip_fragments(
     tol: float,
     /,
 ) -> SimplexClipFragment | None:
+    if sub_ref.shape[0] > 0:
+        from .._meshcore._wave2_meshing import clip_simplices_batch
+
+        native = clip_simplices_batch(dim, sub_ref, sub_phys, sub_phi, tol)
+        if native is not None and np.all(native.item_status == 0):
+            vol_parts_n: list[np.ndarray] = []
+            surf_parts_n: list[np.ndarray] = []
+            normal_parts_n: list[np.ndarray] = []
+            total_volume_n = 0.0
+            total_area_n = 0.0
+            all_inside_n = True
+            for idx in range(sub_ref.shape[0]):
+                vc = int(native.vol_counts[idx])
+                if vc == 0:
+                    all_inside_n = False
+                    continue
+                all_inside_n = all_inside_n and bool(native.fully_inside[idx])
+                vol_parts_n.append(native.vol_simplices[idx, :vc])
+                total_volume_n += float(native.volumes[idx])
+                sc = int(native.surf_counts[idx])
+                if sc > 0:
+                    surf_parts_n.append(native.surf_simplices[idx, :sc])
+                    normal_parts_n.append(native.surf_normals[idx, :sc])
+                    total_area_n += float(native.surface_areas[idx])
+            if not vol_parts_n:
+                return None
+            volume_simplices_n = np.concatenate(vol_parts_n, axis=0)
+            if surf_parts_n:
+                surface_simplices_n = np.concatenate(surf_parts_n, axis=0)
+                surface_normals_n = np.concatenate(normal_parts_n, axis=0)
+            else:
+                surface_simplices_n = np.empty((0, dim, dim), dtype=np.float64)
+                surface_normals_n = np.empty((0, dim), dtype=np.float64)
+            return SimplexClipFragment(
+                volume_simplices=volume_simplices_n,
+                surface_simplices=surface_simplices_n,
+                surface_normals=surface_normals_n,
+                volume=total_volume_n,
+                surface_area=total_area_n,
+                fully_inside=all_inside_n,
+            )
+
     clip_fn = clip_simplex_2d if dim == 2 else clip_simplex_3d
     vol_parts: list[np.ndarray] = []
     surf_parts: list[np.ndarray] = []

@@ -629,14 +629,31 @@ def plan_exact_symbolic(
 
 
 def prepare_exact_symbolic(
-    plan: ExactSymbolicPlan, provider: Any, /
+    plan: ExactSymbolicPlan, provider: Any = None, /
 ) -> PreparedExactSymbolic:
+    from ..backends.flint import FLINTBackend, prepare_flint_symbolic
+
+    if provider is None:
+        if plan.operation in (
+            ExactSymbolicOperation.RESULTANT_UNIVARIATE,
+            ExactSymbolicOperation.DISCRIMINANT_UNIVARIATE,
+        ):
+            return prepare_flint_symbolic(plan, FLINTBackend())
+        raise TypeError(
+            "An explicit symbolic provider is required for multivariate operations."
+        )
+    if isinstance(provider, FLINTBackend):
+        return prepare_flint_symbolic(plan, provider)
     from ..backends.macaulay2 import prepare_macaulay2_symbolic
 
     return prepare_macaulay2_symbolic(plan, provider)
 
 
 def execute_exact_symbolic(prepared: PreparedExactSymbolic, /) -> ExactSymbolicResult:
+    from ..backends.flint import execute_flint_symbolic, FLINTBackend
+
+    if isinstance(prepared.provider, FLINTBackend):
+        return execute_flint_symbolic(prepared)
     from ..backends.macaulay2 import execute_macaulay2_symbolic
 
     return execute_macaulay2_symbolic(prepared)

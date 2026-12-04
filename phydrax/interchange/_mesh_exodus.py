@@ -42,6 +42,7 @@ from .._external_resource import (
 )
 from .._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from .._hdf5_resource import HDF5Limits, inspect_hdf5_resource
+from .._meshcore import _codecs as _native_codecs
 from .._physical import SpatialCoordinateContract
 from .._publication import publish_bytes
 from .._strict import StrictModule
@@ -1797,7 +1798,31 @@ def _orient_polyhedron_faces(
 ) -> tuple[np.ndarray, ...]:
     """Consistently orient a closed polyhedron's faces outward using edge-BFS + signed volume."""
     n_faces = len(face_loops)
+    if n_faces == 0:
+        return ()
     loops = [np.asarray(loop, dtype=np.int32).copy() for loop in face_loops]
+    if coordinates.ndim == 2 and coordinates.shape[1] == 3:
+        face_offsets = np.empty((n_faces + 1,), dtype=np.int64)
+        face_offsets[0] = 0
+        pos = 0
+        for idx, lp in enumerate(loops):
+            pos += lp.size
+            face_offsets[idx + 1] = pos
+        flat_verts = np.concatenate(loops) if pos > 0 else np.empty((0,), dtype=np.int32)
+        cell_offsets = np.asarray((0, n_faces), dtype=np.int64)
+        native = _native_codecs.orient_polyhedra_batch(
+            coordinates, cell_offsets, face_offsets, flat_verts
+        )
+        if native is not None:
+            _, oriented_flat = native
+            if oriented_flat is not None:
+                return tuple(
+                    oriented_flat[
+                        int(face_offsets[fi]) : int(face_offsets[fi + 1])
+                    ].copy()
+                    for fi in range(n_faces)
+                )
+
     # Build undirected edge -> list of (face_idx, directed_start, directed_end)
     edge_map: dict[tuple[int, int], list[tuple[int, int, int]]] = {}
     for fi, loop in enumerate(loops):
@@ -1877,6 +1902,74 @@ def _facet_lookup(mesh: CellMesh) -> dict[tuple[int, ...], int]:
             lookup[tuple(sorted(int(v) for v in entities[row]))] = int(facet_ids[row])
         return lookup
     raise TypeError(f"Unsupported CellMesh connectivity {type(conn).__name__}.")
+
+
+def _mesh_facet_csr(mesh: CellMesh) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Extract mesh facets (dim d-1) as ``(offsets_i64, vertices_i32, facet_ids_i64)``."""
+    dim = mesh.topological_dimension
+    facet_ids = np.ascontiguousarray(mesh.entity_set(dim - 1).entity_ids, dtype=np.int64)
+    conn = mesh.connectivity
+    if isinstance(conn, IntervalConnectivity):
+        n = facet_ids.size
+        offsets = np.arange(n + 1, dtype=np.int64)
+        verts = np.arange(n, dtype=np.int32)
+        return offsets, verts, facet_ids
+    if isinstance(conn, PolygonalConnectivity):
+        edges = np.ascontiguousarray(conn.edges, dtype=np.int32)
+        n, w = edges.shape
+        offsets = np.arange(0, (n + 1) * w, w, dtype=np.int64)
+        return offsets, edges.reshape((-1,)), facet_ids
+    if isinstance(conn, (TetrahedralConnectivity, HexahedralConnectivity)):
+        faces = np.ascontiguousarray(conn.faces, dtype=np.int32)
+        n, w = faces.shape
+        offsets = np.arange(0, (n + 1) * w, w, dtype=np.int64)
+        return offsets, faces.reshape((-1,)), facet_ids
+    if isinstance(conn, PolyhedralConnectivity):
+        offsets = np.ascontiguousarray(conn.face_vertex_offsets, dtype=np.int64)
+        verts = np.ascontiguousarray(conn.face_vertex_values, dtype=np.int32)
+        return offsets, verts, facet_ids
+    if isinstance(conn, SimplicialConnectivity):
+        entities = np.ascontiguousarray(conn.entities[dim - 1], dtype=np.int32)
+        n, w = entities.shape
+        offsets = np.arange(0, (n + 1) * w, w, dtype=np.int64)
+        return offsets, entities.reshape((-1,)), facet_ids
+    raise TypeError(f"Unsupported CellMesh connectivity {type(conn).__name__}.")
+
+
+def _match_mesh_facets(
+    mesh: CellMesh,
+    query_offsets: np.ndarray,
+    query_vertices: np.ndarray,
+    *,
+    mode: int = 0,
+    not_found_id: int = -1,
+) -> np.ndarray:
+    """Match CSR query facets against ``mesh`` facets via native flat-hash or Python fallback."""
+    h_off, h_verts, h_ids = _mesh_facet_csr(mesh)
+    native = _native_codecs.facet_lookup_match(
+        mode,
+        h_off,
+        h_verts,
+        h_ids,
+        query_offsets,
+        query_vertices,
+        not_found_id=not_found_id,
+    )
+    if native is not None:
+        return native[0]
+    lookup = _facet_lookup(mesh)
+    q_count = query_offsets.shape[0] - 1
+    out = np.full((q_count,), not_found_id, dtype=np.int64)
+    q_verts_list = query_vertices.tolist()
+    q_off_list = query_offsets.tolist()
+    for i in range(q_count):
+        key = tuple(
+            sorted(int(v) for v in q_verts_list[q_off_list[i] : q_off_list[i + 1]])
+        )
+        found = lookup.get(key)
+        if found is not None:
+            out[i] = found
+    return out
 
 
 def _resolve_exodus_descriptor(raw_type: str, width: int) -> _ExodusElementDescriptor:
@@ -2083,15 +2176,51 @@ def _decode_nfaced_block_loops(
 ) -> list[tuple[np.ndarray, ...]]:
     if blk.face_counts is None or blk.face_indices is None:
         raise ResourceReadError("malformed", "NFACED block missing face tables.")
+    counts = blk.face_counts.tolist()
+    n_cells = len(counts)
+    if n_cells == 0:
+        return []
+    n_global_faces = len(face_nodes)
+    if np.any(blk.face_indices < 0) or np.any(blk.face_indices >= n_global_faces):
+        raise ResourceReadError(
+            "malformed", "NFACED element references out-of-range face index."
+        )
+    if coords.ndim == 2 and coords.shape[1] == 3 and _native_codecs.mesh_io_available():
+        cell_face_offsets = np.empty((n_cells + 1,), dtype=np.int64)
+        cell_face_offsets[0] = 0
+        np.cumsum(blk.face_counts, out=cell_face_offsets[1:])
+        total_faces = int(cell_face_offsets[-1])
+        used_fids = blk.face_indices[:total_faces].tolist()
+        face_loops_flat = [np.asarray(face_nodes[fi], dtype=np.int32) for fi in used_fids]
+        face_vert_offsets = np.empty((total_faces + 1,), dtype=np.int64)
+        face_vert_offsets[0] = 0
+        pos = 0
+        for idx, lp in enumerate(face_loops_flat):
+            pos += lp.size
+            face_vert_offsets[idx + 1] = pos
+        flat_verts = (
+            np.concatenate(face_loops_flat) if pos > 0 else np.empty((0,), dtype=np.int32)
+        )
+        native = _native_codecs.orient_polyhedra_batch(
+            coords, cell_face_offsets, face_vert_offsets, flat_verts
+        )
+        if native is not None and native[1] is not None:
+            oriented_flat = native[1]
+            fvo = face_vert_offsets.tolist()
+            cfo = cell_face_offsets.tolist()
+            return [
+                tuple(
+                    oriented_flat[fvo[fi] : fvo[fi + 1]].copy()
+                    for fi in range(cfo[ci], cfo[ci + 1])
+                )
+                for ci in range(n_cells)
+            ]
+
     cells_loops: list[tuple[np.ndarray, ...]] = []
     cursor = 0
-    for fc in blk.face_counts.tolist():
+    for fc in counts:
         fids = blk.face_indices[cursor : cursor + fc]
         cursor += fc
-        if np.any(fids < 0) or np.any(fids >= len(face_nodes)):
-            raise ResourceReadError(
-                "malformed", "NFACED element references out-of-range face index."
-            )
         loops = [face_nodes[int(fi)] for fi in fids.tolist()]
         cells_loops.append(_orient_polyhedron_faces(loops, coords))
     return cells_loops
@@ -2229,7 +2358,6 @@ def _extract_imported_sidesets(
     block_meta: Mapping[int, _BlockMetaEntry],
 ) -> tuple[tuple[ExodusSideSet, ...], tuple[MeshPatch, ...]]:
     dim = mesh.topological_dimension
-    facet_map = _facet_lookup(mesh)
     elem_records: list[tuple[str, np.ndarray | tuple[np.ndarray, ...]]] = []
     for blk in raw.blocks:
         kind, _, count, corners, poly_loops = block_meta[blk.index]
@@ -2237,6 +2365,10 @@ def _extract_imported_sidesets(
             elem_records.extend((kind, loops) for loops in poly_loops)
         elif corners is not None:
             elem_records.extend((kind, corners[row]) for row in range(count))
+    use_native = _native_codecs.mesh_io_available("phx_mc_facet_lookup_match")
+    facet_map: Mapping[tuple[int, ...], int] | None = (
+        None if use_native else _facet_lookup(mesh)
+    )
     sidesets_list: list[ExodusSideSet] = []
     patches_list: list[MeshPatch] = []
     for sid, name, elem_idx, side_idx, df in raw.sidesets:
@@ -2252,17 +2384,54 @@ def _extract_imported_sidesets(
         sidesets_list.append(
             ExodusSideSet(sid, name, elem_idx, side_idx, distribution_factors=df)
         )
-        matched = [
-            _resolve_sideset_facet(
-                name, elem_records[e_i][0], elem_records[e_i][1], s_i, facet_map
+        if use_native:
+            q_off_list = [0]
+            q_vert_list: list[int] = []
+            for e_i, s_i in zip(elem_idx.tolist(), side_idx.tolist(), strict=True):
+                kind, data = elem_records[e_i]
+                if kind == "polyhedron":
+                    if not isinstance(data, tuple) or not (1 <= s_i <= len(data)):
+                        raise ResourceReadError(
+                            "malformed",
+                            f"Exodus sideset {name!r} side index out of range.",
+                        )
+                    q_vert_list.extend(int(v) for v in data[s_i - 1].tolist())
+                else:
+                    sides_table = _EXODUS_LOCAL_SIDES[kind]
+                    if not isinstance(data, np.ndarray) or not (
+                        1 <= s_i <= len(sides_table)
+                    ):
+                        raise ResourceReadError(
+                            "malformed",
+                            f"Exodus sideset {name!r} side index out of range.",
+                        )
+                    q_vert_list.extend(int(data[loc]) for loc in sides_table[s_i - 1])
+                q_off_list.append(len(q_vert_list))
+            matched_arr = _match_mesh_facets(
+                mesh,
+                np.asarray(q_off_list, dtype=np.int64),
+                np.asarray(q_vert_list, dtype=np.int32),
+                mode=0,
+                not_found_id=-1,
             )
-            for e_i, s_i in zip(elem_idx.tolist(), side_idx.tolist(), strict=True)
-        ]
-        patches_list.append(
-            MeshPatch(
-                name, _mesh_scope(mesh, dim - 1, np.asarray(matched, dtype=np.int64))
+            if np.any(matched_arr < 0):
+                raise ResourceReadError(
+                    "malformed",
+                    f"Exodus sideset {name!r} references a facet absent from mesh topology.",
+                )
+        else:
+            if facet_map is None:
+                facet_map = _facet_lookup(mesh)
+            matched_arr = np.asarray(
+                [
+                    _resolve_sideset_facet(
+                        name, elem_records[e_i][0], elem_records[e_i][1], s_i, facet_map
+                    )
+                    for e_i, s_i in zip(elem_idx.tolist(), side_idx.tolist(), strict=True)
+                ],
+                dtype=np.int64,
             )
-        )
+        patches_list.append(MeshPatch(name, _mesh_scope(mesh, dim - 1, matched_arr)))
     return tuple(sidesets_list), tuple(patches_list)
 
 

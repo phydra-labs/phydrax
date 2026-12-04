@@ -22,6 +22,7 @@ from jax import Array
 
 from .._fingerprint import canonical_fingerprint
 from .._jax_config import x64_enabled
+from .._meshcore._algebraic_cert import algebraic_continuation_tube, CERT_FALSE
 from ..linalg._exact_proof_resources import ExactProofResourceError, ExactProofResources
 from ..linalg._results import LinearSolveStatus
 from ..linalg._solve_enclosure import enclose_family, family_majorant
@@ -30,6 +31,7 @@ from ..typing import checked
 from ._certification import (
     _interval_terms,
     _IntervalTerm,
+    _outward_float,
     _polynomial_ranges,
     _Range,
     _range_add,
@@ -119,6 +121,15 @@ class PolynomialBranchResult:
 
 
 @dataclass(frozen=True, slots=True)
+class _NativeTubeSupport:
+    equation_indices: np.ndarray
+    exponents: np.ndarray
+    coeff_lower: np.ndarray
+    coeff_upper: np.ndarray
+    unknown_columns: np.ndarray
+
+
+@dataclass(frozen=True, slots=True)
 class _Binding:
     terms: tuple[_IntervalTerm, ...]
     coefficients: _Vector
@@ -127,6 +138,7 @@ class _Binding:
     source_order: tuple[int, ...]
     source_id: str
     workspace: int
+    native_support: _NativeTubeSupport | None = None
 
     @property
     def dimension(self) -> int:
@@ -197,14 +209,35 @@ def _bind(
             "unknowns": unknowns,
         }
     )
+    coeff_lo = np.asarray(
+        [_outward_float(value, upward=False) for value in coefficients],
+        dtype=np.float64,
+    )
+    coeff_hi = np.asarray(
+        [_outward_float(value, upward=True) for value in coefficients],
+        dtype=np.float64,
+    )
+    columns = tuple(labels.index(label) for label in unknowns)
+    native_support = (
+        _NativeTubeSupport(
+            equation_indices=np.ascontiguousarray(equations, dtype=np.int32),
+            exponents=np.ascontiguousarray(exponents, dtype=np.int32),
+            coeff_lower=coeff_lo,
+            coeff_upper=coeff_hi,
+            unknown_columns=np.asarray(columns, dtype=np.int32),
+        )
+        if np.all(np.isfinite(coeff_lo)) and np.all(np.isfinite(coeff_hi))
+        else None
+    )
     return _Binding(
         tuple(_interval_terms(equations, exponents, coefficients)),
         coefficients,
-        tuple(labels.index(label) for label in unknowns),
+        columns,
         labels.index(parameter),
         tuple(coordinates.index(label) for label in labels),
         source_id,
         workspace,
+        native_support,
     )
 
 
@@ -293,6 +326,60 @@ class _TubeProof:
     weights: _Vector
 
 
+def _screen_tube_native(
+    binding: _Binding,
+    interval: _Range,
+    box: _Box,
+    inverse: _Matrix,
+    /,
+) -> bool:
+    """Return True iff native directed-interval bounds prove the tube cannot contract."""
+    support = binding.native_support
+    if support is None:
+        return False
+    p_lo = _outward_float(interval[0], upward=False)
+    p_hi = _outward_float(interval[1], upward=True)
+    b_lo = np.asarray(
+        [_outward_float(lo, upward=False) for lo, _ in box], dtype=np.float64
+    )
+    b_hi = np.asarray(
+        [_outward_float(hi, upward=True) for _, hi in box], dtype=np.float64
+    )
+    r_lo = np.asarray(
+        [[_outward_float(val, upward=False) for val in row] for row in inverse],
+        dtype=np.float64,
+    )
+    r_hi = np.asarray(
+        [[_outward_float(val, upward=True) for val in row] for row in inverse],
+        dtype=np.float64,
+    )
+    if not (
+        np.isfinite(p_lo)
+        and np.isfinite(p_hi)
+        and np.all(np.isfinite(b_lo))
+        and np.all(np.isfinite(b_hi))
+        and np.all(np.isfinite(r_lo))
+        and np.all(np.isfinite(r_hi))
+    ):
+        return False
+    screened = algebraic_continuation_tube(
+        binding.dimension,
+        support.equation_indices,
+        support.exponents,
+        support.coeff_lower,
+        support.coeff_upper,
+        support.unknown_columns,
+        binding.parameter_index,
+        p_lo,
+        p_hi,
+        b_lo,
+        b_hi,
+        r_lo,
+        r_hi,
+    )
+    return screened is not None and screened[0] == CERT_FALSE
+
+
 def _prove_tube(
     binding: _Binding,
     interval: _Range,
@@ -301,6 +388,8 @@ def _prove_tube(
     resources: ExactProofResources,
     /,
 ) -> _TubeProof | None:
+    if resources.max_bits >= 64 and _screen_tube_native(binding, interval, box, inverse):
+        return None
     midpoint_radii = tuple(_mid_radius(bounds, resources) for bounds in box)
     center = tuple(midpoint for midpoint, _ in midpoint_radii)
     radii = tuple(radius for _, radius in midpoint_radii)

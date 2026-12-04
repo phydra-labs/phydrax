@@ -17,6 +17,11 @@ import numpy as np
 
 from .._fingerprint import canonical_fingerprint
 from .._geometry_predicates import orient3d, PredicateMode, PredicateSign
+from .._meshcore import (
+    meshcore_available,
+    meshcore_exact_domain,
+    points_in_tetrahedra,
+)
 from .._strict import StrictModule
 from .._trainable import NonTrainableState
 from ..discretization import CellBlock, CellGeometrySpec, CellMesh
@@ -312,6 +317,19 @@ def _candidate_grid_bins(
     return bins, centers
 
 
+def _in_native_exact_domain(*arrays: np.ndarray) -> bool:
+    low, high = meshcore_exact_domain()
+    for arr in arrays:
+        if arr.size == 0:
+            continue
+        if not np.all(np.isfinite(arr)):
+            return False
+        mag = np.abs(arr)
+        if not np.all((mag == 0.0) | ((mag >= low) & (mag <= high))):
+            return False
+    return True
+
+
 def _grid_point(
     index: tuple[Fraction, Fraction, Fraction],
     /,
@@ -380,28 +398,73 @@ def generate_orthogonal_plc_hexes(
 
     source_points = np.asarray(source_mesh.coordinates, dtype=np.float64)
     candidate_bins, axis_centers = _candidate_grid_bins(source_mesh, plan)
-    occupied: list[tuple[tuple[int, int, int], int]] = []
-    for index in sorted(candidate_bins):
-        center = _grid_point(
+    sorted_indices = sorted(candidate_bins)
+    centers = [
+        _grid_point(
             (
                 axis_centers[0][index[0]],
                 axis_centers[1][index[1]],
                 axis_centers[2][index[2]],
             )
         )
-        hits = [
-            row
-            for row in candidate_bins[index]
-            if _point_in_tetrahedron(center, source_points[source_cells[row]])
-        ]
-        if not hits:
-            continue
-        labels = {int(region_rows[row]) for row in hits}
-        if len(labels) != 1:
-            raise ValueError(
-                "A grid cell intersects a material interface away from its lattice faces."
+        for index in sorted_indices
+    ]
+    occupied: list[tuple[tuple[int, int, int], int]] = []
+    centers_arr = (
+        np.asarray(centers, dtype=np.float64)
+        if centers
+        else np.empty((0, 3), dtype=np.float64)
+    )
+    if (
+        sorted_indices
+        and meshcore_available()
+        and _in_native_exact_domain(source_points, centers_arr)
+    ):
+        bin_offsets = [0]
+        pair_points_idx: list[int] = []
+        pair_tets: list[int] = []
+        for bin_pos, index in enumerate(sorted_indices):
+            rows = candidate_bins[index]
+            pair_points_idx.extend([bin_pos] * len(rows))
+            pair_tets.extend(rows)
+            bin_offsets.append(len(pair_tets))
+        if pair_tets:
+            inside_mask = points_in_tetrahedra(
+                centers_arr[np.asarray(pair_points_idx, dtype=np.int64)],
+                source_points[source_cells[np.asarray(pair_tets, dtype=np.int64)]],
+                strict_interior=False,
             )
-        occupied.append((index, labels.pop()))
+            for bin_pos, index in enumerate(sorted_indices):
+                start = bin_offsets[bin_pos]
+                stop = bin_offsets[bin_pos + 1]
+                hits = [
+                    pair_tets[slot]
+                    for slot in range(start, stop)
+                    if bool(inside_mask[slot])
+                ]
+                if not hits:
+                    continue
+                labels = {int(region_rows[row]) for row in hits}
+                if len(labels) != 1:
+                    raise ValueError(
+                        "A grid cell intersects a material interface away from its lattice faces."
+                    )
+                occupied.append((index, labels.pop()))
+    else:
+        for index, center in zip(sorted_indices, centers, strict=True):
+            hits = [
+                row
+                for row in candidate_bins[index]
+                if _point_in_tetrahedron(center, source_points[source_cells[row]])
+            ]
+            if not hits:
+                continue
+            labels = {int(region_rows[row]) for row in hits}
+            if len(labels) != 1:
+                raise ValueError(
+                    "A grid cell intersects a material interface away from its lattice faces."
+                )
+            occupied.append((index, labels.pop()))
     if not occupied:
         raise ValueError("The orthogonal grid contains no positive-volume source cells.")
 
@@ -797,23 +860,14 @@ def _clip_tetrahedron_to_grid_cell(
     frame_axes: tuple[tuple[Fraction, Fraction, Fraction], ...] | None = None,
     frame_origin: tuple[Fraction, Fraction, Fraction] | None = None,
 ) -> _ClippedPolyhedron | None:
-    planes = (
-        *source_cell_planes,
-        *_grid_box_planes(
-            grid_cell,
-            plan,
-            axis_knots=axis_knots,
-            frame_axes=frame_axes,
-            frame_origin=frame_origin,
-        ),
+    box_planes = _grid_box_planes(
+        grid_cell,
+        plan,
+        axis_knots=axis_knots,
+        frame_axes=frame_axes,
+        frame_origin=frame_origin,
     )
-    intersections: set[tuple[Fraction, Fraction, Fraction]] = set()
-    for triple in combinations(planes, 3):
-        point = _solve_plane_triple(*triple)
-        if point is not None and _inside_planes(point, planes):
-            intersections.add(point)
-    if len(intersections) < 4:
-        return None
+    planes = (*source_cell_planes, *box_planes)
     source_cell = source_cells[source_cell_row]
     corners: tuple[Point3, Point3, Point3, Point3] = (
         exact_points[int(source_cell[0])],
@@ -821,6 +875,25 @@ def _clip_tetrahedron_to_grid_cell(
         exact_points[int(source_cell[2])],
         exact_points[int(source_cell[3])],
     )
+    from .._meshcore._wave2_meshing import clip_tet_halfspaces_exact
+
+    native_clip = clip_tet_halfspaces_exact(
+        corners,
+        tuple(plane.normal for plane in box_planes),
+        tuple(plane.rhs for plane in box_planes),
+    )
+    if native_clip is not None:
+        intersections: set[tuple[Fraction, Fraction, Fraction]] = set(
+            native_clip.vertices
+        )
+    else:
+        intersections = set()
+        for triple in combinations(planes, 3):
+            point = _solve_plane_triple(*triple)
+            if point is not None and _inside_planes(point, planes):
+                intersections.add(point)
+    if len(intersections) < 4:
+        return None
     vertices: list[_CutVertex] = []
     for point in sorted(intersections):
         barycentric = _source_barycentric_support(point, corners)

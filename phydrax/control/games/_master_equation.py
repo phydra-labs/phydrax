@@ -32,6 +32,7 @@ import numpy as np
 from jax import Array
 from jax.typing import ArrayLike
 
+from ..._compute import _secondary as _native_secondary
 from ..._fingerprint import canonical_fingerprint
 from ..._host_table_cache import host_table_cache
 from ..._strict import StrictModule
@@ -818,99 +819,140 @@ def solve_finite_state_master_equation_reference(
     if physical_failure is not None:
         return finish(*physical_failure)
 
-    for time_index in range(horizon - 1, -1, -1):
-        for law_index in range(num_laws):
-            law = jnp.asarray(laws_np[law_index])
-            selected: tuple[tuple[int, ...], np.ndarray, np.ndarray] | None = None
-            for profile in product(range(num_actions), repeat=num_states):
-                if problem.aggregate_law_transition is None:
-                    selected_rows = np.stack(
-                        [
-                            physical_transitions[
-                                time_index,
-                                law_index,
-                                state_index,
-                                profile[state_index],
-                            ]
-                            for state_index in range(num_states)
-                        ],
-                        axis=0,
-                    )
-                    law_probabilities = _exact_population_law_transition(
-                        count_rows[law_index], selected_rows, count_to_index
-                    )
-                else:
-                    declared = problem.aggregate_law_transition(
-                        time_index,
-                        law,
-                        tuple(problem.actions[index] for index in profile),
-                        args,
-                    )
-                    law_probabilities = _declared_population_law_transition(
-                        declared, lattice
-                    )
-                    if law_probabilities is None:
-                        law_simplex_residuals[time_index, law_index] = float("inf")
+    if (
+        problem.aggregate_law_transition is None
+        and _native_secondary.secondary_compute_available()
+    ):
+        native_meq = _native_secondary.master_eq_solve(
+            horizon,
+            lattice.population_size,
+            counts_np.astype(np.int32),
+            values[horizon],
+            running_costs,
+            physical_transitions,
+            probability_tolerance=tolerance,
+        )
+        values[...] = native_meq.values
+        action_values[...] = native_meq.action_values
+        selectors[...] = native_meq.selectors
+        law_transition_table[...] = native_meq.law_transitions
+        law_simplex_residuals[...] = native_meq.law_simplex_residuals
+        native_status = FiniteStateMasterEquationStatus(native_meq.status)
+        if (
+            native_status
+            is FiniteStateMasterEquationStatus.INVALID_AGGREGATE_LAW_TRANSITION
+        ):
+            return finish(
+                native_status,
+                "aggregate law transition is not a finite probability simplex vector",
+            )
+        if native_status is FiniteStateMasterEquationStatus.NONFINITE_BELLMAN_VALUE:
+            return finish(
+                native_status,
+                "Bellman action values must remain finite",
+            )
+        if (
+            native_status
+            is FiniteStateMasterEquationStatus.NO_DETERMINISTIC_SELECTOR_FIXED_POINT
+        ):
+            return finish(
+                native_status,
+                "no selector profile is self-consistent under the declared first-minimum rule",
+            )
+    else:
+        for time_index in range(horizon - 1, -1, -1):
+            for law_index in range(num_laws):
+                law = jnp.asarray(laws_np[law_index])
+                selected: tuple[tuple[int, ...], np.ndarray, np.ndarray] | None = None
+                for profile in product(range(num_actions), repeat=num_states):
+                    if problem.aggregate_law_transition is None:
+                        selected_rows = np.stack(
+                            [
+                                physical_transitions[
+                                    time_index,
+                                    law_index,
+                                    state_index,
+                                    profile[state_index],
+                                ]
+                                for state_index in range(num_states)
+                            ],
+                            axis=0,
+                        )
+                        law_probabilities = _exact_population_law_transition(
+                            count_rows[law_index], selected_rows, count_to_index
+                        )
+                    else:
+                        declared = problem.aggregate_law_transition(
+                            time_index,
+                            law,
+                            tuple(problem.actions[index] for index in profile),
+                            args,
+                        )
+                        law_probabilities = _declared_population_law_transition(
+                            declared, lattice
+                        )
+                        if law_probabilities is None:
+                            law_simplex_residuals[time_index, law_index] = float("inf")
+                            return finish(
+                                FiniteStateMasterEquationStatus.INVALID_AGGREGATE_LAW_TRANSITION,
+                                "aggregate_law_transition must identify a probability vector on the exact lattice",
+                            )
+
+                    law_residual = _probability_simplex_residual(law_probabilities)
+                    law_simplex_residuals[time_index, law_index] = law_residual
+                    if (
+                        law_residual > tolerance
+                        or np.any(law_probabilities < 0.0)
+                        or np.any(law_probabilities > 1.0)
+                    ):
                         return finish(
                             FiniteStateMasterEquationStatus.INVALID_AGGREGATE_LAW_TRANSITION,
-                            "aggregate_law_transition must identify a probability vector on the exact lattice",
+                            "aggregate law transition is not a finite probability simplex vector",
                         )
 
-                law_residual = _probability_simplex_residual(law_probabilities)
-                law_simplex_residuals[time_index, law_index] = law_residual
-                if (
-                    law_residual > tolerance
-                    or np.any(law_probabilities < 0.0)
-                    or np.any(law_probabilities > 1.0)
-                ):
-                    return finish(
-                        FiniteStateMasterEquationStatus.INVALID_AGGREGATE_LAW_TRANSITION,
-                        "aggregate law transition is not a finite probability simplex vector",
-                    )
-
-                continuation_by_state = values[time_index + 1] @ law_probabilities
-                q_values = np.empty((num_states, num_actions), dtype=np.float64)
-                for state_index in range(num_states):
-                    for action_index in range(num_actions):
-                        q_values[state_index, action_index] = running_costs[
-                            time_index, law_index, state_index, action_index
-                        ] + np.dot(
-                            physical_transitions[
-                                time_index,
-                                law_index,
-                                state_index,
-                                action_index,
-                            ],
-                            continuation_by_state,
+                    continuation_by_state = values[time_index + 1] @ law_probabilities
+                    q_values = np.empty((num_states, num_actions), dtype=np.float64)
+                    for state_index in range(num_states):
+                        for action_index in range(num_actions):
+                            q_values[state_index, action_index] = running_costs[
+                                time_index, law_index, state_index, action_index
+                            ] + np.dot(
+                                physical_transitions[
+                                    time_index,
+                                    law_index,
+                                    state_index,
+                                    action_index,
+                                ],
+                                continuation_by_state,
+                            )
+                    if not np.all(np.isfinite(q_values)):
+                        return finish(
+                            FiniteStateMasterEquationStatus.NONFINITE_BELLMAN_VALUE,
+                            "Bellman action values must remain finite",
                         )
-                if not np.all(np.isfinite(q_values)):
-                    return finish(
-                        FiniteStateMasterEquationStatus.NONFINITE_BELLMAN_VALUE,
-                        "Bellman action values must remain finite",
+                    first_minimum = tuple(
+                        int(np.argmin(q_values[state_index]))
+                        for state_index in range(num_states)
                     )
-                first_minimum = tuple(
-                    int(np.argmin(q_values[state_index]))
-                    for state_index in range(num_states)
-                )
-                if first_minimum == profile:
-                    selected = profile, q_values, law_probabilities
-                    break
+                    if first_minimum == profile:
+                        selected = profile, q_values, law_probabilities
+                        break
 
-            if selected is None:
-                return finish(
-                    FiniteStateMasterEquationStatus.NO_DETERMINISTIC_SELECTOR_FIXED_POINT,
-                    "no selector profile is self-consistent under the declared first-minimum rule",
-                )
-            selected_profile, selected_q, selected_law_probabilities = selected
-            law_transition_table[time_index, law_index] = selected_law_probabilities
-            for state_index, action_index in enumerate(selected_profile):
-                selectors[time_index, state_index, law_index] = action_index
-                action_values[time_index, state_index, law_index] = selected_q[
-                    state_index
-                ]
-                values[time_index, state_index, law_index] = selected_q[
-                    state_index, action_index
-                ]
+                if selected is None:
+                    return finish(
+                        FiniteStateMasterEquationStatus.NO_DETERMINISTIC_SELECTOR_FIXED_POINT,
+                        "no selector profile is self-consistent under the declared first-minimum rule",
+                    )
+                selected_profile, selected_q, selected_law_probabilities = selected
+                law_transition_table[time_index, law_index] = selected_law_probabilities
+                for state_index, action_index in enumerate(selected_profile):
+                    selectors[time_index, state_index, law_index] = action_index
+                    action_values[time_index, state_index, law_index] = selected_q[
+                        state_index
+                    ]
+                    values[time_index, state_index, law_index] = selected_q[
+                        state_index, action_index
+                    ]
 
     selected_action_values = np.take_along_axis(
         action_values,

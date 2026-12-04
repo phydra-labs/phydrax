@@ -23,12 +23,16 @@ use it to derive and check that data.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Iterable
 from fractions import Fraction
 from typing import final, Literal, NamedTuple, TypeAlias
 
 import equinox as eqx
+import numpy as np
 
+from ..._compute import _crystal as _native_crystal
+from ..._compute._runtime import ComputeStatus
 from ..._strict import StrictModule
 from ...algebraic._exact_integer import exact_integer_determinant
 from ...typing import parse
@@ -201,6 +205,62 @@ def close_affine_group(
         (rotation, reduce_translation(translation))
         for rotation, translation in generators
     )
+    if reduced and maximum_order >= 1 and _native_crystal.crystal_compute_available():
+        common_denom = math.lcm(
+            *(value.denominator for _, translation in reduced for value in translation)
+        )
+        max_rot = max(abs(entry) for rotation, _ in reduced for entry in rotation)
+        if common_denom <= 1_000_000_000 and max_rot <= 1_000_000_000:
+            gen_rot = np.asarray(
+                [rotation for rotation, _ in reduced], dtype=np.int64
+            ).reshape((-1, 3, 3))
+            gen_tr = np.asarray(
+                [
+                    [
+                        value.numerator * (common_denom // value.denominator)
+                        for value in translation
+                    ]
+                    for _, translation in reduced
+                ],
+                dtype=np.int64,
+            )
+            out_rot, out_tr, native_status = _native_crystal.close_affine_group(
+                common_denom,
+                gen_rot,
+                gen_tr,
+                maximum_order=maximum_order,
+            )
+            if native_status is ComputeStatus.CAPACITY_EXCEEDED:
+                raise ValueError(
+                    f"Affine group closure exceeds maximum_order={maximum_order}."
+                )
+            if (
+                native_status is ComputeStatus.OK
+                and out_rot is not None
+                and out_tr is not None
+            ):
+                native_elements: set[ExactAffineOperation] = set()
+                for idx in range(out_rot.shape[0]):
+                    r = out_rot[idx].reshape((9,))
+                    t = out_tr[idx]
+                    rot_tuple: IntegerMatrix = (
+                        int(r[0]),
+                        int(r[1]),
+                        int(r[2]),
+                        int(r[3]),
+                        int(r[4]),
+                        int(r[5]),
+                        int(r[6]),
+                        int(r[7]),
+                        int(r[8]),
+                    )
+                    tr_tuple: RationalVector = (
+                        Fraction(int(t[0]), common_denom),
+                        Fraction(int(t[1]), common_denom),
+                        Fraction(int(t[2]), common_denom),
+                    )
+                    native_elements.add((rot_tuple, tr_tuple))
+                return frozenset(native_elements)
     elements = {IDENTITY_OPERATION}
     frontier = [IDENTITY_OPERATION]
     while frontier:

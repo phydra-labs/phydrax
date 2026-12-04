@@ -14,6 +14,7 @@ import numpy as np
 from jax import Array
 from jax.typing import ArrayLike
 
+from ...._compute import _quantum_domain as _native_quantum
 from ...._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from ...._strict import StrictModule
 from ....typing import checked
@@ -520,6 +521,37 @@ def _generator_table(
     coordinates: np.ndarray,
     /,
 ) -> tuple[np.ndarray, np.ndarray]:
+    if basis.dimension > 0 and _native_quantum.quantum_domain_compute_available():
+        offsets = [0]
+        flat_maps: list[int] = []
+        flat_phases: list[complex] = []
+        for state_map, state_phase in zip(
+            generator.local_state_maps, generator.local_phases, strict=True
+        ):
+            flat_maps.extend(state_map)
+            flat_phases.extend(state_phase)
+            offsets.append(len(flat_maps))
+        perm, ph, err = _native_quantum.lattice_generator_table(
+            coordinates,
+            np.asarray(generator.site_permutation, dtype=np.int32),
+            np.asarray(offsets, dtype=np.int32),
+            np.asarray(flat_maps, dtype=np.int32),
+            np.asarray(flat_phases, dtype=np.complex128),
+            np.asarray(generator.fermionic_sites, dtype=np.int32),
+        )
+        if err == 1:
+            raise ValueError(
+                f"Generator {generator.label!r} does not preserve the direct sector."
+            )
+        if err == 2:
+            raise ValueError(
+                f"Generator {generator.label!r} is not bijective on the sector."
+            )
+        if err == 3:
+            raise ValueError(
+                f"Generator {generator.label!r} is not unitary on the basis."
+            )
+        return perm, ph
     permutation = np.empty((basis.dimension,), dtype=np.int32)
     phases = np.empty((basis.dimension,), dtype=np.complex128)
     for rank, coordinate in enumerate(coordinates):
@@ -625,53 +657,87 @@ def prepare_finite_group_action(
             raise ValueError(
                 f"Character for generator {generator.label!r} violates its order."
             )
-    identity_permutation = np.arange(plan.basis.dimension, dtype=np.int32)
-    identity_phases = np.ones((plan.basis.dimension,), dtype=np.complex128)
-    permutations = [identity_permutation]
-    phases = [identity_phases]
-    characters = [1.0 + 0.0j]
-    words: list[tuple[str, ...]] = [()]
-    cursor = 0
-    while cursor < len(permutations):
-        base_permutation = permutations[cursor]
-        base_phases = phases[cursor]
-        base_character = characters[cursor]
-        base_word = words[cursor]
-        for generator, (generator_permutation, generator_phases) in zip(
-            plan.generators, generator_tables, strict=True
-        ):
-            candidate_permutation, candidate_phases = _compose_actions(
-                generator_permutation,
-                generator_phases,
-                base_permutation,
-                base_phases,
-            )
-            candidate_character = base_character * character.character_for(
-                generator.label
-            )
-            found = _matching_action(
-                permutations,
-                phases,
-                characters,
-                candidate_permutation,
-                candidate_phases,
-                candidate_character,
-                character.tolerance,
-            )
-            if found is None:
-                if len(permutations) >= plan.resources.maximum_group_order:
-                    raise ValueError("Finite-group closure exceeds maximum_group_order.")
-                permutations.append(candidate_permutation)
-                phases.append(candidate_phases)
-                characters.append(candidate_character)
-                words.append(base_word + (generator.label,))
+    if plan.basis.dimension > 0 and _native_quantum.quantum_domain_compute_available():
+        gen_perms = np.stack([p for p, _ in generator_tables], axis=0).astype(np.int32)
+        gen_phases = np.stack([ph for _, ph in generator_tables], axis=0).astype(
+            np.complex128
+        )
+        gen_chars = np.asarray(
+            [character.character_for(g.label) for g in plan.generators],
+            dtype=np.complex128,
+        )
+        closure = _native_quantum.lattice_group_closure(
+            gen_perms,
+            gen_phases,
+            gen_chars,
+            tolerance=character.tolerance,
+            max_group_order=plan.resources.maximum_group_order,
+        )
+        if closure.error_code == 1:
+            raise ValueError("Finite-group closure exceeds maximum_group_order.")
+        words: list[tuple[str, ...]] = []
+        for idx in range(closure.group_order):
+            parent_idx = int(closure.word_parent[idx])
+            if parent_idx < 0:
+                words.append(())
             else:
-                continue
-        cursor += 1
+                gen_idx = int(closure.word_gen[idx])
+                words.append(words[parent_idx] + (plan.generators[gen_idx].label,))
+        permutation_table = closure.perms
+        phase_table = closure.phases
+        character_table = closure.chars
+        group_order = closure.group_order
+    else:
+        identity_permutation = np.arange(plan.basis.dimension, dtype=np.int32)
+        identity_phases = np.ones((plan.basis.dimension,), dtype=np.complex128)
+        permutations = [identity_permutation]
+        phases = [identity_phases]
+        characters = [1.0 + 0.0j]
+        words = [()]
+        cursor = 0
+        while cursor < len(permutations):
+            base_permutation = permutations[cursor]
+            base_phases = phases[cursor]
+            base_character = characters[cursor]
+            base_word = words[cursor]
+            for generator, (generator_permutation, generator_phases) in zip(
+                plan.generators, generator_tables, strict=True
+            ):
+                candidate_permutation, candidate_phases = _compose_actions(
+                    generator_permutation,
+                    generator_phases,
+                    base_permutation,
+                    base_phases,
+                )
+                candidate_character = base_character * character.character_for(
+                    generator.label
+                )
+                found = _matching_action(
+                    permutations,
+                    phases,
+                    characters,
+                    candidate_permutation,
+                    candidate_phases,
+                    candidate_character,
+                    character.tolerance,
+                )
+                if found is None:
+                    if len(permutations) >= plan.resources.maximum_group_order:
+                        raise ValueError(
+                            "Finite-group closure exceeds maximum_group_order."
+                        )
+                    permutations.append(candidate_permutation)
+                    phases.append(candidate_phases)
+                    characters.append(candidate_character)
+                    words.append(base_word + (generator.label,))
+                else:
+                    continue
+            cursor += 1
 
-    permutation_table = np.stack(permutations, axis=0)
-    phase_table = np.stack(phases, axis=0)
-    character_table = np.asarray(characters, dtype=np.complex128)
+        permutation_table = np.stack(permutations, axis=0)
+        phase_table = np.stack(phases, axis=0)
+        character_table = np.asarray(characters, dtype=np.complex128)
+        group_order = len(permutations)
     required = permutation_table.nbytes + phase_table.nbytes + character_table.nbytes
     if required > plan.resources.maximum_table_bytes:
         raise ValueError(
@@ -685,7 +751,7 @@ def prepare_finite_group_action(
         phases=jnp.asarray(phase_table),
         characters=jnp.asarray(character_table),
         words=tuple(words),
-        group_order=len(permutations),
+        group_order=group_order,
         table_bytes=required,
         prepared_id=canonical_fingerprint(
             {
@@ -711,43 +777,60 @@ def prepare_orbit_sector_basis(
     permutations = np.asarray(action.permutations, dtype=np.int32)
     phases = np.asarray(action.phases, dtype=np.complex128)
     characters = np.asarray(action.characters, dtype=np.complex128)
-    visited = np.zeros((basis.dimension,), dtype=np.bool_)
-    raw_to_orbit = np.full((basis.dimension,), -1, dtype=np.int32)
-    embedding = np.zeros((basis.dimension,), dtype=np.complex128)
-    representatives: list[np.ndarray] = []
-    orbit_sizes: list[int] = []
     coordinates = _base_coordinates(basis)
     tolerance = action.character.tolerance
 
-    for seed in range(basis.dimension):
-        if visited[seed]:
-            continue
-        orbit = np.unique(permutations[:, seed])
-        visited[orbit] = True
-        representative = int(np.min(orbit))
-        projected = np.zeros((basis.dimension,), dtype=np.complex128)
-        np.add.at(
-            projected,
-            permutations[:, representative],
-            np.conj(characters) * phases[:, representative],
+    if basis.dimension > 0 and _native_quantum.quantum_domain_compute_available():
+        orb = _native_quantum.lattice_orbit_projector(
+            permutations,
+            phases,
+            characters,
+            tolerance=tolerance,
+            max_orbit_dim=action.plan.resources.maximum_orbit_dimension,
         )
-        norm = float(np.linalg.norm(projected))
-        if norm <= tolerance:
-            continue
-        projected /= norm
-        rank = len(representatives)
-        if rank >= action.plan.resources.maximum_orbit_dimension:
+        if orb.error_code == 1:
             raise ValueError("Projected orbit dimension exceeds resource admission.")
-        support = np.flatnonzero(np.abs(projected) > tolerance)
-        raw_to_orbit[support] = rank
-        embedding[support] = projected[support]
-        representatives.append(coordinates[representative])
-        orbit_sizes.append(support.size)
+        if orb.error_code == 2 or orb.orbit_dim == 0:
+            raise ValueError("The requested character sector is empty.")
+        raw_to_orbit = orb.raw_to_orbit
+        embedding = orb.embedding
+        representative_table = coordinates[orb.rep_raw_indices].astype(np.int32)
+        orbit_size_table = orb.orbit_sizes
+    else:
+        visited = np.zeros((basis.dimension,), dtype=np.bool_)
+        raw_to_orbit = np.full((basis.dimension,), -1, dtype=np.int32)
+        embedding = np.zeros((basis.dimension,), dtype=np.complex128)
+        representatives: list[np.ndarray] = []
+        orbit_sizes: list[int] = []
+        for seed in range(basis.dimension):
+            if visited[seed]:
+                continue
+            orbit = np.unique(permutations[:, seed])
+            visited[orbit] = True
+            representative = int(np.min(orbit))
+            projected = np.zeros((basis.dimension,), dtype=np.complex128)
+            np.add.at(
+                projected,
+                permutations[:, representative],
+                np.conj(characters) * phases[:, representative],
+            )
+            norm = float(np.linalg.norm(projected))
+            if norm <= tolerance:
+                continue
+            projected /= norm
+            rank = len(representatives)
+            if rank >= action.plan.resources.maximum_orbit_dimension:
+                raise ValueError("Projected orbit dimension exceeds resource admission.")
+            support = np.flatnonzero(np.abs(projected) > tolerance)
+            raw_to_orbit[support] = rank
+            embedding[support] = projected[support]
+            representatives.append(coordinates[representative])
+            orbit_sizes.append(support.size)
 
-    if not representatives:
-        raise ValueError("The requested character sector is empty.")
-    representative_table = np.stack(representatives, axis=0).astype(np.int32)
-    orbit_size_table = np.asarray(orbit_sizes, dtype=np.int32)
+        if not representatives:
+            raise ValueError("The requested character sector is empty.")
+        representative_table = np.stack(representatives, axis=0).astype(np.int32)
+        orbit_size_table = np.asarray(orbit_sizes, dtype=np.int32)
     required = (
         action.table_bytes
         + representative_table.nbytes

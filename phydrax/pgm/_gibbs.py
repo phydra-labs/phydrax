@@ -15,6 +15,10 @@ import numpy as np
 from jax import Array
 from jax.typing import ArrayLike
 
+from .._compute._coloring import (
+    color_hypergraph_natural,
+    coloring_compute_available,
+)
 from .._fingerprint import canonical_fingerprint
 from .._sampling import AbstractChainSampleResult, derive_key, SampleAddress
 from .._strict import StrictModule
@@ -251,15 +255,57 @@ class GibbsSampleResult(AbstractChainSampleResult):
 
 
 def _automatic_colors(graph: DiscreteFactorGraph, /) -> np.ndarray:
-    conflicts: list[set[int]] = [set() for _ in range(graph.num_variables)]
-    for scope in graph._host_topology.factor_scopes:
+    num_vars = graph.num_variables
+    if num_vars == 0:
+        return np.empty((0,), dtype=np.int32)
+    scopes = graph._host_topology.factor_scopes
+    if coloring_compute_available():
+        var_parts: list[np.ndarray] = []
+        fac_parts: list[np.ndarray] = []
+        factor_offset = 0
+        for scope in scopes:
+            scope_arr = np.asarray(scope, dtype=np.int32)
+            if scope_arr.size == 0:
+                continue
+            n_fac, arity = scope_arr.shape
+            if arity >= 2:
+                var_parts.append(scope_arr.reshape((-1,)))
+                fac_parts.append(
+                    np.repeat(
+                        np.arange(factor_offset, factor_offset + n_fac, dtype=np.int32),
+                        arity,
+                    )
+                )
+                factor_offset += n_fac
+        if factor_offset == 0:
+            return np.zeros((num_vars,), dtype=np.int32)
+        all_vars = np.concatenate(var_parts)
+        all_facs = np.concatenate(fac_parts)
+        order = np.argsort(all_vars, kind="stable")
+        sorted_vars = all_vars[order]
+        sorted_facs = all_facs[order]
+        counts = np.bincount(sorted_vars, minlength=num_vars)
+        offsets = np.empty((num_vars + 1,), dtype=np.int64)
+        offsets[0] = 0
+        np.cumsum(counts, out=offsets[1:])
+        colors, _ = color_hypergraph_natural(
+            num_vars,
+            factor_offset,
+            offsets,
+            sorted_facs,
+            max_colors=-1,
+        )
+        return colors
+
+    conflicts: list[set[int]] = [set() for _ in range(num_vars)]
+    for scope in scopes:
         for row in scope:
             for left_index, left in enumerate(row):
                 for right in row[left_index + 1 :]:
                     conflicts[int(left)].add(int(right))
                     conflicts[int(right)].add(int(left))
-    colors = np.full((graph.num_variables,), -1, dtype=np.int32)
-    for variable in range(graph.num_variables):
+    colors = np.full((num_vars,), -1, dtype=np.int32)
+    for variable in range(num_vars):
         forbidden = {
             int(colors[neighbor])
             for neighbor in conflicts[variable]

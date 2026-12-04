@@ -9,6 +9,9 @@ from ._common import (
     _empty_index_set,
     _empty_index_sets,
     _index_sets,
+    _native_get_id,
+    _native_set_id,
+    _native_store,
     IndexSet,
     StateConsts,
     StateIndices,
@@ -43,9 +46,6 @@ def _prop_dot_general(
 
     https://docs.jax.dev/en/latest/_autosummary/jax.lax.dot_general.html
     """
-    lhs_indices = _index_sets(state_indices, eqn.invars[0])
-    rhs_indices = _index_sets(state_indices, eqn.invars[1])
-
     lhs_shape = _atom_shape(eqn.invars[0])
     rhs_shape = _atom_shape(eqn.invars[1])
 
@@ -54,20 +54,6 @@ def _prop_dot_general(
     rhs_contract = tuple(rhs_contract)
     lhs_batch = tuple(lhs_batch)
     rhs_batch = tuple(rhs_batch)
-
-    lhs_free = tuple(
-        d for d in range(len(lhs_shape)) if d not in lhs_contract and d not in lhs_batch
-    )
-    rhs_free = tuple(
-        d for d in range(len(rhs_shape)) if d not in rhs_contract and d not in rhs_batch
-    )
-
-    # Output dim order: batch, lhs_free, rhs_free.
-    out_shape = (
-        tuple(lhs_shape[d] for d in lhs_batch)
-        + tuple(lhs_shape[d] for d in lhs_free)
-        + tuple(rhs_shape[d] for d in rhs_free)
-    )
 
     # Get constant values for zero-skipping.
     # When an operand is a known constant with zeros,
@@ -84,6 +70,52 @@ def _prop_dot_general(
         lhs_val_flat = np.broadcast_to(lhs_val_flat, int(np.prod(lhs_shape)))
     if rhs_val_flat is not None and len(rhs_val_flat) != int(np.prod(rhs_shape)):
         rhs_val_flat = np.broadcast_to(rhs_val_flat, int(np.prod(rhs_shape)))
+
+    store = _native_store(state_indices)
+    if store is not None:
+        lhs_id = _native_get_id(state_indices, eqn.invars[0])
+        rhs_id = _native_get_id(state_indices, eqn.invars[1])
+        lhs_zero_mask = (
+            None
+            if lhs_val_flat is None
+            else np.asarray(lhs_val_flat == 0, dtype=np.bool_)
+        )
+        rhs_zero_mask = (
+            None
+            if rhs_val_flat is None
+            else np.asarray(rhs_val_flat == 0, dtype=np.bool_)
+        )
+        out_id = store.dot_general(
+            lhs_id,
+            rhs_id,
+            lhs_shape,
+            rhs_shape,
+            lhs_contract,
+            rhs_contract,
+            lhs_batch,
+            rhs_batch,
+            lhs_zero_mask,
+            rhs_zero_mask,
+        )
+        _native_set_id(state_indices, eqn.outvars[0], out_id)
+        return
+
+    lhs_indices = _index_sets(state_indices, eqn.invars[0])
+    rhs_indices = _index_sets(state_indices, eqn.invars[1])
+
+    lhs_free = tuple(
+        d for d in range(len(lhs_shape)) if d not in lhs_contract and d not in lhs_batch
+    )
+    rhs_free = tuple(
+        d for d in range(len(rhs_shape)) if d not in rhs_contract and d not in rhs_batch
+    )
+
+    # Output dim order: batch, lhs_free, rhs_free.
+    out_shape = (
+        tuple(lhs_shape[d] for d in lhs_batch)
+        + tuple(lhs_shape[d] for d in lhs_free)
+        + tuple(rhs_shape[d] for d in rhs_free)
+    )
 
     if not out_shape:
         # Scalar contractions still follow the declared axis correspondence;
